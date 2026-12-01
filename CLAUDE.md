@@ -1228,13 +1228,74 @@ template's tissue maps (better in all 8 trials), at about 1.7x the BBR run time.
 shears about the centroid of the cortex vertices (`CAT_AffineParams`: M = T R T(c) K T(-c), K
 upper triangular); the grid search and the NMI init stay rigid, and the 6-DOF path is bit
 identical to before (one Powell now serves 6, 9 and 12 parameters).  On `test_bbreg`'s phantom
-9 DOF recover scales of 3-4% within 0.18 mm (rigid: 1.9 mm) and 12 DOF shears within 0.14 mm.
+9 DOF recover scales of 3-4% within 0.18 mm (rigid: 1.9 mm) and 12 DOF shears within 0.14 to
+0.33 mm, depending on the noise seed (0.29 for the test's).
 **The BBR cost is biased for scales**, which a rigid transform hides: the contrast peaks where
 the boundary lies midway between the WM and GM samples, and around a closed surface only a
 scale can move it everywhere at once.  With the 2 / 1 mm sampling the scales came out 1% too
 large, symmetric sampling removed that, and tissue brighter than GM beyond the ribbon (CSF in
-BOLD) added 1.5% more.  bbregister's --9/--12 use the same cost.  On sub-01 of the fMRIPrep
-example data 9 DOF gave scales of 1.003 / 1.011 / 0.991 (0.5 mm from the rigid result, +20 s).
+BOLD) added 1.5% more.  bbregister's --9/--12 use the same cost.  That bias belongs to the
+sampling, not to the form of the cost: on the phantom the cost that took either sign of the
+contrast and the signed one (next paragraph) give +0.89% and +0.89% at 2 / 1 mm and -0.04%
+at 1.5 / 1.5 mm.  On real data the form decides whether a scale is seen at all -- see there.
+
+**The cost is that of Greve & Fischl (2009): `mean(1 - tanh(slope * c))`, signed.**  Until
+cat-surf 1.2.0 it was `mean(1 - tanh^2)`, which takes either sign of the contrast (#45).  That
+made `-t1` / `-t2` / `invert_contrast` and the contrast detection no-ops (byte-identical
+matrices), and it counted a reversed contrast as aligned: at bbregister's position on sub-01's
+BOLD reference 81% of the vertices have the expected sign and 15% a strongly reversed one;
+4 mm off the sign is at chance (51.5%).  Measured on sub-01 with recon-all's / T1Prep's white
+surfaces, one subject:
+
+| | `tanh^2` | signed |
+| --- | --- | --- |
+| T1w against its own surfaces (truth: identity) | 0.158 / 0.076 mm | 0.056 / 0.053 mm |
+| BOLD, 6 DOF: distance to fMRIPrep's bbregister | 0.19 / 0.31 mm | 0.10 / 0.17 mm |
+| BOLD, 6 DOF: distance to fMRIPrep's FLIRT-BBR | 0.27 / 0.38 mm | 0.22 / 0.33 mm |
+| 24 raw volumes, spread after undoing the motion (recon-all's) | 0.054 mm | 0.044 mm |
+| BOLD, 9 DOF: mean scale | +0.01 / +0.24% | -1.31 / -1.55% |
+| BOLD, 9 DOF: distance to `bbregister --9` | 0.99 / 1.15 mm | 0.32 / 0.26 mm |
+| 20 starts up to 10 mm / 6 deg, direction given | 20 / 19 converge | 20 / 20 |
+
+**9 DOF is where it matters.**  `bbregister --9` (FreeSurfer 8.1) finds scales of 0.985 /
+0.986 / 0.977 along x / y / z on that run, FLIRT's BBR 0.986 / 0.985 / 0.983, and FLIRT's
+volume-based 9-DOF registrations, which share nothing with BBR, -0.7% (NMI) and -2.3%
+(correlation ratio) on average -- they end 3-5 mm from the boundary-based results, so only
+their sign and size count.  The signed cost gives 0.990 / 0.993 / 0.978; `tanh^2` gave 1.002 /
+1.007 / 0.991 and missed the scale.  With true scales of 1 both stay within 0.3% on the T1w
+and within 0.6% on synthetic BOLD, the signed one 0.1-0.35% lower.  At 6 DOF the gain is not
+proven for BOLD: both references use the signed form themselves, and on synthetic BOLD with a
+known transform the signed cost is 0.03-0.06 mm *worse* (0.13-0.14 against 0.08-0.10 mm).
+Those images do not model what the two forms differ in, though -- under 1% of their vertices
+have a reversed contrast, against 15-17% on the real BOLD -- so they do not settle it either.
+A steeper slope does not help (1.5: 0.18 mm), nor FreeSurfer's `--ignore-neg` form, which lies
+in between.
+
+**The direction is found after the registration, not at the start** (`invert_contrast` -1,
+the default).  `CAT_BBReg_detect_contrast()` at the start position is right only within about
+3 mm of the solution: for 2 of 21 starts on that BOLD, with either set of surfaces, and
+otherwise below its 1% threshold or of the wrong sign.  The signed cost with the wrong
+direction ends on the boundary of opposite polarity, about 7 mm off -- which is what the
+one-line change to the signed cost does on its own (19 of 21 starts lost).  So without a
+direction `CAT_BBReg_optimise()` runs the grid search and Powell with `tanh^2`, which needs
+none, reads the direction there (the sign of `1 - cost`), and refines with the signed cost:
+21 / 21 and 20 / 21 starts converge, the one miss being a 10.9 mm start that `tanh^2` alone
+misses too, at +11% run time (18.7 -> 20.8 s; 18.2 s with `-t2`), and the result is that of
+the direction given within 0.01-0.02 mm.  Choosing the direction in the grid search instead
+(the better of the two polarities at each grid point, which costs nothing) lost 3 and 7 of
+those starts.  Below a mean saturated contrast of 0.2 (`CAT_BBREG_MIN_CONTRAST`; a registered
+BOLD reaches 0.5-0.56, a T1w 0.98, a failed registration 0.06) the `tanh^2` result is kept
+with a warning, because a wrong direction is worse than none.  `CAT_BBReg_cost_matrix()` takes
+the same convention: a negative `invert_contrast` is the cost without a direction.  The
+detection function stays as a diagnostic for a volume that is already registered; neither
+front-end calls it.  A wrongly given direction cannot be flagged afterwards: `-t1` on that
+BOLD ends 6.5 mm off at a cost of 0.83, below the 1 of no contrast.
+
+No vertex inside the volume costs `CAT_BBREG_COST_EMPTY` (10, as in mri_segreg), not 1, which
+is the cost of no contrast.  The cost is still the mean over the vertices inside, as
+FreeSurfer's: on a 35 mm slab of that BOLD their share stays at 37-42% over +-20 mm, so there
+is nothing to gain by leaving -- unless the direction is wrong, in which case the surface of
+`test_bbreg` runs 100 mm out of its volume.
 
 **One set of BBR defaults: `CAT_BBRegOptionsInit()`**, shared by CAT_SurfBBReg and
 `cat_surf.bbreg`; the smoke test fails if the binding's signature drifts from it.  They had
@@ -1249,8 +1310,10 @@ FreeSurfer's (0.104 vs 0.109 mm); on sub-01's real BOLD it moved the result from
 0.31 mm from bbregister with T1Prep surfaces (0.24 vs 0.26 mm with recon-all's).  The price is
 capture range: from the header with up to 10 mm / 6 deg the worst trial went from 9.8 to
 44.8 mm with recon-all surfaces (13.5 mm with T1Prep's), while with the NMI initialisation no
-trial failed at either distance.  The contrast auto-detection samples at wm_dist too; on that
-real run its contrast fell from -5.7 / -4.5% to -3.7 / -3.2%, three times the 1% threshold.
+trial failed at either distance.  All of this was measured with the `tanh^2` cost.  With the
+signed one the WM distance matters less on synthetic images with a known transform (0.064 /
+0.087 mm at 0.5 / 2 mm with recon-all's surfaces, 0.247 / 0.215 mm with T1Prep's, where
+`tanh^2` went from 0.059 to 0.431 mm), so 0.5 mm stays; it has not been repeated on real data.
 
 ## Geodesic shooting (`CAT_VolShoot`, CAT12/CAT26's optimised shooting)
 
