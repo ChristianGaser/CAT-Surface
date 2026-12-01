@@ -623,6 +623,8 @@ cdef extern from "CAT_BBReg.h":
         float           *thickness
         double           gm_proj_frac
 
+    double CAT_BBREG_COST_EMPTY
+
     ctypedef struct CAT_BBRegOpts:
         double wm_dist
         double gm_dist

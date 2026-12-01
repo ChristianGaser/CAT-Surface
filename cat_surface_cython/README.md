@@ -203,7 +203,7 @@ sizes`, `sto_xyz`).
 | Function | Description |
 | --- | --- |
 | `bbreg` | Full BBR pipeline: optional NMI init → boundary-based surface registration, rigid or with scales / shears (`dof=9` / `dof=12`) |
-| `bbreg_detect_contrast` | Auto-detect T1/FLAIR vs T2/BOLD from WM/GM intensity ratio |
+| `bbreg_detect_contrast` | T1/FLAIR vs T2/BOLD from the WM/GM intensity ratio of an aligned volume (a diagnostic; `bbreg` finds the direction itself) |
 | `volume_register_nmi` | Cross-modal rigid registration via Normalised Mutual Information (≈ `mri_coreg`) |
 | `volume_register_robust` | Same-modality rigid registration via Tukey biweight M-estimation (≈ `mri_robust_register --iscale`) |
 | `vol_realign` | Head-motion correction of a 4-D series in mcflirt's conventions (≈ `mcflirt`) |
@@ -276,12 +276,30 @@ res["par"]       # (nt, 6) rx ry rz (rad) tx ty tz (mm), as mcflirt's .par
 res["fsl"]       # (nt, 4, 4) volume -> reference, as mcflirt's MAT files
 ```
 
-#### Contrast auto-detection
+#### Contrast direction
+
+The BBR cost is that of Greve & Fischl (2009), `mean(1 - tanh(slope * contrast))`,
+and needs the direction of the contrast across the white surface. Give it where
+the modality is known; with the wrong one the result is several mm off.
 
 ```python
-# 0 = T1/FLAIR, 1 = T2/BOLD, -1 = undetermined
+# BOLD: white matter darker than grey matter
+matrix, cost = cat_surf.bbreg("bold_mean.nii.gz", lh_surface=lh, rh_surface=rh,
+                              invert_contrast=1)
+
+# Unknown (the default, -1): registered first with a cost for which either
+# sign counts, the direction read there, then refined with it
+matrix, cost = cat_surf.bbreg("volume.nii.gz", lh_surface=lh, rh_surface=rh)
+```
+
+`bbreg_detect_contrast` reads the direction of a volume that is already aligned
+(0 = T1/FLAIR, 1 = T2/BOLD, -1 = undetermined). It is a diagnostic: before the
+registration its answer is right only within about 3 mm of the solution, so
+`bbreg` does not use it.
+
+```python
 contrast = cat_surf.bbreg_detect_contrast(
-    "bold_mean.nii.gz",
+    "bold_registered.nii.gz",
     lh_surface=(lh_verts, lh_faces),
     rh_surface=(rh_verts, rh_faces),
 )

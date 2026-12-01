@@ -1247,6 +1247,92 @@ def test_bbreg_defaults():
 
 
 # ---------------------------------------------------------------------------
+# The BBR cost needs the direction of the contrast (Greve & Fischl 2009).  It
+# used to take either sign, which made invert_contrast a no-op.  Left at -1
+# the direction is found by the registration: bbreg must hand -1 to the
+# library and not decide at the start, where the answer is right only within
+# about 3 mm of the solution.
+# ---------------------------------------------------------------------------
+def _write_nifti(path, data, affine):
+    """Write a float32 3-D volume as a single-file NIfTI-1 (numpy only)."""
+    import struct
+
+    data = np.asarray(data, dtype="<f4")
+    hdr = bytearray(348)
+    struct.pack_into("<i", hdr, 0, 348)
+    struct.pack_into("<8h", hdr, 40, 3, *data.shape, 1, 1, 1, 1)
+    struct.pack_into("<hh", hdr, 70, 16, 32)                  # float32
+    vox = np.sqrt((np.asarray(affine)[:3, :3] ** 2).sum(axis=0))
+    struct.pack_into("<8f", hdr, 76, 1.0, *vox, 0.0, 0.0, 0.0, 0.0)
+    struct.pack_into("<f", hdr, 108, 352.0)                   # vox_offset
+    struct.pack_into("<f", hdr, 112, 1.0)                     # scl_slope
+    hdr[123] = 2                                              # mm
+    struct.pack_into("<hh", hdr, 252, 0, 1)                   # sform only
+    for r in range(3):
+        struct.pack_into("<4f", hdr, 280 + 16 * r, *np.asarray(affine)[r])
+    hdr[344:348] = b"n+1\0"
+    with open(path, "wb") as f:
+        f.write(bytes(hdr) + b"\0\0\0\0" + data.tobytes(order="F"))
+
+
+def test_bbreg_contrast_direction():
+    section("BBR contrast direction")
+
+    import tempfile
+
+    # white surface: an ellipsoid with outward faces
+    radii = np.array([42.0, 50.0, 36.0])
+    v, f = _icosphere(4, 1.0)
+    v = v * radii
+    c = v[f]
+    if np.einsum("ij,ij->i", c[:, 0], np.cross(c[:, 1], c[:, 2])).sum() < 0:
+        f = f[:, ::-1].copy()
+    surf = (np.ascontiguousarray(v, dtype=np.float64),
+            np.ascontiguousarray(f, dtype=np.int32))
+
+    # BOLD-like image of it, moved: white matter 6% darker than grey matter
+    shape, voxel, shift = (48, 56, 44), 2.5, np.array([3.0, -2.5, 2.0])
+    affine = np.diag([voxel, voxel, voxel, 1.0])
+    affine[:3, 3] = [-0.5 * (n - 1) * voxel for n in shape]
+    axes = [(np.arange(n) - 0.5 * (n - 1)) * voxel for n in shape]
+    x, y, z = np.meshgrid(*axes, indexing="ij")
+    # distance to the surface along the radius, negative inside
+    rho = np.sqrt(((x - shift[0]) / radii[0]) ** 2 + ((y - shift[1]) / radii[1]) ** 2 +
+                  ((z - shift[2]) / radii[2]) ** 2)
+    rad = np.sqrt((x - shift[0]) ** 2 + (y - shift[1]) ** 2 + (z - shift[2]) ** 2)
+    dist = rad * (1.0 - 1.0 / np.maximum(rho, 1e-6))
+    rng = np.random.default_rng(0)
+    bold = 94.0 + 6.0 / (1.0 + np.exp(-dist / 0.6)) + rng.normal(0.0, 0.5, shape)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        vol = os.path.join(tmp, "bold.nii")
+        _write_nifti(vol, bold, affine)
+        kw = dict(lh_surface=surf, wm_dist=1.5, gm_dist=1.5, grid_steps=2)
+        m_auto, c_auto = cat_surf.bbreg(vol, **kw)
+        m_bold, c_bold = cat_surf.bbreg(vol, invert_contrast=1, **kw)
+        m_t1, c_t1 = cat_surf.bbreg(vol, invert_contrast=0, **kw)
+        try:
+            cat_surf.bbreg(vol, lh_surface=(surf[0] + 1000.0, surf[1]))
+            raised = False
+        except ValueError:
+            raised = True
+
+    # the matrix maps moving to fixed points, so its translation undoes the shift
+    err = [np.abs(m[:3, 3] + shift).max() for m in (m_auto, m_bold, m_t1)]
+    check("the direction has an effect on the result",
+          abs(c_bold - c_t1) > 0.1 and np.abs(m_bold - m_t1).max() > 0.1,
+          f"cost {c_bold:.3f} / {c_t1:.3f}")
+    check("BOLD given as BOLD: shift recovered within 0.2 mm, cost well below 1",
+          err[1] < 0.2 and c_bold < 0.5, f"{err[1]:.3f} mm, cost {c_bold:.3f}")
+    check("BOLD given as T1: not recovered", err[2] > 1.0, f"{err[2]:.3f} mm")
+    check("a surface outside the volume is an error, not a matrix", raised)
+    check("direction left open: found, the result of BOLD given as BOLD",
+          err[0] < 0.2 and np.abs(m_auto - m_bold)[:3, 3].max() < 0.1
+          and abs(c_auto - c_bold) < 0.02,
+          f"{err[0]:.3f} mm, cost {c_auto:.3f} / {c_bold:.3f}")
+
+
+# ---------------------------------------------------------------------------
 # resample_annot writes what the extension says.  It used to write the binary
 # FreeSurfer format whatever the name, so T1Prep's *.label.gii parcellations
 # were annot files that no GIfTI reader could open.
@@ -1413,6 +1499,7 @@ def main():
                  test_bspline_sample, test_vol_realign, test_vol_shoot,
                  test_vol_shoot_affine, test_vol_unified_seg,
                  test_bbreg_defaults,
+                 test_bbreg_contrast_direction,
                  test_resample_annot_formats, test_sanlm_repeatable,
                  test_amap_rejects_bad_labels, test_missing_files_raise,
                  test_hull_and_normalized_area):
