@@ -298,7 +298,10 @@ test_rigid(void)
  * \brief Scales need 9 DOF, and shears 12.
  *
  * Scales of 3-4% displace the cortex by up to 2.5 mm, shears of 2-3% by up
- * to 2 mm: more than a rigid transform can absorb.
+ * to 2 mm: more than a rigid transform can absorb.  Where Powell stops with
+ * 12 parameters depends on the noise: over four seeds the error of the
+ * shears ranges from 0.14 to 0.33 mm (0.29 for the seed used here), with
+ * this cost and with the one that took either sign of the contrast alike.
  */
 static void
 test_affine(void)
@@ -334,10 +337,10 @@ test_affine(void)
     CAT_BBReg_affine_to_matrix(&a, m);
     e9 = register_dof(&p, m, 9, 1);
     e12 = register_dof(&p, m, 12, 1);
-    if (e12 >= 0.3 || e9 <= 2.0 * e12)
+    if (e12 >= 0.45 || e9 <= 2.0 * e12)
         printf("  shears: 9 DOF %.3f mm, 12 DOF %.3f mm\n", e9, e12);
     MU_ASSERT("shears: 9 DOF fit them worse than 12", e9 > 2.0 * e12);
-    MU_ASSERT("shears: 12 DOF recover them within 0.3 mm", e12 < 0.3);
+    MU_ASSERT("shears: 12 DOF recover them within 0.45 mm", e12 < 0.45);
 
     delete_polygons(&p);
 }
