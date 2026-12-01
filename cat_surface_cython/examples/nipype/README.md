@@ -12,7 +12,7 @@ fMRIPrep-style pipeline:
 | --- | --- | --- |
 | `CatSurfVolSanlm` | ad-hoc denoising | `cat_surf.cli.vol_sanlm` |
 | `CatSurfBbreg` | FSL `bbregister` / `flirt -bbr` | `cat_surf.bbreg` |
-| `CatSurfBbregDetectContrast` | contrast heuristic | `cat_surf.bbreg_detect_contrast` |
+| `CatSurfBbregDetectContrast` | contrast check of a registered volume | `cat_surf.bbreg_detect_contrast` |
 | `CatSurfVolumeRegisterNmi` | ANTs affine (cross-modal, NMI) | `cat_surf.volume_register_nmi` |
 | `CatSurfVolumeRegisterRobust` | ANTs affine (same-modal, robust) | `cat_surf.volume_register_robust` |
 

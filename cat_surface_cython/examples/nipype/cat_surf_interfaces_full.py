@@ -2114,7 +2114,10 @@ class CatSurfBbregInputSpec(TraitedSpec):
         6, 9, 12, desc="6 rigid (cat_surf default), 9 + scales, 12 + shears."
     )
     invert_contrast = traits.Enum(
-        -1, 0, 1, desc="-1 auto-detect (cat_surf default), 0 T1/FLAIR, 1 T2/BOLD."
+        -1, 0, 1,
+        desc="Contrast direction: 0 T1/FLAIR, 1 T2/BOLD, -1 found at the "
+        "registered position (cat_surf default). Set 1 for BOLD: the wrong "
+        "direction ends several mm off.",
     )
     wm_dist = traits.Float(desc="WM sampling distance inside the surface (mm).")
     gm_dist = traits.Float(
@@ -2220,8 +2223,11 @@ class CatSurfBbregDetectContrast(SimpleInterface):
     """Detect the WM/GM contrast polarity of a volume for BBR.
 
     Wraps ``cat_surf.bbreg_detect_contrast(in_file, lh_surface=...,
-    rh_surface=..., ...) -> int``, sampled at the headers' alignment; the
-    result feeds :attr:`CatSurfBbreg.invert_contrast`.
+    rh_surface=..., ...) -> int``, sampled at the headers' alignment.  A
+    diagnostic for a volume that is already registered: before that its answer
+    is right only within about 3 mm of the solution, so do not connect it to
+    :attr:`CatSurfBbreg.invert_contrast` -- :class:`CatSurfBbreg` finds the
+    direction itself when it is left at -1.
 
     Examples
     --------

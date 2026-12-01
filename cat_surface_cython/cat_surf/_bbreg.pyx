@@ -153,8 +153,17 @@ def bbreg(str volume_file,
     slope : float
         BBR cost saturation slope (default 0.5).
     invert_contrast : int
-        ``-1`` auto-detect (default), ``0`` force T1/FLAIR, ``1`` force
-        T2/BOLD.
+        Direction of the contrast across the surface: ``0`` T1/FLAIR (WM
+        brighter than GM), ``1`` T2/BOLD (WM darker), ``-1`` (default) found
+        by the registration.  The cost is that of Greve & Fischl (2009),
+        ``mean(1 - tanh(slope * contrast))``, which rewards the expected
+        direction and penalises the reversed one; with the wrong direction
+        the result is several mm off.  With ``-1`` the surface is first
+        registered with a cost for which either sign counts, the direction
+        is read at that position and the registration refined with it.  If
+        the contrast there is too weak to tell (mean saturated contrast
+        below 0.2) the first result is kept and a warning printed.  Give
+        the direction where the modality is known.
     fwhm : float
         Gaussian pre-smoothing FWHM in mm of both volumes for the NMI
         initialisation (default 5.0, 0 = off).
@@ -194,8 +203,13 @@ def bbreg(str volume_file,
         → fixed (T1) RAS, rigid unless ``dof`` is 9 or 12.  Equivalent to
         the matrix written by ``CAT_SurfBBReg`` / ``bbregister``.
     cost : float
-        Final BBR cost (lower = better).  Returns 0.0 when only volume
-        registration is performed (no surfaces).
+        Final BBR cost (lower = better): 0 for a saturated contrast of the
+        expected direction at every vertex, 1 without contrast, up to 2 for
+        a reversed one; 0 to 1 where no direction could be told.  Up to
+        cat-surf 1.2.0 it was ``mean(1 - tanh^2)`` for every setting, about
+        half as large at the same position, and ``invert_contrast`` had no
+        effect.  Returns 0.0 when only volume registration is performed (no
+        surfaces).
     """
     # --- C-level variables (all declared at function scope) ----------------
     cdef float        *vol_flat       = NULL
@@ -361,18 +375,12 @@ def bbreg(str volume_file,
             C.CAT_BBReg_invert_matrix(m_best, m_inv)
             return _m16_to_numpy(m_inv), 0.0
 
-        # --- 7. Auto-detect contrast ---------------------------------------
+        # --- 7. Contrast direction ------------------------------------------
+        # A negative invert_contrast goes to the library as it is: the
+        # direction is found at the registered position.  Detected at the
+        # start, as it was here, it is right only within about 3 mm of the
+        # solution, and the cost with the wrong direction ends several mm off.
         ic = invert_contrast
-        if ic < 0:
-            ic = C.CAT_BBReg_detect_contrast(
-                &p_init, surfs, n_surfs,
-                vol_bbr, nii, dims,
-                wm_dist, gm_dist, 1 if verbose else 0)
-            if ic < 0:
-                if verbose:
-                    print("Contrast auto-detection inconclusive "
-                          "— defaulting to T1/FLAIR.")
-                ic = 0
 
         # --- 8. BBR optimisation ------------------------------------------
         final_cost = C.CAT_BBReg_optimise(
@@ -424,7 +432,14 @@ def bbreg_detect_contrast(str volume_file,
 
     Samples the volume at WM-side and GM-side positions along the surface
     normals using the identity transform.  Requires at least one surface and
-    a roughly pre-aligned volume.
+    a pre-aligned volume.
+
+    A diagnostic: :func:`bbreg` does not need it and does not use it, it
+    finds the direction at the registered position.  The answer here is
+    only as good as the alignment of the volume -- on a real BOLD reference
+    it was right for 2 of 21 starts up to 10 mm off, the ones within 3 mm --
+    so do not feed it to ``bbreg(invert_contrast=...)`` for a volume that is
+    not registered yet.
 
     Parameters
     ----------
