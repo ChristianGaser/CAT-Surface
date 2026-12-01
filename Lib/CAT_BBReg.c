@@ -458,6 +458,11 @@ CAT_BBReg_cost_matrix(const double m[16],
     return cost / (double)n_valid;
 }
 
+/* Slope the contrast direction is read with, whatever the slope of the cost:
+ * CAT_BBREG_MIN_CONTRAST is a threshold on that scale, and with a flatter
+ * slope a clear contrast would fall below it */
+#define BBR_CONTRAST_SLOPE 0.5
+
 /* Contrast direction at a transform: the sign of the mean saturated contrast,
  * which is 1 - cost for T1 and cost - 1 for T2/BOLD.  Only meaningful at a
  * registered position: a few mm away the mean is that of chance.
@@ -467,10 +472,10 @@ CAT_BBReg_cost_matrix(const double m[16],
 static int bbr_contrast_at(const double m[16], const CAT_SurfData *surfs,
                            int n_surfs, float *vol, nifti_image *nii_ptr,
                            int dims[3], double wm_dist, double gm_dist,
-                           double slope, double *strength)
+                           double *strength)
 {
     double f = CAT_BBReg_cost_matrix(m, surfs, n_surfs, vol, nii_ptr, dims,
-                                     wm_dist, gm_dist, slope, 0);
+                                     wm_dist, gm_dist, BBR_CONTRAST_SLOPE, 0);
 
     if (f > 2.0)
     {
@@ -697,7 +702,7 @@ int CAT_BBReg_detect_contrast(const CAT_RigidParams *p,
     {
         if (verbose)
             fprintf(stderr, "Contrast detection: only %d valid vertices"
-                    " — defaulting to T1.\n", n_valid);
+                    " — undetermined.\n", n_valid);
         return -1;
     }
 
@@ -712,7 +717,7 @@ int CAT_BBReg_detect_contrast(const CAT_RigidParams *p,
     {
         if (verbose)
             fprintf(stderr, "Contrast detection: WM/GM contrast too low"
-                    " (%.2f%%) — defaulting to T1.\n", 100.0 * contrast);
+                    " (%.2f%%) — undetermined.\n", 100.0 * contrast);
         return -1;
     }
 
@@ -1156,7 +1161,9 @@ static double powell_minimise(double *x, LineCtx *ctx,
  * \param max_iter        (in)     maximum Powell iterations
  * \param tol             (in)     convergence tolerance for Powell
  * \param verbose         (in)     non-zero to print progress
- * \return final BBR cost after optimisation
+ * \return final BBR cost after optimisation; CAT_BBREG_COST_EMPTY, with
+ *         p_best = p_init, if no vertex lies inside the volume at the
+ *         start or anywhere in the grid search
  */
 double
 CAT_BBReg_optimise(const CAT_RigidParams *p_init,
@@ -1182,16 +1189,20 @@ CAT_BBReg_optimise(const CAT_RigidParams *p_init,
      * to keep the search tractable when grid_steps > 1.
      * Full 6-D grid would be (2*grid_steps+1)^6 which is very expensive
      * for grid_steps > 2.  We restrict Stage 1 to translations only. */
-    double f_best = DBL_MAX;
-    *p_best = *p_init;
-
     /* Evaluate cost at the starting point so the user can compare */
     double f_init = CAT_BBReg_cost(p_init, surfs, n_surfs, vol, nii_ptr, dims,
                                    wm_dist, gm_dist, slope, invert_contrast);
 
+    /* The start wins a tie, so that a grid without any difference -- no
+     * vertex inside the volume -- leaves the parameters where they were */
+    double f_best = f_init;
+    *p_best = *p_init;
+
     if (verbose)
     {
-        printf("BBReg initial cost (at identity/p_init): %.6f\n", f_init);
+        printf("BBReg initial cost (at identity/p_init): %.6f%s\n", f_init,
+               invert_contrast < 0 ? "  (without a contrast direction, as"
+                                     " stages 1 and 2)" : "");
         printf("BBReg Stage 1: brute-force grid search...\n");
     }
 
@@ -1232,6 +1243,15 @@ CAT_BBReg_optimise(const CAT_RigidParams *p_init,
         printf("BBReg Stage 1 best cost: %.6f  (tx=%.2f ty=%.2f tz=%.2f)\n",
                f_best, p_best->tx, p_best->ty, p_best->tz);
 
+    /* Nothing to register: the mean over no vertices is no cost */
+    if (f_best > 2.0)
+    {
+        fprintf(stderr, "BBReg: no vertex of the surfaces lies inside the"
+                " volume, at the start or anywhere in the grid search.  Are"
+                " the surfaces and the volume in the same space?\n");
+        return CAT_BBREG_COST_EMPTY;
+    }
+
     /* Stage 2: Powell refinement */
     if (verbose)
         printf("BBReg Stage 2: Powell optimisation...\n");
@@ -1262,17 +1282,13 @@ CAT_BBReg_optimise(const CAT_RigidParams *p_init,
         pf.rx = x[3]; pf.ry = x[4]; pf.rz = x[5];
         CAT_BBReg_params_to_matrix(&pf, m);
         invert_contrast = bbr_contrast_at(m, surfs, n_surfs, vol, nii_ptr,
-                                          dims, wm_dist, gm_dist, slope,
-                                          &strength);
-        if (verbose)
-            printf("BBReg contrast: %s (mean saturated contrast %.2f)\n",
-                   invert_contrast ? "T2/BOLD, WM darker than GM"
-                                   : "T1/FLAIR, WM brighter than GM", strength);
+                                          dims, wm_dist, gm_dist, &strength);
 
         /* A wrong direction is worse than none: it drives the surface onto
          * the boundary of the opposite polarity, several mm away.  Where
-         * the direction is not clear the result of stage 2 stands. */
-        if (strength < CAT_BBREG_MIN_CONTRAST)
+         * the direction is not clear (or not a number) the result of stage 2
+         * stands. */
+        if (!(strength >= CAT_BBREG_MIN_CONTRAST))
             fprintf(stderr, "BBReg: the contrast across the surface is too"
                     " weak to tell its direction (%.2f < %.2f): kept the"
                     " result of the cost without one.  The registration may"
@@ -1281,7 +1297,13 @@ CAT_BBReg_optimise(const CAT_RigidParams *p_init,
         else
         {
             if (verbose)
+            {
+                printf("BBReg contrast: %s (mean saturated contrast %.2f)\n",
+                       invert_contrast ? "T2/BOLD, WM darker than GM"
+                                       : "T1/FLAIR, WM brighter than GM",
+                       strength);
                 printf("BBReg Stage 3: Powell with the contrast direction...\n");
+            }
             line_ctx_init(&ctx, 6, NULL, surfs, n_surfs, vol, nii_ptr, dims,
                           wm_dist, gm_dist, slope, invert_contrast);
             f_final = powell_minimise(x, &ctx, max_iter, tol, verbose);
@@ -1373,9 +1395,8 @@ CAT_BBReg_optimise_affine(const CAT_AffineParams *p_init,
 
         CAT_BBReg_affine_to_matrix(p_init, m);
         invert_contrast = bbr_contrast_at(m, surfs, n_surfs, vol, nii_ptr,
-                                          dims, wm_dist, gm_dist, slope,
-                                          &strength);
-        if (strength < CAT_BBREG_MIN_CONTRAST)
+                                          dims, wm_dist, gm_dist, &strength);
+        if (!(strength >= CAT_BBREG_MIN_CONTRAST))
             invert_contrast = -1;
     }
 

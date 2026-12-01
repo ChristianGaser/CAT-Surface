@@ -812,6 +812,18 @@ int main(int argc, char *argv[])
                                     opts.grid_range_mm, opts.grid_range_rad, opts.grid_steps,
                                     opts.max_iter, opts.tol, verbose);
 
+    /* No vertex inside the volume: the library has said so, and a matrix
+     * written now would be the start passed off as a registration */
+    if (final_cost >= CAT_BBREG_COST_EMPTY)
+    {
+        free(vol_bbr_buf);
+        free(vol3d);
+        free(vol);
+        nii_ptr->data = NULL;
+        nifti_image_free(nii_ptr);
+        exit(EXIT_FAILURE);
+    }
+
     /* --- Scales (and shears) refine the rigid result --- */
     CAT_AffineParams a_best;
     if (opts.dof > 6)

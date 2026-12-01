@@ -1311,6 +1311,11 @@ def test_bbreg_contrast_direction():
         m_auto, c_auto = cat_surf.bbreg(vol, **kw)
         m_bold, c_bold = cat_surf.bbreg(vol, invert_contrast=1, **kw)
         m_t1, c_t1 = cat_surf.bbreg(vol, invert_contrast=0, **kw)
+        try:
+            cat_surf.bbreg(vol, lh_surface=(surf[0] + 1000.0, surf[1]))
+            raised = False
+        except ValueError:
+            raised = True
 
     # the matrix maps moving to fixed points, so its translation undoes the shift
     err = [np.abs(m[:3, 3] + shift).max() for m in (m_auto, m_bold, m_t1)]
@@ -1320,6 +1325,7 @@ def test_bbreg_contrast_direction():
     check("BOLD given as BOLD: shift recovered within 0.2 mm, cost well below 1",
           err[1] < 0.2 and c_bold < 0.5, f"{err[1]:.3f} mm, cost {c_bold:.3f}")
     check("BOLD given as T1: not recovered", err[2] > 1.0, f"{err[2]:.3f} mm")
+    check("a surface outside the volume is an error, not a matrix", raised)
     check("direction left open: found, the result of BOLD given as BOLD",
           err[0] < 0.2 and np.abs(m_auto - m_bold)[:3, 3].max() < 0.1
           and abs(c_auto - c_bold) < 0.02,

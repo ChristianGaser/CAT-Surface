@@ -80,9 +80,10 @@ extern "C"
      *  the range [0, 2] of the cost, as in FreeSurfer's mri_segreg. */
 #define CAT_BBREG_COST_EMPTY 10.0
 
-    /** Mean saturated contrast (0 to 1) below which the direction of the
-     *  contrast is not taken from the image.  A registered BOLD reference
-     *  reaches 0.5, a T1 0.98, a misaligned one stays below 0.15. */
+    /** Mean saturated contrast (0 to 1, at a slope of 0.5 whatever the slope
+     *  of the cost) below which the direction of the contrast is not taken
+     *  from the image.  A registered BOLD reference reaches 0.5, a T1 0.98,
+     *  a misaligned one stays below 0.15. */
 #define CAT_BBREG_MIN_CONTRAST 0.2
 
     /**
@@ -337,7 +338,9 @@ extern "C"
      * \param max_iter        (in)     maximum Powell iterations
      * \param tol             (in)     convergence tolerance for Powell
      * \param verbose         (in)     non-zero to print progress
-     * \return final BBR cost after optimisation
+     * \return final BBR cost after optimisation; CAT_BBREG_COST_EMPTY, with
+     *         p_best = p_init, if no vertex lies inside the volume at the
+     *         start or anywhere in the grid search
      */
     double CAT_BBReg_optimise(const CAT_RigidParams *p_init,
                               CAT_RigidParams *p_best,

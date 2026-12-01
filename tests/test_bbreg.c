@@ -410,8 +410,47 @@ test_cost_direction(void)
               cost_at(&p, away, 1) == CAT_BBREG_COST_EMPTY);
     MU_ASSERT("cost: no vertex in the volume, without a direction",
               cost_at(&p, away, -1) == CAT_BBREG_COST_EMPTY);
-    MU_ASSERT("cost: an empty volume costs more than a reversed contrast",
-              CAT_BBREG_COST_EMPTY > 2.0);
+    delete_polygons(&p);
+}
+
+/**
+ * \brief A surface outside the volume is not registered.
+ *
+ * Every position of the grid search then costs the same, and the first one
+ * used to be taken: a corner of the grid, 3.5 mm from the start, came back
+ * as the result.  Now the parameters stay where they were and the cost says
+ * that there was nothing to register.
+ */
+static void
+test_outside_volume(void)
+{
+    polygons_struct p;
+    nifti_image *nii = make_header();
+    int dims[3] = {NX, NY, NZ}, dir, same = 1, empty = 1;
+    double ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    CAT_RigidParams p0 = {1000.0, 0.0, 0.0, 0.01, 0.0, 0.0}, pr;
+    float *vol = make_volume(nii, ident, 7);
+    CAT_SurfData sd;
+
+    make_surface(&p);
+    sd.surface = &p;
+    sd.cortex_mask = NULL;
+    sd.thickness = NULL;
+    sd.gm_proj_frac = 0.0;
+    printf("  (two messages about no vertex inside the volume are expected here)\n");
+    for (dir = -1; dir < 2; dir += 2)
+    {
+        double f = CAT_BBReg_optimise(&p0, &pr, &sd, 1, vol, nii, dims, 1.5, 1.5,
+                                      0.5, dir, 4.0, 0.07, 2, 200, 1e-6, 0);
+
+        empty = empty && f == CAT_BBREG_COST_EMPTY;
+        same = same && memcmp(&pr, &p0, sizeof(pr)) == 0;
+    }
+    MU_ASSERT("outside: the cost is that of an empty volume", empty);
+    MU_ASSERT("outside: the parameters stay at the start", same);
+
+    free(vol);
+    nifti_image_free(nii);
     delete_polygons(&p);
 }
 
@@ -509,6 +548,7 @@ int main(void)
 {
     MU_RUN_TEST(test_affine_matrix);
     MU_RUN_TEST(test_cost_direction);
+    MU_RUN_TEST(test_outside_volume);
     MU_RUN_TEST(test_rigid);
     MU_RUN_TEST(test_direction_found);
     MU_RUN_TEST(test_no_contrast);

@@ -1285,14 +1285,18 @@ the direction given within 0.01-0.02 mm.  Choosing the direction in the grid sea
 (the better of the two polarities at each grid point, which costs nothing) lost 3 and 7 of
 those starts.  Below a mean saturated contrast of 0.2 (`CAT_BBREG_MIN_CONTRAST`; a registered
 BOLD reaches 0.5-0.56, a T1w 0.98, a failed registration 0.06) the `tanh^2` result is kept
-with a warning, because a wrong direction is worse than none.  `CAT_BBReg_cost_matrix()` takes
+with a warning, because a wrong direction is worse than none.  The contrast is read at a slope
+of 0.5 whatever `-slope` is, or a flat slope would put a clear contrast below the threshold.  `CAT_BBReg_cost_matrix()` takes
 the same convention: a negative `invert_contrast` is the cost without a direction.  The
 detection function stays as a diagnostic for a volume that is already registered; neither
 front-end calls it.  A wrongly given direction cannot be flagged afterwards: `-t1` on that
 BOLD ends 6.5 mm off at a cost of 0.83, below the 1 of no contrast.
 
 No vertex inside the volume costs `CAT_BBREG_COST_EMPTY` (10, as in mri_segreg), not 1, which
-is the cost of no contrast.  The cost is still the mean over the vertices inside, as
+is the cost of no contrast.  If that holds at the start and everywhere in the grid search,
+`CAT_BBReg_optimise()` returns it with the parameters unchanged, `CAT_SurfBBReg` exits with an
+error and `cat_surf.bbreg` raises; the first corner of the grid used to come back as the
+result, because every position tied.  The cost is still the mean over the vertices inside, as
 FreeSurfer's: on a 35 mm slab of that BOLD their share stays at 37-42% over +-20 mm, so there
 is nothing to gain by leaving -- unless the direction is wrong, in which case the surface of
 `test_bbreg` runs 100 mm out of its volume.

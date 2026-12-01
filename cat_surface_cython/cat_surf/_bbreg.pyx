@@ -210,6 +210,13 @@ def bbreg(str volume_file,
         half as large at the same position, and ``invert_contrast`` had no
         effect.  Returns 0.0 when only volume registration is performed (no
         surfaces).
+
+    Raises
+    ------
+    ValueError
+        If no vertex of the surfaces lies inside the volume, at the start or
+        anywhere in the grid search, i.e. the surfaces and the volume are not
+        in the same space.  Up to cat-surf 1.2.0 a matrix came back anyway.
     """
     # --- C-level variables (all declared at function scope) ----------------
     cdef float        *vol_flat       = NULL
@@ -389,6 +396,11 @@ def bbreg(str volume_file,
             wm_dist, gm_dist, slope, ic,
             grid_range_mm, grid_range_rad, grid_steps,
             max_iter, tol, 1 if verbose else 0)
+        if final_cost >= C.CAT_BBREG_COST_EMPTY:
+            raise ValueError(
+                "bbreg: no vertex of the surfaces lies inside the volume, at "
+                "the start or anywhere in the grid search -- are the surfaces "
+                "and the volume in the same space?")
 
         # --- 9. Scales (and shears) refine the rigid result ----------------
         if dof > 6:
