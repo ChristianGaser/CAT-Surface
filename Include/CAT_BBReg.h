@@ -76,6 +76,15 @@ extern "C"
         double centre[3];      /**< fixed RAS point the scales and shears keep */
     } CAT_AffineParams;
 
+    /** Cost of a transform that leaves no vertex inside the volume: beyond
+     *  the range [0, 2] of the cost, as in FreeSurfer's mri_segreg. */
+#define CAT_BBREG_COST_EMPTY 10.0
+
+    /** Mean saturated contrast (0 to 1) below which the direction of the
+     *  contrast is not taken from the image.  A registered BOLD reference
+     *  reaches 0.5, a T1 0.98, a misaligned one stays below 0.15. */
+#define CAT_BBREG_MIN_CONTRAST 0.2
+
     /**
      * \brief Settings of a boundary-based registration as CAT_SurfBBReg runs it.
      *
@@ -92,7 +101,8 @@ extern "C"
         double gm_proj_frac;    /**< GM distance as a fraction of the thickness
                                      (0 = gm_dist) */
         double slope;           /**< saturation slope of the cost */
-        int    invert_contrast; /**< -1 auto-detect, 0 T1/FLAIR, 1 T2/BOLD */
+        int    invert_contrast; /**< 0 T1/FLAIR, 1 T2/BOLD, -1 found at the
+                                     registered position */
         double grid_range_mm;   /**< half-width of the translation grid search (mm) */
         double grid_range_rad;  /**< half-width of a rotation grid (rad); the
                                      grid searches translations only */
@@ -219,9 +229,19 @@ extern "C"
      * The percent contrast at vertex i is (×100 following neuroreg/bbregister):
      *   c_i = 100 * (I_WM − I_GM) / (0.5*(I_WM + I_GM) + eps)
      *
-     * Cost = mean_i { 1 − tanh^2(slope * c_i) }  (lower = better alignment).
-     * With slope=0.5 (default) the cost saturates (≈0) once |c_i| ≳ 6 (6% contrast).
-     * For T2/BOLD pass invert_contrast != 0 to negate c_i.
+     * Cost = mean_i { 1 − tanh(slope * c_i) }  (lower = better alignment),
+     * the cost of Greve & Fischl (2009) as in FreeSurfer's mri_segreg: 0 for
+     * a saturated contrast of the expected sign, 1 without contrast, 2 for a
+     * saturated reversed one.  For T2/BOLD pass invert_contrast = 1 to negate
+     * c_i.  With slope=0.5 (default) it saturates once |c_i| ≳ 6 (6% contrast).
+     *
+     * A negative invert_contrast means the direction is not known:
+     * Cost = mean_i { 1 − tanh^2(slope * c_i) }, for which either sign counts.
+     * It finds the boundary whatever the polarity and is what
+     * CAT_BBReg_optimise() starts with in that case, but it is biased as a
+     * final cost, because it rewards the vertices with a reversed contrast too.
+     *
+     * Without any vertex inside the volume the cost is CAT_BBREG_COST_EMPTY.
      *
      * \param p               (in)  current 6-DOF rigid parameters
      * \param surfs           (in)  array of CAT_SurfData structures
@@ -233,7 +253,8 @@ extern "C"
      * \param gm_dist         (in)  absolute GM sampling offset (mm); overridden
      *                              per-vertex when thickness + gm_proj_frac are set
      * \param slope           (in)  saturation slope of the BBR cost function
-     * \param invert_contrast (in)  non-zero for T2/BOLD
+     * \param invert_contrast (in)  0 T1/FLAIR, 1 T2/BOLD; negative: direction
+     *                              unknown, either sign of the contrast counts
      * \return mean BBR cost (lower = better alignment)
      */
     double CAT_BBReg_cost(const CAT_RigidParams *p,
@@ -265,7 +286,8 @@ extern "C"
      * \param wm_dist         (in)  WM sampling offset (mm, positive)
      * \param gm_dist         (in)  absolute GM offset (mm); used when no thickness
      * \param slope           (in)  saturation slope of the cost function
-     * \param invert_contrast (in)  non-zero for T2/BOLD
+     * \param invert_contrast (in)  0 T1/FLAIR, 1 T2/BOLD; negative: direction
+     *                              unknown, either sign of the contrast counts
      * \return mean BBR cost (lower = better alignment)
      */
     double CAT_BBReg_cost_matrix(const double m[16],
@@ -280,10 +302,23 @@ extern "C"
                                  int invert_contrast);
 
     /**
-     * \brief Optimise the BBR cost function using a two-stage strategy.
+     * \brief Optimise the BBR cost function in two stages, three without a
+     *        contrast direction.
      *
      * Stage 1 — brute-force translation grid search over ±grid_range_mm.
      * Stage 2 — Powell's direction-set method for full 6-DOF refinement.
+     * Stage 3 — only without a contrast direction (invert_contrast < 0):
+     *           stages 1 and 2 then run with the cost for which either sign
+     *           counts, the direction is read at their result, and Powell
+     *           refines with the cost that uses it.  If the mean saturated
+     *           contrast there is below CAT_BBREG_MIN_CONTRAST, the result
+     *           of stage 2 is kept with a warning instead: a wrong direction
+     *           drives the surface onto the boundary of opposite polarity,
+     *           several mm away.
+     *
+     * The direction cannot be read at the start: more than about 3 mm from
+     * the solution the mean contrast is that of chance (right for 2 of 21
+     * starts on a real BOLD reference).
      *
      * \param p_init          (in)     initial 6-DOF parameters
      * \param p_best          (out)    optimised 6-DOF parameters
@@ -295,7 +330,7 @@ extern "C"
      * \param wm_dist         (in)     WM sampling offset (mm)
      * \param gm_dist         (in)     GM absolute sampling offset (mm)
      * \param slope           (in)     BBR cost saturation slope
-     * \param invert_contrast (in)     non-zero for T2/BOLD
+     * \param invert_contrast (in)     0 T1/FLAIR, 1 T2/BOLD, negative: find it
      * \param grid_range_mm   (in)     half-width of brute-force translation grid (mm)
      * \param grid_range_rad  (in)     half-width of brute-force rotation grid (rad)
      * \param grid_steps      (in)     steps per DOF in grid search
@@ -342,7 +377,9 @@ extern "C"
      * \param wm_dist         (in)  WM sampling offset (mm)
      * \param gm_dist         (in)  GM absolute sampling offset (mm)
      * \param slope           (in)  BBR cost saturation slope
-     * \param invert_contrast (in)  non-zero for T2/BOLD
+     * \param invert_contrast (in)  0 T1/FLAIR, 1 T2/BOLD; negative: read at
+     *                              p_init, a registered position, and left
+     *                              unknown below CAT_BBREG_MIN_CONTRAST
      * \param max_iter        (in)  maximum Powell iterations
      * \param tol             (in)  convergence tolerance for Powell
      * \param verbose         (in)  non-zero to print progress
@@ -374,14 +411,16 @@ extern "C"
      *   - T1 / FLAIR : WM brighter than GM  → returns 0
      *   - T2 / BOLD  : WM darker  than GM   → returns 1
      *
-     * The result can be passed directly as the \p invert_contrast argument to
-     * CAT_BBReg_cost() and CAT_BBReg_optimise().
+     * A diagnostic, which the registration does not use: with a negative
+     * \p invert_contrast CAT_BBReg_optimise() finds the direction itself, at
+     * its result.  The answer here is only as good as the position \p p.  At
+     * a registered position it is unambiguous; before the registration it is
+     * right only within about 3 mm of the solution, and beyond that the
+     * contrast is below the threshold or of the wrong sign (2 of 21 starts
+     * right on a real BOLD reference).
      *
-     * A call at the initial (pre-registration) transform is sufficient for
-     * data that are roughly aligned.  At least 100 valid vertices must fall
-     * inside the volume FOV and the absolute WM/GM contrast must exceed 1 %
-     * for a reliable detection; otherwise -1 is returned and the caller
-     * should fall back to a default (usually 0 = T1).
+     * At least 100 valid vertices must fall inside the volume FOV and the
+     * absolute WM/GM contrast must exceed 1 %; otherwise -1 is returned.
      *
      * \param p        (in)  rigid parameters used to transform surface points
      * \param surfs    (in)  array of CAT_SurfData structures

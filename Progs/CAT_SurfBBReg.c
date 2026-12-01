@@ -97,12 +97,12 @@ static ArgvInfo argTable[] =
          "Saturation slope of the BBR cost function."},
 
         {"-t2", ARGV_CONSTANT, (char *)1, (char *)&opts.invert_contrast,
-         "Force T2/BOLD contrast (WM darker than GM). Skips auto-detection."
-         " Default: auto-detect from surface WM/GM intensities."},
+         "T2/BOLD contrast (WM darker than GM)."
+         " Default: the direction is found at the registered position."},
 
         {"-t1", ARGV_CONSTANT, (char *)0, (char *)&opts.invert_contrast,
-         "Force T1/FLAIR contrast (WM brighter than GM). Skips auto-detection."
-         " Default: auto-detect from surface WM/GM intensities."},
+         "T1/FLAIR contrast (WM brighter than GM)."
+         " Default: the direction is found at the registered position."},
 
         {"-grid-range-mm", ARGV_FLOAT, (char *)1, (char *)&opts.grid_range_mm,
          "Half-width of Stage-1 brute-force translation search (mm)."},
@@ -215,8 +215,11 @@ usage(const char *exe)
             "  cost (equivalent to FreeSurfer ?h.cortex.label masking).\n\n"
             "  Thickness files (-lh-thickness / -rh-thickness) enable fractional GM\n"
             "  projection via -gm-proj-frac: d_gm = frac * thickness[i] per vertex.\n\n"
-            "  Contrast type (T1/FLAIR vs T2/BOLD) is auto-detected from the WM/GM\n"
-            "  intensity ratio at the initial position.  Override with -t1 or -t2.\n\n"
+            "  The cost is that of Greve & Fischl (2009), which needs the direction\n"
+            "  of the contrast: -t1 (WM brighter than GM) or -t2 (BOLD, WM darker).\n"
+            "  Without either the surface is first registered with a cost for which\n"
+            "  either sign counts, the direction is read there and the registration\n"
+            "  refined with it.  A wrong direction ends several mm off.\n\n"
             "Options:\n",
             exe);
     fprintf(stdout,
@@ -230,8 +233,8 @@ usage(const char *exe)
             "  -wm-dist <mm>           WM sampling offset (default: %g)\n"
             "  -gm-dist <mm>           Absolute GM sampling offset (default: %g)\n"
             "  -slope <val>            BBR cost saturation slope (default: %g)\n"
-            "  -t1                     Force T1/FLAIR contrast (WM > GM); skip auto-detect\n"
-            "  -t2                     Force T2/BOLD  contrast (WM < GM); skip auto-detect\n"
+            "  -t1                     T1/FLAIR contrast (WM > GM)\n"
+            "  -t2                     T2/BOLD  contrast (WM < GM)\n"
             "  -grid-range-mm <mm>     Stage-1 translation search range (default: %g)\n"
             "  -grid-range-rad <rad>   Stage-1 rotation range; unused, the grid searches\n"
             "                          translations only (default: %g)\n"
@@ -763,8 +766,9 @@ int main(int argc, char *argv[])
         else
             printf("GM dist: %.2f mm", opts.gm_dist);
         printf("  slope: %.3f  %s\n", opts.slope,
-               opts.invert_contrast == 1 ? "T2/BOLD (forced)"  :
-               opts.invert_contrast == 0 ? "T1/FLAIR (forced)" : "auto-detect");
+               opts.invert_contrast == 1 ? "T2/BOLD (-t2)"  :
+               opts.invert_contrast == 0 ? "T1/FLAIR (-t1)" :
+                                           "contrast found after stage 2");
         printf("Stage-1 grid: +/-%.1f mm, +/-%.3f rad, %d steps per DOF\n",
                opts.grid_range_mm, opts.grid_range_rad, opts.grid_steps);
     }
@@ -796,18 +800,9 @@ int main(int argc, char *argv[])
                    opts.fwhm_bbr, mv_fv[0], mv_fv[1], mv_fv[2]);
     }
 
-    /* --- Auto-detect contrast type if not forced by -t1 / -t2 --- */
-    if (opts.invert_contrast < 0)
-    {
-        int detected = CAT_BBReg_detect_contrast(&p_init,
-                                                 surfs, n_surfs,
-                                                 vol_bbr, nii_ptr, dims,
-                                                 opts.wm_dist, opts.gm_dist,
-                                                 verbose);
-        opts.invert_contrast = (detected >= 0) ? detected : 0;
-        if (detected < 0 && verbose)
-            printf("Contrast auto-detection inconclusive — defaulting to T1.\n");
-    }
+    /* Without -t1 / -t2 opts.invert_contrast stays negative and the library
+     * finds the contrast direction at the registered position: at the start
+     * the mean contrast says nothing unless the start is within about 3 mm. */
 
     /* --- Optimise --- */
     final_cost = CAT_BBReg_optimise(&p_init, &p_best,
