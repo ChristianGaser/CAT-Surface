@@ -60,11 +60,12 @@
  *    same voxel, so the result does not depend on the number of threads
  *  - a fast path for patches inside the volume; volumes with one slice
  *
- *  The classic estimator (CAT_OrnlmOptions::classic, and ornlm()) is the one
- *  from before these changes and is kept bit for bit, because its callers
- *  were tuned with it: absolute float weights exp(-d/h^2), the estimate
+ *  The classic estimator (CAT_OrnlmOptions::classic, and ornlm()) is the code
+ *  from before these changes, kept as it was because its callers were tuned
+ *  with it: absolute float weights exp(-d/h^2), the estimate
  *  sqrt(max(0, m2 - 2 sigma^2)) for every block, and the variance without the
- *  neighbours in the first slice.
+ *  neighbours in the first slice.  The two estimators share nothing but the
+ *  mirrored index.
  *
  *  CAT_OrnlmAdaptive() (CAT_OrnlmAdaptive.c) sets the strength from the noise
  *  of the image, as cat_vol_ornlm.m of CAT12 does for the CAT-SPM
@@ -90,6 +91,578 @@
    must not change. */
 #define ORNLM_CLASSIC_SLABS 16
 
+/* Mirror an index at the border of [0, n).  One reflection is enough for a
+   patch radius up to n; beyond that (a radius of 2 on a single slice) the
+   index would leave the volume, so it is held at the first voxel. */
+static int
+ornlm_mirror(int i, int n)
+{
+    if (i < 0)
+        i = -i;
+    if (i >= n)
+        i = 2 * n - i - 1;
+    return (i < 0) ? 0 : i;
+}
+
+/* ---------------------------------------------------------------------- */
+/* The classic estimator                                                   */
+/* ---------------------------------------------------------------------- */
+
+/* Function which compute the weighted average for one block */
+/**
+ * \brief Accumulate weighted block values for ONLM filtering.
+ *
+ * Adds squared intensity values from a 3D neighborhood into the
+ * running block accumulator, using mirrored boundary handling.
+ *
+ * \param ima             (in)  input image volume
+ * \param x               (in)  block center x index
+ * \param y               (in)  block center y index
+ * \param z               (in)  block center z index
+ * \param neighborhoodsize (in) half-size of block window
+ * \param average         (in/out) block accumulator array
+ * \param weight          (in)  weight for this block
+ * \param vol_size        (in)  volume dimensions [cols, rows, slices]
+ */
+static void Average_block_ornlm(float *ima, int x, int y, int z, int neighborhoodsize,
+                         float *average, float weight, const int *vol_size)
+{
+    int x_pos, y_pos, z_pos;
+    int is_outside;
+
+    int a, b, c;
+
+    int count = 0;
+
+    for (c = 0; c < (2 * neighborhoodsize + 1); c++)
+    {
+        for (b = 0; b < (2 * neighborhoodsize + 1); b++)
+        {
+            for (a = 0; a < (2 * neighborhoodsize + 1); a++)
+            {
+
+                is_outside = 0;
+                x_pos = x + a - neighborhoodsize;
+                y_pos = y + b - neighborhoodsize;
+                z_pos = z + c - neighborhoodsize;
+
+                if ((z_pos < 0) || (z_pos > vol_size[2] - 1))
+                    is_outside = 1;
+                if ((y_pos < 0) || (y_pos > vol_size[0] - 1))
+                    is_outside = 1;
+                if ((x_pos < 0) || (x_pos > vol_size[1] - 1))
+                    is_outside = 1;
+
+                if (is_outside)
+                    average[count] += ima[z * (vol_size[0] * vol_size[1]) + (x * vol_size[0]) + y] * ima[z * (vol_size[0] * vol_size[1]) + (x * vol_size[0]) + y] * weight;
+                else
+                    average[count] += ima[z_pos * (vol_size[0] * vol_size[1]) + (x_pos * vol_size[0]) + y_pos] * ima[z_pos * (vol_size[0] * vol_size[1]) + (x_pos * vol_size[0]) + y_pos] * weight;
+
+                count++;
+            }
+        }
+    }
+}
+
+/* Function which computes the value assigned to each voxel */
+/**
+ * \brief Update voxel estimates from accumulated ONLM block weights.
+ *
+ * Converts accumulated block energies into denoised estimates and
+ * updates the running estimate and label (count) volumes.
+ *
+ * \param Estimate        (in/out) running estimate accumulator
+ * \param Label           (in/out) contribution counts per voxel
+ * \param x               (in)  block center x index
+ * \param y               (in)  block center y index
+ * \param z               (in)  block center z index
+ * \param neighborhoodsize (in) half-size of block window
+ * \param average         (in)  block accumulator array
+ * \param global_sum      (in)  sum of weights for this block
+ * \param vol_size        (in)  volume dimensions [cols, rows, slices]
+ * \param hh              (in)  2*sigma^2 term for Rician correction
+ */
+static void Value_block_ornlm(float *Estimate, unsigned short *Label, int x, int y, int z,
+                       int neighborhoodsize, float *average, float global_sum,
+                       const int *vol_size, float hh)
+{
+    int x_pos, y_pos, z_pos;
+    int is_outside;
+    float value = 0.0f;
+    float denoised_value = 0.0f;
+    unsigned short label = 0;
+    int count = 0;
+    int a, b, c;
+
+    for (c = 0; c < (2 * neighborhoodsize + 1); c++)
+    {
+        for (b = 0; b < (2 * neighborhoodsize + 1); b++)
+        {
+            for (a = 0; a < (2 * neighborhoodsize + 1); a++)
+            {
+
+                is_outside = 0;
+                x_pos = x + a - neighborhoodsize;
+                y_pos = y + b - neighborhoodsize;
+                z_pos = z + c - neighborhoodsize;
+
+                if ((z_pos < 0) || (z_pos > vol_size[2] - 1))
+                    is_outside = 1;
+                if ((y_pos < 0) || (y_pos > vol_size[0] - 1))
+                    is_outside = 1;
+                if ((x_pos < 0) || (x_pos > vol_size[1] - 1))
+                    is_outside = 1;
+
+                if (!is_outside)
+                {
+                    value = Estimate[z_pos * (vol_size[0] * vol_size[1]) + (x_pos * vol_size[0]) + y_pos];
+                    denoised_value = (average[count] / global_sum) - hh;
+                    if (denoised_value > 0)
+                        denoised_value = sqrt(denoised_value);
+                    else
+                        denoised_value = 0.0f;
+
+                    value += denoised_value;
+                    label = Label[(y_pos + x_pos * vol_size[0] + z_pos * vol_size[0] * vol_size[1])];
+                    Estimate[z_pos * (vol_size[0] * vol_size[1]) + (x_pos * vol_size[0]) + y_pos] = value;
+                    Label[(y_pos + x_pos * vol_size[0] + z_pos * vol_size[0] * vol_size[1])] = label + 1;
+                }
+                count++;
+            }
+        }
+    }
+}
+
+/**
+ * \brief Compute patch distance between two 3D neighborhoods.
+ *
+ * Computes average squared difference between two patches centered at
+ * (x,y,z) and (nx,ny,nz), using mirrored boundary handling.
+ *
+ * \param ima (in)  input image volume
+ * \param x   (in)  first patch center x
+ * \param y   (in)  first patch center y
+ * \param z   (in)  first patch center z
+ * \param nx  (in)  second patch center x
+ * \param ny  (in)  second patch center y
+ * \param nz  (in)  second patch center z
+ * \param f   (in)  half-size of patch window
+ * \param sx  (in)  volume size in x
+ * \param sy  (in)  volume size in y
+ * \param sz  (in)  volume size in z
+ * \return Average squared distance between patches
+ */
+static float distance_ornlm(float *ima, int x, int y, int z,
+                     int nx, int ny, int nz, int f,
+                     int sx, int sy, int sz)
+{
+    float d, acu, distancetotal;
+    int i, j, k, ni1, nj1, ni2, nj2, nk1, nk2;
+
+    acu = 0;
+    distancetotal = 0;
+
+    for (k = -f; k <= f; k++)
+    {
+        for (i = -f; i <= f; i++)
+        {
+            for (j = -f; j <= f; j++)
+            {
+                ni1 = x + i;
+                nj1 = y + j;
+                nk1 = z + k;
+                ni2 = nx + i;
+                nj2 = ny + j;
+                nk2 = nz + k;
+
+                ni1 = ornlm_mirror(ni1, sx);
+                nj1 = ornlm_mirror(nj1, sy);
+                nk1 = ornlm_mirror(nk1, sz);
+                ni2 = ornlm_mirror(ni2, sx);
+                nj2 = ornlm_mirror(nj2, sy);
+                nk2 = ornlm_mirror(nk2, sz);
+
+                float diff = ima[nk1 * (sx * sy) + (ni1 * sy) + nj1] - ima[nk2 * (sx * sy) + (ni2 * sy) + nj2];
+                distancetotal += diff * diff;
+                acu += 1;
+            }
+        }
+    }
+
+    d = distancetotal / acu;
+    return d;
+}
+
+typedef struct
+{
+    int rows;
+    int cols;
+    int slices;
+    float *in_image;
+    float *means_image;
+    float *var_image;
+    float *estimate;
+    unsigned short *label;
+    int ini;
+    int fin;
+    int radioB;      /* v */
+    int radioS;      /* f */
+    float hh;        /* 2*h*h */
+    float inv_h2;    /* 1/(h*h) */
+    const int *dims; /* dims pointer for Average_block_ornlm */
+} ornlm_classic_arg;
+
+/* One slab of the classic estimator: its block slices in ascending order. */
+static void *
+ornlm_classic_worker(void *pArguments)
+{
+    ornlm_classic_arg arg = *(ornlm_classic_arg *)pArguments;
+
+    const int cols = arg.cols;
+    const int rows = arg.rows;
+    const int slices = arg.slices;
+    float *ima = arg.in_image;
+    float *means = arg.means_image;
+    float *variances = arg.var_image;
+    float *Estimate = arg.estimate;
+    unsigned short *Label = arg.label;
+    const int ini = arg.ini;
+    const int fin = arg.fin;
+    const int v = arg.radioB;
+    const int f = arg.radioS;
+    const float hh = arg.hh;
+    const float inv_h2 = arg.inv_h2;
+    const int *dims = arg.dims;
+
+    const float epsilon = 1e-5f;
+    const float mu1 = 0.9f;
+    const float var1 = 0.5f;
+
+    const int Ndims = (2 * f + 1) * (2 * f + 1) * (2 * f + 1);
+    float *average = SAFE_MALLOC(float, Ndims);
+    if (!average)
+    {
+        return NULL;
+    }
+
+    int k, i, j, ii, jj, kk, ni, nj, nk, init;
+    float totalweight, wmax, d, t1, t2;
+
+    for (k = ini; k < fin; k += 2)
+    {
+        for (i = 0; i < rows; i += 2)
+        {
+            for (j = 0; j < cols; j += 2)
+            {
+
+                for (init = 0; init < Ndims; ++init)
+                    average[init] = 0.0f;
+                totalweight = 0.0f;
+
+                if ((means[k * (cols * rows) + (i * cols) + j] > epsilon) &&
+                    (variances[k * (cols * rows) + (i * cols) + j] > epsilon))
+                {
+
+                    wmax = 0.0f;
+
+                    for (kk = -v; kk <= v; kk++)
+                    {
+                        for (ii = -v; ii <= v; ii++)
+                        {
+                            for (jj = -v; jj <= v; jj++)
+                            {
+
+                                if (ii == 0 && jj == 0 && kk == 0)
+                                    continue;
+
+                                ni = i + ii;
+                                nj = j + jj;
+                                nk = k + kk;
+
+                                if (ni >= 0 && nj >= 0 && nk >= 0 &&
+                                    ni < rows && nj < cols && nk < slices)
+                                {
+
+                                    if ((means[nk * (cols * rows) + (ni * cols) + nj] > epsilon) &&
+                                        (variances[nk * (cols * rows) + (ni * cols) + nj] > epsilon))
+                                    {
+
+                                        t1 = (means[k * (cols * rows) + (i * cols) + j]) /
+                                             (means[nk * (cols * rows) + (ni * cols) + nj]);
+                                        t2 = (variances[k * (cols * rows) + (i * cols) + j]) /
+                                             (variances[nk * (cols * rows) + (ni * cols) + nj]);
+
+                                        if (t1 > mu1 && t1 < (1.0f / mu1) && t2 > var1 && t2 < (1.0f / var1))
+                                        {
+
+                                            d = distance_ornlm(ima, i, j, k, ni, nj, nk, f,
+                                                               rows, cols, slices);
+
+                                            /* original weight: exp(-d/(h*h)) */
+                                            float w = expf(-d * inv_h2);
+
+                                            if (w > wmax)
+                                                wmax = w;
+
+                                            Average_block_ornlm(ima, ni, nj, nk, f, average, w, dims);
+                                            totalweight += w;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (wmax == 0.0f)
+                        wmax = 1.0f;
+
+                    Average_block_ornlm(ima, i, j, k, f, average, wmax, dims);
+                    totalweight += wmax;
+
+                    if (totalweight != 0.0f)
+                    {
+                        Value_block_ornlm(Estimate, Label, i, j, k, f, average, totalweight, dims, hh);
+                    }
+                }
+                else
+                {
+                    wmax = 1.0f;
+                    Average_block_ornlm(ima, i, j, k, f, average, wmax, dims);
+                    totalweight += wmax;
+
+                    Value_block_ornlm(Estimate, Label, i, j, k, f, average, totalweight, dims, hh);
+                }
+            }
+        }
+    }
+
+    free(average);
+    return NULL;
+}
+
+/**
+ * \brief The classic estimator: ornlm() as it was before CAT_Ornlm().
+ *
+ * This block is the former code and must stay as it is.  Its results feed
+ * projection_based_thickness(), which amplifies rounding differences, and
+ * they depend on the shape of every float expression: sharing the sums with
+ * the estimator below changed 0.2% of the voxels by 1e-8 under GCC -O3 on
+ * aarch64, where contraction to fused multiply-adds differed between the two
+ * forms.  Changed are only integers: the mirrored index is held inside the
+ * volume, the slabs are at least 2 f slices thick, the block counts no
+ * longer wrap at 255 and the threads come from cat_parallel_run().
+ *
+ * \param ima       (in/out) input image volume, filtered in-place
+ * \param v         (in)  search window half-size
+ * \param f         (in)  patch window half-size
+ * \param h         (in)  filtering parameter
+ * \param sigma     (in)  noise standard deviation for Rician correction
+ * \param dims      (in)  volume dimensions [cols, rows, slices]
+ * \param normalize (in)  non-zero to scale the image to a maximum of 1 first
+ */
+static void
+ornlm_classic(float *ima, int v, int f, float h, float sigma, const int *dims,
+              int normalize)
+{
+    float *means, *variances, *Estimate, *ima_out;
+    unsigned short *Label;
+    float mean, var, hh;
+    double max_val = 0.0;
+
+    int vol;
+    int i, j, k, ii, jj, kk, ni, nj, nk, indice;
+
+    vol = dims[0] * dims[1] * dims[2];
+
+    /* normalize image to 0..1 to make parameter invariant to scaling */
+    if (normalize)
+        max_val = get_max(ima, vol, 0, DT_FLOAT32);
+    if (max_val > 0.0)
+    {
+        for (i = 0; i < vol; i++)
+            ima[i] /= (float)max_val;
+    }
+
+    hh = 2.0f * sigma * sigma;
+
+    ima_out = SAFE_MALLOC(float, vol);
+    means = SAFE_MALLOC(float, vol);
+    variances = SAFE_MALLOC(float, vol);
+    Estimate = SAFE_MALLOC(float, vol);
+    Label = SAFE_MALLOC(unsigned short, vol);
+
+    for (i = 0; i < vol; i++)
+    {
+        Estimate[i] = 0.0f;
+        Label[i] = 0;
+        ima_out[i] = 0.0f;
+    }
+
+    /* local means */
+    for (k = 0; k < dims[2]; k++)
+    {
+        for (i = 0; i < dims[1]; i++)
+        {
+            for (j = 0; j < dims[0]; j++)
+            {
+                mean = 0.0f;
+                indice = 0;
+
+                for (ii = -1; ii <= 1; ii++)
+                {
+                    for (jj = -1; jj <= 1; jj++)
+                    {
+                        for (kk = -1; kk <= 1; kk++)
+                        {
+                            ni = ornlm_mirror(i + ii, dims[1]);
+                            nj = ornlm_mirror(j + jj, dims[0]);
+                            nk = ornlm_mirror(k + kk, dims[2]);
+
+                            mean += ima[nk * (dims[0] * dims[1]) + (ni * dims[0]) + nj];
+                            indice += 1;
+                        }
+                    }
+                }
+                means[k * (dims[0] * dims[1]) + (i * dims[0]) + j] = mean / (float)indice;
+            }
+        }
+    }
+
+    /* local variances */
+    for (k = 0; k < dims[2]; k++)
+    {
+        for (i = 0; i < dims[1]; i++)
+        {
+            for (j = 0; j < dims[0]; j++)
+            {
+                var = 0.0f;
+                indice = 0;
+
+                for (ii = -1; ii <= 1; ii++)
+                {
+                    for (jj = -1; jj <= 1; jj++)
+                    {
+                        for (kk = -1; kk <= 1; kk++)
+                        {
+                            ni = i + ii;
+                            nj = j + jj;
+                            nk = k + kk;
+                            if (ni >= 0 && nj >= 0 && nk > 0 && ni < dims[1] && nj < dims[0] && nk < dims[2])
+                            {
+                                float diff = ima[nk * (dims[0] * dims[1]) + (ni * dims[0]) + nj] -
+                                             means[k * (dims[0] * dims[1]) + (i * dims[0]) + j];
+                                var += diff * diff;
+                                indice += 1;
+                            }
+                        }
+                    }
+                }
+                if (indice > 1)
+                    var /= (float)(indice - 1);
+                else
+                    var = 0.0f;
+                variances[k * (dims[0] * dims[1]) + (i * dims[0]) + j] = var;
+            }
+        }
+    }
+
+    /* The volume is cut into slabs along z, each with its own grid of block
+     * slices -- the grid of a slab starts at its first slice, so the number
+     * of slabs is part of the result.  A block writes f slices beyond its
+     * slab, so neighbouring slabs share slices, and float sums depend on the
+     * order of their contributions.  Slabs of the same parity do not touch as
+     * long as each is at least 2 f slices thick: the even ones run first and
+     * the odd ones second, which keeps the result reproducible.  (They used
+     * to be two slices thick whatever f was, so with f >= 2 and fewer than
+     * 32 f slices two threads wrote the same voxels.) */
+    {
+        const int min_thick = 2 * (f > 1 ? f : 1);
+        int Nthreads = dims[2] / min_thick < ORNLM_CLASSIC_SLABS ? dims[2] / min_thick
+                                                                 : ORNLM_CLASSIC_SLABS;
+        int pass, n;
+        ornlm_classic_arg *ThreadArgs;
+
+        if (Nthreads < 1)
+            Nthreads = 1;
+
+        ThreadArgs = SAFE_CALLOC(ornlm_classic_arg, Nthreads);
+
+        for (pass = 0; pass < 2; pass++)
+        {
+            n = 0;
+            for (i = pass; i < Nthreads; i += 2)
+            {
+                ThreadArgs[n].cols = dims[0];
+                ThreadArgs[n].rows = dims[1];
+                ThreadArgs[n].slices = dims[2];
+                ThreadArgs[n].in_image = ima;
+                ThreadArgs[n].means_image = means;
+                ThreadArgs[n].var_image = variances;
+                ThreadArgs[n].estimate = Estimate;
+                ThreadArgs[n].label = Label;
+                ThreadArgs[n].ini = (i * dims[2]) / Nthreads;
+                ThreadArgs[n].fin = ((i + 1) * dims[2]) / Nthreads;
+                ThreadArgs[n].radioB = v;
+                ThreadArgs[n].radioS = f;
+                ThreadArgs[n].hh = hh;
+                ThreadArgs[n].inv_h2 = 1.0f / (h * h);
+                ThreadArgs[n].dims = dims;
+                n++;
+            }
+            if (n > 0)
+                cat_parallel_run(n, ornlm_classic_worker, ThreadArgs, sizeof(ornlm_classic_arg));
+        }
+
+        free(ThreadArgs);
+    }
+
+    /* Aggregation of the estimators (i.e. means computation) */
+    for (k = 0; k < dims[2]; k++)
+    {
+        for (i = 0; i < dims[1]; i++)
+        {
+            for (j = 0; j < dims[0]; j++)
+            {
+                unsigned short label = Label[k * (dims[0] * dims[1]) + (i * dims[0]) + j];
+
+                if (label == 0)
+                {
+                    ima_out[k * (dims[0] * dims[1]) + (i * dims[0]) + j] =
+                        ima[k * (dims[0] * dims[1]) + (i * dims[0]) + j];
+                }
+                else
+                {
+                    float estimate = Estimate[k * (dims[0] * dims[1]) + (i * dims[0]) + j];
+                    estimate /= (float)label;
+                    ima_out[k * (dims[0] * dims[1]) + (i * dims[0]) + j] = estimate;
+                }
+            }
+        }
+    }
+
+    /* Return filtered image to input */
+    if (max_val > 0.0)
+    {
+        for (i = 0; i < vol; i++)
+            ima[i] = ima_out[i] * (float)max_val;
+    }
+    else
+    {
+        for (i = 0; i < vol; i++)
+            ima[i] = ima_out[i];
+    }
+
+    free(means);
+    free(variances);
+    free(Estimate);
+    free(Label);
+    free(ima_out);
+}
+
+/* ---------------------------------------------------------------------- */
+/* The estimator of CAT12                                                  */
+/* ---------------------------------------------------------------------- */
+
 /* What one worker needs: the volumes, the parameters and its block slices. */
 typedef struct
 {
@@ -103,9 +676,7 @@ typedef struct
     int v;                  /* radius of the search volume */
     int f;                  /* radius of the patch */
     int Ndims;              /* voxels of a patch */
-    int classic;            /* estimator from before the Rician rework */
     float h;                /* smoothing parameter */
-    float inv_h2;           /* classic: 1 / h^2 in single precision */
     double hh;              /* 2 sigma^2 where there is no map */
     int k0, kstep, kend;    /* block slices k0, k0 + kstep, ... < kend */
 } ornlm_arg;
@@ -125,19 +696,6 @@ ornlm_inside(int x, int y, int z, int f, const int *d)
 {
     return x - f >= 0 && x + f < d[1] && y - f >= 0 && y + f < d[0] &&
            z - f >= 0 && z + f < d[2];
-}
-
-/* Mirror an index at the border of [0, n).  One reflection is enough for a
-   patch radius up to n; beyond that (a radius of 2 on a single slice) the
-   index would leave the volume, so it is held at the first voxel. */
-static int
-ornlm_mirror(int i, int n)
-{
-    if (i < 0)
-        i = -i;
-    if (i >= n)
-        i = 2 * n - i - 1;
-    return (i < 0) ? 0 : i;
 }
 
 /**
@@ -206,54 +764,26 @@ ornlm_distance_inside(const float *ima, int c1, int c2, const int *off, int n)
 /**
  * \brief Add one patch to the weighted sums of a block.
  *
- * Patch voxels outside the volume take the value of the patch centre.  The
- * classic estimator sums the squares only, in single precision as it always
- * did (a2 then holds floats and a1 is not used).
+ * Patch voxels outside the volume take the value of the patch centre.
  *
- * \param ima     (in)     image volume
- * \param x       (in)     patch centre x
- * \param y       (in)     patch centre y
- * \param z       (in)     patch centre z
- * \param f       (in)     radius of the patch
- * \param a1      (in/out) weighted sum of the values per patch voxel
- * \param a2      (in/out) weighted sum of the squared values per patch voxel
- * \param w       (in)     weight of the patch
- * \param d       (in)     volume dimensions {cols, rows, slices}
- * \param off     (in)     offsets of the patch voxels
- * \param n       (in)     voxels of a patch
- * \param classic (in)     non-zero for the classic estimator
+ * \param ima (in)     image volume
+ * \param x   (in)     patch centre x
+ * \param y   (in)     patch centre y
+ * \param z   (in)     patch centre z
+ * \param f   (in)     radius of the patch
+ * \param a1  (in/out) weighted sum of the values per patch voxel
+ * \param a2  (in/out) weighted sum of the squared values per patch voxel
+ * \param w   (in)     weight of the patch
+ * \param d   (in)     volume dimensions {cols, rows, slices}
+ * \param off (in)     offsets of the patch voxels
+ * \param n   (in)     voxels of a patch
  */
 static void
 ornlm_average_block(const float *ima, int x, int y, int z, int f, double *a1,
-                    double *a2, double w, const int *d, const int *off, int n,
-                    int classic)
+                    double *a2, double w, const int *d, const int *off, int n)
 {
     int a, b, c, xp, yp, zp, cnt, ci;
     double val;
-    float vf;
-
-    if (classic)
-    {
-        for (c = -f, cnt = 0; c <= f; c++)
-        {
-            for (a = -f; a <= f; a++)
-            {
-                for (b = -f; b <= f; b++, cnt++)
-                {
-                    xp = x + a;
-                    yp = y + b;
-                    zp = z + c;
-                    if (zp < 0 || zp > d[2] - 1 || yp < 0 || yp > d[0] - 1 ||
-                        xp < 0 || xp > d[1] - 1)
-                        vf = ima[z * (d[0] * d[1]) + (x * d[0]) + y];
-                    else
-                        vf = ima[zp * (d[0] * d[1]) + (xp * d[0]) + yp];
-                    a2[cnt] = (double)((float)a2[cnt] + vf * vf * (float)w);
-                }
-            }
-        }
-        return;
-    }
 
     if (ornlm_inside(x, y, z, f, d))
     {
@@ -299,30 +829,18 @@ ornlm_average_block(const float *ima, int x, int y, int z, int f, double *a1,
  * their spread as well.  It is at least 0.1 sqrt(m2), so the background stays
  * dark without turning into zeros.  hh = 0 gives the signed mean m1.
  *
- * The classic estimate is sqrt(max(0, m2 - hh)) for every block, hh = 0
- * included: low intensities and NaN become 0 and the sign is lost.
- *
- * \param s1      (in) weighted sum of the values
- * \param s2      (in) weighted sum of the squared values
- * \param gs      (in) sum of the weights
- * \param hh      (in) 2 sigma^2
- * \param classic (in) non-zero for the classic estimator
+ * \param s1 (in) weighted sum of the values
+ * \param s2 (in) weighted sum of the squared values
+ * \param gs (in) sum of the weights
+ * \param hh (in) 2 sigma^2
  * \return estimate of the voxel
  */
 static float
-ornlm_rician_value(double s1, double s2, double gs, double hh, int classic)
+ornlm_rician_value(double s1, double s2, double gs, double hh)
 {
-    double m1, m2, a2;
+    const double m1 = s1 / gs, m2 = s2 / gs;
+    double a2;
 
-    if (classic)
-    {
-        float df = (float)s2 / (float)gs - (float)hh;
-
-        return (df > 0) ? (float)sqrt(df) : 0.0f;
-    }
-
-    m1 = s1 / gs;
-    m2 = s2 / gs;
     if (hh <= 0.0)
         return (float)m1;
 
@@ -349,12 +867,11 @@ ornlm_rician_value(double s1, double s2, double gs, double hh, int classic)
  * \param off     (in)     offsets of the patch voxels
  * \param n       (in)     voxels of a patch
  * \param hh      (in)     2 sigma^2
- * \param classic (in)     non-zero for the classic estimator
  */
 static void
 ornlm_value_block(float *E, int x, int y, int z, int f, const double *a1,
                   const double *a2, double gs, const int *d, const int *off,
-                  int n, double hh, int classic)
+                  int n, double hh)
 {
     int a, b, c, xp, yp, zp, cnt, ci;
 
@@ -362,7 +879,7 @@ ornlm_value_block(float *E, int x, int y, int z, int f, const double *a1,
     {
         ci = z * d[0] * d[1] + x * d[0] + y;
         for (cnt = 0; cnt < n; cnt++)
-            E[ci + off[cnt]] += ornlm_rician_value(a1[cnt], a2[cnt], gs, hh, classic);
+            E[ci + off[cnt]] += ornlm_rician_value(a1[cnt], a2[cnt], gs, hh);
         return;
     }
 
@@ -379,7 +896,7 @@ ornlm_value_block(float *E, int x, int y, int z, int f, const double *a1,
                 if (!(zp < 0 || zp > d[2] - 1 || yp < 0 || yp > d[0] - 1 ||
                       xp < 0 || xp > d[1] - 1))
                     E[zp * (d[0] * d[1]) + (xp * d[0]) + yp] +=
-                        ornlm_rician_value(a1[cnt], a2[cnt], gs, hh, classic);
+                        ornlm_rician_value(a1[cnt], a2[cnt], gs, hh);
                 cnt++;
             }
         }
@@ -486,44 +1003,34 @@ ornlm_process_slice(const ornlm_arg *A, int k, ornlm_scratch *S)
                     }
                 }
 
-                /* pass 2: the weights.  Relative to the best patch they
-                   cannot underflow; the classic ones are absolute and float */
+                /* pass 2: the weights, relative to the best patch, where
+                   they cannot underflow */
                 wmax = 0.0;
                 for (ci = 0; ci < nc; ci++)
                 {
-                    if (A->classic)
-                        w = (double)expf(-S->cd[ci] * A->inv_h2);
-                    else
-                        w = exp(-((double)S->cd[ci] - (double)dmin) / h2);
+                    w = exp(-((double)S->cd[ci] - (double)dmin) / h2);
                     if (w > wmax)
                         wmax = w;
                     ornlm_average_block(ima, S->cni[ci], S->cnj[ci], S->cnk[ci], f,
-                                        a1, a2, w, d, off, n, A->classic);
-                    if (A->classic)
-                        totalweight = (double)((float)totalweight + (float)w);
-                    else
-                        totalweight += w;
+                                        a1, a2, w, d, off, n);
+                    totalweight += w;
                 }
                 if (wmax == 0.0)
                     wmax = 1.0;
 
                 /* the block itself with the largest weight */
-                ornlm_average_block(ima, i, j, k, f, a1, a2, wmax, d, off, n, A->classic);
-                if (A->classic)
-                    totalweight = (double)((float)totalweight + (float)wmax);
-                else
-                    totalweight += wmax;
+                ornlm_average_block(ima, i, j, k, f, a1, a2, wmax, d, off, n);
+                totalweight += wmax;
 
                 /* without a similar patch there is nothing to correct */
                 ornlm_value_block(A->fima, i, j, k, f, a1, a2, totalweight, d, off, n,
-                                  (A->classic || nc > 0) ? hb : 0.0, A->classic);
+                                  (nc > 0) ? hb : 0.0);
             }
             else
             {
                 /* flat block: keep the input */
-                ornlm_average_block(ima, i, j, k, f, a1, a2, 1.0, d, off, n, A->classic);
-                ornlm_value_block(A->fima, i, j, k, f, a1, a2, 1.0, d, off, n,
-                                  A->classic ? hb : 0.0, A->classic);
+                ornlm_average_block(ima, i, j, k, f, a1, a2, 1.0, d, off, n);
+                ornlm_value_block(A->fima, i, j, k, f, a1, a2, 1.0, d, off, n, 0.0);
             }
         }
     }
@@ -561,21 +1068,19 @@ ornlm_worker(void *p)
  * \brief Local 3x3x3 mean and variance that preselect the candidates.
  *
  * The mean mirrors the image at the border; the variance uses the neighbours
- * inside the volume only.  The classic variance also leaves out the
- * neighbours in the first slice, an old slip that its results depend on.
+ * inside the volume only.  (The classic variance also leaves out those in
+ * the first slice.)
  *
  * \param ima       (in)  image volume
  * \param means     (out) local mean
  * \param variances (out) local variance
  * \param dims      (in)  volume dimensions {cols, rows, slices}
- * \param classic   (in)  non-zero for the classic estimator
  */
 static void
 ornlm_local_stats(const float *ima, float *means, float *variances,
-                  const int *dims, int classic)
+                  const int *dims)
 {
     const int sxy = dims[0] * dims[1];
-    const int nk0 = classic ? 1 : 0;
     int i, j, k, ii, jj, kk, ni, nj, nk, indice;
     float mean, var, m, df;
 
@@ -625,7 +1130,7 @@ ornlm_local_stats(const float *ima, float *means, float *variances,
                             ni = i + ii;
                             nj = j + jj;
                             nk = k + kk;
-                            if (ni >= 0 && nj >= 0 && nk >= nk0 &&
+                            if (ni >= 0 && nj >= 0 && nk >= 0 &&
                                 ni < dims[1] && nj < dims[0] && nk < dims[2])
                             {
                                 df = ima[nk * sxy + (ni * dims[0]) + nj] - m;
@@ -642,8 +1147,8 @@ ornlm_local_stats(const float *ima, float *means, float *variances,
     }
 }
 
-/* Run the workers of one pass and count, per slice, the block slices that
-   write to it.  Workers of one pass never write the same voxel. */
+/* Run the workers of one phase and count, per slice, the block slices that
+   write to it.  Workers of one phase never write the same voxel. */
 static void
 ornlm_run_pass(ornlm_arg *args, int n, int f, int nslices, int *zcount)
 {
@@ -669,8 +1174,11 @@ ornlm_run_pass(ornlm_arg *args, int n, int f, int nslices, int *zcount)
 /**
  * \brief Set the options of CAT_Ornlm() to their defaults.
  *
- * The estimator of CAT12 with its Rician correction for sigma = h, h and
- * sigma as fractions of the image maximum, NaN voxels left as they come out.
+ * The estimator of CAT12 with h as a fraction of the image maximum, no
+ * Rician correction and NaN voxels left as they come out.  CAT12 corrects for
+ * sigma = h when it is given no sigma (here: sigma < 0); that fits an h that
+ * is the noise SD, and darkens the image for a larger one, as an h relative
+ * to the maximum usually is.
  *
  * \param opt (out) options to initialise
  */
@@ -681,7 +1189,7 @@ void CAT_OrnlmOptionsInit(CAT_OrnlmOptions *opt)
 
     opt->classic = 0;
     opt->normalize = 1;
-    opt->sigma = -1.0f;
+    opt->sigma = 0.0f;
     opt->sigma_map = NULL;
     opt->replace_nan = 0;
     opt->nan_value = 0.0f;
@@ -703,8 +1211,8 @@ void CAT_OrnlmOptionsInit(CAT_OrnlmOptions *opt)
  * sigma, see CAT_OrnlmOptions.  The result does not depend on the number of
  * threads.
  *
- * With CAT_OrnlmOptions::classic the estimator is the one this function
- * replaced; ornlm() calls it and returns what it always did.
+ * With CAT_OrnlmOptions::classic the former code runs instead (ornlm_classic());
+ * ornlm() calls it and returns what it always did.  It takes no sigma map.
  *
  * \param ima     (in/out) image volume, filtered in place
  * \param dims    (in)     volume dimensions {cols, rows, slices}; one slice
@@ -714,7 +1222,8 @@ void CAT_OrnlmOptionsInit(CAT_OrnlmOptions *opt)
  * \param h       (in)     smoothing parameter; <= 0 returns the input
  * \param options (in)     options, NULL for the defaults of
  *                         CAT_OrnlmOptionsInit()
- * \return 0 on success, 1 for invalid arguments
+ * \return 0 on success, 1 for invalid arguments (also a sigma map with
+ *         classic)
  */
 int CAT_Ornlm(float *ima, const int *dims, int v, int f, float h,
               const CAT_OrnlmOptions *options)
@@ -725,7 +1234,7 @@ int CAT_Ornlm(float *ima, const int *dims, int v, int f, float h,
     int *off, *zcount;
     double max_val = 0.0;
     float sigma, scale = 0.0f;
-    int vol, sxy, i, j, k, ii, jj, kk, cnt, nargs, pass;
+    int vol, sxy, i, j, k, ii, jj, kk, cnt, nargs, pass, nphase, nthreads;
 
     if (!ima || !dims || v < 0 || f < 0 ||
         dims[0] < 1 || dims[1] < 1 || dims[2] < 1)
@@ -735,6 +1244,8 @@ int CAT_Ornlm(float *ima, const int *dims, int v, int f, float h,
         opt = *options;
     else
         CAT_OrnlmOptionsInit(&opt);
+    if (opt.classic && opt.sigma_map)
+        return 1;
 
     vol = dims[0] * dims[1] * dims[2];
     sxy = dims[0] * dims[1];
@@ -749,6 +1260,31 @@ int CAT_Ornlm(float *ima, const int *dims, int v, int f, float h,
                 if (isnan(ima[i]))
                     ima[i] = opt.nan_value;
             }
+        }
+        return 0;
+    }
+    sigma = (opt.sigma < 0.0f) ? h : opt.sigma;
+
+    if (opt.classic)
+    {
+        /* the classic estimator turns NaN into 0, so remember where it was */
+        unsigned char *was_nan = NULL;
+
+        if (opt.replace_nan)
+        {
+            was_nan = SAFE_MALLOC(unsigned char, vol);
+            for (i = 0; i < vol; i++)
+                was_nan[i] = isnan(ima[i]) != 0;
+        }
+        ornlm_classic(ima, v, f, h, sigma, dims, opt.normalize);
+        if (was_nan)
+        {
+            for (i = 0; i < vol; i++)
+            {
+                if (was_nan[i])
+                    ima[i] = opt.nan_value;
+            }
+            free(was_nan);
         }
         return 0;
     }
@@ -784,10 +1320,9 @@ int CAT_Ornlm(float *ima, const int *dims, int v, int f, float h,
     fima = SAFE_CALLOC(float, vol);
     zcount = SAFE_CALLOC(int, dims[2]);
 
-    ornlm_local_stats(ima, means, variances, dims, opt.classic);
+    ornlm_local_stats(ima, means, variances, dims);
 
     /* the Rician term 2 sigma^2; with a map it is taken per block */
-    sigma = (opt.sigma < 0.0f) ? h : opt.sigma;
     proto.ima = ima;
     proto.means = means;
     proto.variances = variances;
@@ -797,72 +1332,33 @@ int CAT_Ornlm(float *ima, const int *dims, int v, int f, float h,
     proto.off = off;
     proto.v = v;
     proto.f = f;
-    proto.classic = opt.classic;
     proto.h = h;
-    proto.inv_h2 = 1.0f / (h * h);
-    proto.hh = opt.classic ? (double)(2.0f * sigma * sigma)
-                           : 2.0 * (double)sigma * (double)sigma;
+    proto.hh = 2.0 * (double)sigma * (double)sigma;
 
-    if (opt.classic)
+    /* Block slices are 2 apart and write f slices to either side, so those
+       of one phase (index modulo f + 1) are disjoint.  The phases run one
+       after the other: every voxel receives its contributions in a fixed
+       order, whatever the number of threads. */
+    nphase = f + 1;
+    nthreads = (opt.nthreads > 0) ? opt.nthreads : ORNLM_NTHREADS;
+    if (nthreads > ORNLM_MAX_NTHREADS)
+        nthreads = ORNLM_MAX_NTHREADS;
+    args = SAFE_CALLOC(ornlm_arg, nthreads);
+    for (pass = 0; pass < nphase; pass++)
     {
-        /* The volume is cut into slabs along z, each with its own grid of
-           block slices.  A block writes f slices beyond its slab, so
-           neighbouring slabs share slices, and float sums depend on the order
-           of their contributions.  Slabs of the same parity do not touch as
-           long as each is at least 2 f slices thick: the even ones run first
-           and the odd ones second, which keeps the result reproducible.
-           (The slabs used to be at least two slices thick whatever f was,
-           so with f >= 2 and fewer than 32 f slices two threads wrote the
-           same voxels.) */
-        const int min_thick = 2 * (f > 1 ? f : 1);
-        int nslabs = dims[2] / min_thick < ORNLM_CLASSIC_SLABS ? dims[2] / min_thick
-                                                               : ORNLM_CLASSIC_SLABS;
-
-        if (nslabs < 1)
-            nslabs = 1;
-        args = SAFE_CALLOC(ornlm_arg, nslabs);
-        for (pass = 0; pass < 2; pass++)
+        nargs = 0;
+        for (i = 0; i < nthreads; i++)
         {
-            nargs = 0;
-            for (i = pass; i < nslabs; i += 2)
-            {
-                args[nargs] = proto;
-                args[nargs].k0 = (i * dims[2]) / nslabs;
-                args[nargs].kstep = 2;
-                args[nargs].kend = ((i + 1) * dims[2]) / nslabs;
-                nargs++;
-            }
-            ornlm_run_pass(args, nargs, f, dims[2], zcount);
+            k = 2 * (pass + nphase * i);
+            if (k >= dims[2])
+                break;
+            args[nargs] = proto;
+            args[nargs].k0 = k;
+            args[nargs].kstep = 2 * nphase * nthreads;
+            args[nargs].kend = dims[2];
+            nargs++;
         }
-    }
-    else
-    {
-        /* Block slices are 2 apart and write f slices to either side, so
-           those of one phase (index modulo f + 1) are disjoint.  The phases
-           run one after the other: every voxel receives its contributions
-           in a fixed order, whatever the number of threads. */
-        const int nphase = f + 1;
-        int nthreads = (opt.nthreads > 0) ? opt.nthreads : ORNLM_NTHREADS;
-
-        if (nthreads > ORNLM_MAX_NTHREADS)
-            nthreads = ORNLM_MAX_NTHREADS;
-        args = SAFE_CALLOC(ornlm_arg, nthreads);
-        for (pass = 0; pass < nphase; pass++)
-        {
-            nargs = 0;
-            for (i = 0; i < nthreads; i++)
-            {
-                k = 2 * (pass + nphase * i);
-                if (k >= dims[2])
-                    break;
-                args[nargs] = proto;
-                args[nargs].k0 = k;
-                args[nargs].kstep = 2 * nphase * nthreads;
-                args[nargs].kend = dims[2];
-                nargs++;
-            }
-            ornlm_run_pass(args, nargs, f, dims[2], zcount);
-        }
+        ornlm_run_pass(args, nargs, f, dims[2], zcount);
     }
 
     /* aggregation: the mean of the block estimates of every voxel */

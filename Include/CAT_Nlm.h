@@ -21,12 +21,13 @@ typedef struct
                                  as ornlm() (default 0) */
     int normalize;          /**< 1: h, sigma and sigma_map are fractions of the
                                  image maximum; 0: image units (default 1) */
-    float sigma;            /**< noise SD of the Rician correction; < 0: equal
-                                 to h (default), 0: none, i.e. the signed
-                                 weighted mean */
+    float sigma;            /**< noise SD of the Rician correction; 0: none,
+                                 i.e. the signed weighted mean (default);
+                                 < 0: equal to h, which fits only an h that
+                                 is the noise SD */
     const float *sigma_map; /**< noise SD per voxel, an array of the size of
                                  the image that replaces sigma, or NULL
-                                 (default) */
+                                 (default); not with classic */
     int replace_nan;        /**< 1: voxels that are NaN in the input get
                                  nan_value (default 0: NaN stays NaN, or
                                  becomes 0 with classic) */
@@ -62,7 +63,8 @@ void CAT_OrnlmOptionsInit(CAT_OrnlmOptions *opt);
  * \param f       (in)     radius of the patch in voxels (1)
  * \param h       (in)     smoothing parameter; <= 0 returns the input
  * \param options (in)     options, NULL for the defaults
- * \return 0 on success, 1 for invalid arguments
+ * \return 0 on success, 1 for invalid arguments (also a sigma map with
+ *         classic)
  */
 int CAT_Ornlm(float *ima, const int *dims, int v, int f, float h,
               const CAT_OrnlmOptions *options);

@@ -194,10 +194,12 @@ int main(int argc, char *argv[])
         CAT_OrnlmOptionsInit(&opt);
         opt.classic = classic;
         opt.normalize = !absolute;
-        /* h is a fraction of the image maximum here, not a noise SD, so the
-           Rician correction is left out unless a sigma is given; the classic
-           estimator keeps its sigma = h */
-        opt.sigma = (sigma_ornlm >= 0.0) ? (float)sigma_ornlm : (classic ? -1.0f : 0.0f);
+        /* without -sigma there is no Rician correction (the default of the
+           library); the classic estimator keeps its sigma = h */
+        if (sigma_ornlm >= 0.0)
+            opt.sigma = (float)sigma_ornlm;
+        else if (classic)
+            opt.sigma = -1.0f;
         if (nan_string) {
             opt.replace_nan = 1;
             opt.nan_value = (float)nan_value;
