@@ -1507,6 +1507,86 @@ already does what the centre of mass does for a multi-start search, without depe
 neck is in the field of view; the extra starts cost about 0.15 s. Cropping 80 mm of a 180 mm field
 of view leaves IXI 8 mm off with either start, because the lower brain is gone.
 
+### The affine registration slipped a layer (`tpl_affine`, `affine_weight`)
+
+On the 20 images where the segmentation was worst in a comparison of methods (HBN children, IXI,
+ADNI and OASIS with atrophy, the hydrocephalus, PIN, NIH, Wayne, and five skull-stripped images:
+four Rusak phantoms and INDI) most failures were one failure. The mutual information of intensity
+and class does not know which class is bright. With the very smooth template 0 and every voxel
+counted alike it accepts a solution with the layers of the head one too far out: the bone class
+on the bright scalp, the CSF class on the dark skull, soft tissue on the background noise, and a
+brain 10-40% too large (a child: zoom 1.04 where about 1.15 is right, TIV 1795 ml against 1283).
+Nothing after the affine registration mends it: `wp_reg` 0, `reg_scale` 0.25 to 2, `regstr` 1,
+more Gaussians, `affreg subj`, added noise, `samp` 2, `lowres` 4 and 8 shooting iterations all end
+with the same wrong layers, and forcing the zoom up by 10-15% fixes them.
+
+Two changes to the registration do, and both are the default now. `tpl_affine` 1 registers to
+template 1 instead of 0 (the shooting still starts on template 0; starting it on template 1 or 2,
+`tpl_first`, adds nothing: 0.835 and 0.836 against 0.835). `affine_weight` weights every voxel by
+its class, 6 : 5 : 4 : 3 : 2 : 1 for GM, WM, CSF, bone, soft tissue and air as CAT-SPM's
+class-weighted refinement does; here the weights follow the template at every trial transform and
+are scaled to a mean of 1 over the voxels used, so that the starts stay comparable (CAT-SPM holds
+them fixed during a call). Mean over the 20 images; Dice of the rounded label against the best
+method of the comparison, which is no truth; reference: Dice against the truth of the four
+phantoms and accuracy on sparse expert labels of three images:
+
+| | \|log TIV ratio\| mean (max) | Dice CSF / GM / WM | mean of the three (worst image) | reference |
+| --- | --- | --- | --- | --- |
+| before | 0.119 (0.342) | 0.656 / 0.809 / 0.884 | 0.783 (0.620) | 0.792 |
+| template 1 for the affine | 0.047 (0.192) | 0.744 / 0.854 / 0.907 | 0.835 (0.626) | 0.807 |
+| class weights | 0.043 (0.144) | 0.748 / 0.861 / 0.913 | 0.841 (0.671) | 0.795 |
+| **both** | 0.037 (0.162) | 0.753 / 0.862 / 0.912 | 0.843 (0.707) | 0.810 |
+| ... and the vote on grey matter (below) | 0.037 (0.162) | 0.759 / 0.872 / 0.916 | 0.849 (0.707) | 0.815 |
+| ... and `wp_reg` 0.1, `ngaus 2 2 2 3 4 2` | 0.032 (0.154) | 0.780 / 0.892 / 0.928 | 0.867 (0.732) | 0.843 |
+| ... the vote, skull-stripped images and CAT-SPM's denoising (below): **the default** | 0.033 (0.155) without the phantoms | 0.762 / 0.883 / 0.921 | 0.855 (0.724) | 0.897 |
+
+The weights fix two images that template 1 alone does not (ADNI_023_S_0093: TIV ratio 1.20 ->
+1.05; NIH1488: 1.10 -> 1.03). On the nine control images with a CAT `p0` the default is where it
+was (Dice 0.739 / 0.899 / 0.941 and RMSE 0.300 before, 0.738 / 0.900 / 0.941 and 0.296 now), and
+the run time is unchanged (18.1 s both on IXI, six threads). Weaknesses: the motion scan
+(ADHD200) is worse with the weights (GM+WM Dice 0.885 -> 0.875, RMSE 0.400 -> 0.434) and better
+with template 1 alone (0.890, 0.355) -- one image. And the weighted registration aligns the
+brain, not what lies outside it: on the test phantom a grey-matter island beside the head is no
+longer put on that of the templates, while the brain is recovered better (Dice of GM 0.980
+against 0.953); `test_cleanup` uses the unweighted registration for that reason.
+
+The default is also the one least dependent on the header. Four images (IXI, ADNI_005, an HBN
+child, NIH1488), each with its header shifted by 40-80 mm, tilted by 15-20 deg or both in six
+ways; the largest distance of the corners of a 160 x 200 x 160 mm box between the registration of
+the moved image, taken back, and that of the image as it is (affine pass: `samp` 8, `lowres` 6, no
+bias field):
+
+| | largest | more than 5 mm off |
+| --- | --- | --- |
+| before | 10.5 mm | 3 of 24 |
+| template 1 for the affine | 9.1 mm | 3 of 24 |
+| class weights | 2.5 mm | 0 |
+| **both** | 2.1 mm | 0 |
+
+The three failures are NIH1488 with a tilted header, with and without template 1; before, the
+child also sat at the slipped solution (zoom 1.038 against 1.14-1.16) and moved by up to 3.5 mm.
+
+`wp_reg` 0.1 with `ngaus 2 2 2 3 4 2` is not the default. Freer class weights and two Gaussians
+for GM and WM gain on atrophy and lose elsewhere. On top of the default, problem images: 0.855 ->
+0.869 and reference 0.897 -> 0.906 (hydrocephalus 0.724 -> 0.818, ADNI_023 0.816 -> 0.873, OASIS
+AD 0.802 -> 0.874; INDI 0.857 -> 0.800). On the 20 control brains:
+
+| | default | `wp_reg` 0.1, `ngaus 2 2 2 3 4 2` |
+| --- | --- | --- |
+| Dice against CAT's `p0` (9 brains), CSF / GM / WM | 0.752 / 0.905 / 0.945 | 0.729 / 0.886 / 0.942 |
+| RMSE of the label (9) | 0.283 | 0.299 |
+| volumes against CAT26 (19), mean \|log ratio\| CSF / GM / WM | 0.204 / 0.072 / 0.077 | 0.243 / 0.082 / 0.059 |
+| ... mean log ratio (bias) CSF / GM / WM | +0.03 / -0.07 / +0.06 | +0.11 / -0.07 / +0.02 |
+| ... GM/WM ratio | 0.129 | 0.102 |
+
+It brings the white matter volume and the GM/WM ratio closer to CAT26 and takes grey matter and
+CSF further away; voxel by voxel it is worse on the R1 map (GM+WM 0.919 -> 0.843), the motion
+scan (0.879 -> 0.859) and both sub-millimetre scans (RMSE 0.292 -> 0.314 and 0.248 -> 0.256), and
+better by 0.003 on IXI and ADNI_005. Against the volumes of T1Prep 0.9.0 (18 brains, not
+independent: it runs this code) it is worse in every tissue. Either change alone is worse than
+both: `wp_reg` 0.1 breaks the hydrocephalus (0.707 -> 0.573 before the vote existed), two
+Gaussians with `wp_reg` 0.5 cost the controls 0.009 of GM Dice for 0.003 on the problem images.
+
 ### Bias field: splines or DCT, solved without the matrix
 
 `-bias-model spline` (default) uses cubic B-splines with knots `0.75 biasfwhm` apart and
@@ -1606,7 +1686,8 @@ Things to know:
   border slices, brain classes included, which labels neck and shoulders as CSF; here the brain
   classes are left out there, and voxels below the templates take no part in the estimation.
 - Voxels that are zero or not finite carry no data: they get their prior, also in the volumes of
-  the JSON file (a skull-stripped image reports the template's bone and air).
+  the JSON file. In a skull-stripped image those outside the brain get the prior of bone, soft
+  tissue and air alone (see *Skull-stripped images*).
 - `CAT_VolShootFit` leaves a level as soon as the matching term improves by less than the
   threshold of `regstr`: CAT's absolute level of 0.075 belongs to the term of two tissue maps.
 - Not done: SPM's histogram model, several channels, writing warped or imported classes. Infants
@@ -1683,6 +1764,49 @@ Measured and not done:
   On six images that are segmented well (T1Prep's settings) the soft Dice of GM and WM changes
   by at most 0.013 between `1 1`, `2 1`, `3 1`, `1 2` and `2 2` Gaussians for GM and WM (best on
   average: `2 2`, +0.005 and +0.002; simulated image 0.916 / 0.947 -> 0.923 / 0.951).
+
+### Pure grey matter as the middle of three estimates (`pve_gm_vote`)
+
+With the affine registration right, what was left on the atrophic brains was one error. Against
+sparse expert labels, 40% (hydrocephalus) and 27% (OASIS AD) of the grey matter voxels were
+labelled white matter and 22% and 33% of the CSF voxels grey matter: every boundary one step too
+dark. The model has pure grey matter 10-20% of the way from CSF to white matter too dark there.
+The deformed templates put grey matter into the widened sulci, the Gaussian of grey matter takes
+those partial volumes, and the EM of the partial volume model, which uses the same priors, stays
+where it starts. Intensity of pure grey matter in the corrected image (truth: median of the
+expert labels, or of the labels of the best method):
+
+| image | truth | model | histogram | spatial | middle |
+| --- | --- | --- | --- | --- | --- |
+| HBN child | 67 | 69 | 67 | 73 | 69 |
+| hydrocephalus (4397) | 324 | 187 | none | 315 | 315 (by `pve_gm_tol`) |
+| ADNI_023_S_0093 | 234 | 184 | 227 | 218 | 218 |
+| ADNI_022_S_0066 | 207 | 198 | 207 | 209 | 207 |
+| INDI (skull-stripped) | 253 | 261 | 252 | 275 | 261 |
+| OASIS AD | 936 | 764 | 972 | 896 | 896 |
+
+The histogram estimate (`pve_gm_histogram()`) uses no template but through the posterior that a
+voxel is brain: with pure CSF and WM and the variance of the model held, it is the grey matter
+intensity (25-95% of the way, in steps of 1%) under which the histogram of the brain is most
+likely as a sum of the three pure tissues and the uniform mixtures CSF-GM and GM-WM, each with a
+weight of its own. A value at an end of the range is no estimate. The three fail in different
+images -- the model in atrophy, the histogram where CSF dominates (4397), the spatial estimate on
+motion scans, R1 maps and skull-stripped images, where it runs bright -- so the middle one is
+taken; the test against `pve_gm_tol` follows. On the 20 control images that changes the atrophic
+ones (ADNI_005 0.62 -> 0.69 of the way, ADNI_014 0.66 -> 0.70, ADNI_AD 0.68 -> 0.74, OASIS1_AD
+0.53 -> 0.67) and two others by 0.01; on the motion scan, the R1 map, sbg52 and sii39, where the
+spatial estimate lies 0.12-0.26 above the model, the histogram sides with the model and nothing
+changes. Problem images: 0.843 -> 0.849 (ADNI_023 0.735 -> 0.800, OASIS AD 0.746 -> 0.791 with
+expert accuracy CSF 0.57 -> 0.64, GM 0.72 -> 0.77, WM 0.95 -> 0.93; ADNI_022 0.900 -> 0.917);
+controls 0.738 / 0.900 / 0.941, RMSE 0.296, unchanged in the mean (ADNI_005: 0.922 -> 0.926).
+
+Measured and not done:
+
+- **The variance by EM as well.** With the template priors the EM returns to its start: SD 219 ->
+  196 on OASIS AD, where the noise SD is 96, and grey matter stays at 770.
+- **The histogram fit with white matter free.** The pure classes lose their weight to the
+  mixtures and white matter runs up (1486 where 1290 is right, 352 against 314).
+- **White matter has the same bias on the hydrocephalus** (379 against 397) and is not treated.
 
 ### Cleanup of the brain classes (`cleanup`)
 
@@ -1764,6 +1888,117 @@ tissue and air (yv98 743 -> 573 ml; IXI at 1 mm 894 -> 722 ml, 19%), nearly all 
 neck, where the posteriors themselves speckle between bone and soft tissue. For bone measures,
 restrict to the vault.
 
+### Skull-stripped images (`skullstripped`)
+
+A skull-stripped image used to lose half of its CSF: what lies beyond the brain of the templates
+went to bone and air, although in such an image whatever holds data is brain. Now a stripped
+image is segmented with the brain classes alone where it holds data (`brain_only()`: in the
+lattice of the estimation, in the class likelihoods the shooting registers to, and in the final
+pass) and with none of them outside -- the voxels without data that the border of the volume
+reaches through voxels without data (`mark_outside()`). Voxels without data that the brain
+encloses (ventricles clipped to zero) and voxels a mask took out keep their prior. Having data
+or none is thus part of what the shooting sees, which holds the brain of the templates to the
+outline of the data. The cleanup still runs and can take an island out of the brain.
+
+**Detection** (`skullstripped` -1, the default; 0 never, 1 always): where the templates under
+the affine registration have bone or soft tissue, does the image hold data? On 40 images the six
+stripped ones (four Rusak phantoms, INDI, ADNI_067) hold data in 7-24% of these voxels and the
+other 34 in 91-100%, among them heads on a background of zeros (OASIS1: 96%, Wayne: 98%) and
+defaced ones. Below 50% the image is stripped, above 90% it is not (`params["head_coverage"]`).
+
+**A brain alone is registered a second time**, because nothing in the first registration tells
+its size. On the stripped test phantoms it ends at a zoom of 1.29 (unweighted) and 1.43
+(class-weighted) where 1.09 is right, with the brain blown up over the head of the templates; the
+coverage is then 37-69% and the segmentation fails (Dice of GM 0.24, CSF 0.00). The second
+registration
+(`affine_register(.., empty = 1)`) takes the voxels without data as an intensity of their own,
+counts bone, soft tissue and air as one class, and all voxels alike. Each part was needed:
+without the one class, mutual information pays for giving every head class an intensity of its
+own (CSF to soft tissue, grey matter to CSF and bone: zoom 1.39 where 1.00 is right); with the
+class weights the voxels without data, which fix the size, count least (1.27 where 1.09 is
+right). With all three the zoom is 1.09 and the Dice 0.97 / 0.96 / 0.99. **That registration
+must not decide by itself**: it puts whatever holds data on the brain, so a head on a background
+of zeros comes out as "stripped" under it (OASIS1: coverage 0.19, the whole head as brain, TIV
+3346 ml). It is therefore run only for an image the first registration already calls stripped,
+or one whose coverage lies between 50% and 90% and that holds no more than 2.6 l of data (the
+stripped ones hold 1.4-2.2 l, heads from 3.35 l up), and it is kept only if its own coverage is
+below 50%. On the six real stripped images both registrations give the same segmentation
+(phantom 06: CSF 0.966 / 0.965). The affine search also failed outright on a small brain alone:
+it samples every 8 mm and needs 1000 voxels with data; it now samples twice as densely until it
+has them.
+
+Previous default -> now (the four phantoms against their truth, INDI against expert labels,
+ADNI_067 against CAT's `p0`):
+
+| | before | now |
+| --- | --- | --- |
+| phantoms: Dice of CSF | 0.62-0.70 | 0.965-0.967 |
+| phantoms: Dice of GM / WM | 0.909-0.941 / 0.963-0.965 | 0.910-0.940 / 0.963-0.965 |
+| phantoms: RMSE of the label | 0.405-0.420 | 0.110-0.120 |
+| phantoms: CSF volume (truth 754-977 ml) | 343-525 ml | 706-916 ml |
+| INDI: accuracy on expert grey matter (CAT: 0.926) | 0.759 | 0.895 |
+| ADNI_067: Dice GM+WM, RMSE | 0.929, 0.279 | 0.936, 0.234 |
+
+The 34 other images are not touched by it (OASIS1 bit for bit). It costs 1.2 s for the second
+registration of a stripped image. Open: the CSF of the phantoms is still 6-7% short; the
+decision rests on 40 images, none of them an infant; a stripped image whose mask cuts into the
+brain is segmented as it is, with a TIV that is the volume of the mask.
+
+### ORNLM first, and noise for the estimation (the default)
+
+As the CAT-SPM segmentation of CAT12: the image is denoised by the noise-adaptive ORNLM filter
+with its defaults (`ornlm`: strength 0.5, residual noise floor 0.015, clip to the 0.01 and 99.99
+percentiles), the affine registration and the parameters use the filtered image
+(`est_filtered`), and noise of 4% of the white matter intensity is added to the samples of the
+estimation (`est_noise` < 0: 0.04 where the estimation image is filtered, none otherwise),
+Rician for a magnitude image. `-no-ornlm`, `-no-est-filtered` and `-est-noise 0` switch the
+three off; `sanlm` replaces the filter. On top of the affine fix, the vote and the handling of
+skull-stripped images (problem images: mean Dice against the best method and the truth-based
+reference; controls: Dice against CAT's `p0` and RMSE; volumes of 19 control brains against
+CAT26 as mean |log ratio|):
+
+| | problem images | reference | controls CSF / GM / WM | RMSE | volumes CSF / GM / WM |
+| --- | --- | --- | --- | --- | --- |
+| no filter | 0.848 | 0.891 | 0.745 / 0.901 / 0.941 | 0.291 | |
+| `ornlm`, estimation from the image as it came | 0.853 | 0.896 | 0.744 / 0.902 / 0.943 | 0.291 | 0.203 / 0.060 / 0.098 |
+| `ornlm`, `est_filtered`, no noise | 0.848 | 0.887 | 0.742 / 0.902 / 0.943 | 0.296 | |
+| **`ornlm`, `est_filtered`, `est_noise` 0.04** | **0.855** | **0.897** | **0.752 / 0.905 / 0.945** | **0.283** | 0.204 / 0.072 / 0.077 |
+
+The three belong together. Estimating from the filtered image alone is worse than from the
+image as it came -- its tissues are too narrow for the mixture, as with SANLM -- and the noise
+alone, on the image as it came, was worse too (-0.004 on the problem images, one image 0.873 ->
+0.774), which is why the automatic value is 0 there. Together they gain on the controls in every
+tissue (averaged scan: GM+WM 0.919 -> 0.935, RMSE 0.290 -> 0.248; IXI RMSE 0.253 -> 0.219) and
+on the noisy problem images (two HBN children +0.026 and +0.020, HBN-RU +0.064 against no
+filter). Weaknesses: one HBN child loses 0.037 (0.774 -> 0.737, TIV ratio 0.934 -> 0.921);
+**on an unmasked R1 map the filter takes the background for tissue** and the result
+is worse than without it (Aarhus: GM+WM 0.925 -> 0.919; 0.913 with the filter and no noise) --
+`-no-ornlm` is the setting for R1 and MP2RAGE images. The filter adds 1.6 s at 1 mm (IXI: 17.5
+-> 18.9 s) and 4.5 s at 0.75 mm (HR075: 16.6 -> 21.1 s), six threads.
+
+### CAT-SPM's strategies, measured here and not adopted
+
+Each on top of template 1 for the affine registration (problem images: 0.835) or of the default
+without the vote (0.843 with class weights, `wp_reg` 0.1: 0.851), so the differences count, not
+the levels. All are options and off. (The ORNLM filter and the noise of the estimation were in
+this table, measured one at a time; together they are the default, see above.)
+
+| option | problem images | what moved |
+| --- | --- | --- |
+| `box` 0 (estimation inside the template box) | +0.002 | HBN-RU +0.036, NIH +0.012; the three PIN images -0.005 to -0.008 |
+| `cleanup` 3 (`cleanup_brain` after `clean_gwc`) | 0.000 | |
+| `mrf` 1 | 0.000 | the label map comes from the partial volume model, which the MRF of the class maps does not reach |
+| `pve_mrf` -1 (MRF inside the partial volume model, weight from the noise) | +0.001 without, -0.001 with `ornlm` | |
+
+`pve_mrf` is CAT-SPM's mean-field MRF (`pvm_seg_mrf`) on this partial volume model, with its
+weight from the noise: the criterion gives a weight above 0.5 to 11 of the 20 problem images as
+they came (noise SD of the pure voxels over the smaller tissue contrast: median 0.124, the ramp
+runs from 0.06 to 0.15). On the noisiest one a weight of 1 changes the Dice of GM and WM by
++0.002 and +0.003 and that of CSF by -0.011; ORNLM gains more there. The neighbours of an axis
+count by 1 / (voxel size)^2 scaled to a mean of 1, so that the weight means the same at every
+resolution (CAT-SPM's is four times stronger at 0.5 mm). It was not tested on phantoms with heavy
+noise, and it holds 28 bytes per voxel of the whole image.
+
 ## ORNLM denoising (`CAT_VolOrnlm`, `Include/CAT_Nlm.h`)
 
 Three entry points, and which one a caller uses is not a matter of taste:
@@ -1790,6 +2025,27 @@ float weights underflow and filter little, while weights relative to the best pa
 average a block with its best match: `min(SEG, filtered)` changes in 40% of the voxels of the
 GM band with the new estimator. `CAT_VolThicknessPbt` writes the same GMT and PPM files as
 before for both hemispheres of the test subject, with and without `-sulcal-barrier`.
+
+**What the classic filter does for PBT is not denoising, and no other filter replaces it.**
+Measured with the pre-filter exchanged, on a phantom of known thickness (2.0, 2.5, 3.0 mm, noise
+0 to 0.2) and five real hemispheres:
+
+| pre-filter | phantom bias / RMSE (mm) | real: mean thickness against classic | RMS to the own noise-free result (noise 0.05 / 0.10) |
+| --- | --- | --- | --- |
+| classic | +0.19 / 0.193 | 2.80 mm | 0.097 / 0.119 |
+| none | +0.44 / 0.437 | +0.22 mm | 0.090 / 0.110 |
+| `CAT_Ornlm()`, h 0.005 or 0.02 | +0.43 / 0.435 | +0.20 / +0.21 mm | 0.090 / 0.110 |
+| `CAT_Ornlm()`, sigma = h | -0.43 / 0.70 | -0.85 mm | |
+| `CAT_OrnlmAdaptive()` | as none | as none, bit for bit | |
+| only: voxels of exactly 1 become the next float below 1 | +0.19 / 0.188 | +0.07 mm | 0.084 / 0.103 |
+
+`CAT_OrnlmAdaptive()` returns an error on a label map (it finds no noise to estimate), so
+nothing is filtered. The classic filter is not what makes PBT robust to noise -- without any
+filter the result moves less -- it lowers the labels through its Rician term, and nearly all of
+its effect on the thickness is that CSF voxels of exactly 1 fall below 1: that alone reproduces
+the phantom and two thirds of the change on real hemispheres (+0.07 mm left of +0.22). Replacing
+the filter by that step would be simpler and faster but moves real thickness by 0.05-0.09 mm, so
+`correct_thickness` would have to be tuned again; not done.
 
 **It is the former code, not a mode of the new one, and has to stay that.** CAT12 runs both
 through the same functions with a flag. Done that way here, the result was the same bit for
@@ -1845,10 +2101,11 @@ filtered images differ by 5e-9 to 1e-4 of the tissue intensity (rms), where the 
 changes up to 0.13. An image takes 0.2 to 12 s with reading and writing, against 0.5 to 11 s
 for the MATLAB function alone; the estimate is 0.6 to 0.7 s of that.
 
-Deliberate differences: the output is limited to the range of the input instead of its 0.01
-and 99.99 percentiles (MATLAB cuts the brightest 0.01% of the voxels, 200 to 6000 per image,
-vessels and fat among them, also when it does not filter); an image that gets a weight of 0 is
-not passed through the filter (MATLAB returns `(Y / field) * field`); no 4D data and no slice
+`clip` (0.01, `-clip`) limits the output to the 0.01 and 99.99 percentiles of the cropped box
+as MATLAB does, also when nothing is filtered: that cuts the brightest 0.01% of the voxels, 200
+to 6000 per image, vessels and fat among them; 0 limits to the range of the input instead. The
+maxima equal MATLAB's on all 20 images. Deliberate differences: an image that gets a weight of 0
+is not passed through the filter (MATLAB returns `(Y / field) * field`); no 4D data and no slice
 correction.
 
 What the modes do to real T1 images (8 of the 20; residual noise as NSR in the noise mask,
