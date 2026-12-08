@@ -1764,6 +1764,114 @@ tissue and air (yv98 743 -> 573 ml; IXI at 1 mm 894 -> 722 ml, 19%), nearly all 
 neck, where the posteriors themselves speckle between bone and soft tissue. For bone measures,
 restrict to the vault.
 
+## ORNLM denoising (`CAT_VolOrnlm`, `Include/CAT_Nlm.h`)
+
+Three entry points, and which one a caller uses is not a matter of taste:
+
+| function | estimator | used by |
+| --- | --- | --- |
+| `ornlm()` | classic, bit for bit what it was | `projection_based_thickness()`, `CAT_VolAmap -h-ornlm`, `CAT_VolOrnlm -classic` |
+| `CAT_Ornlm()` | CAT12's `ornlm_float.c` (08a4dda0, 4f8d0285) | `CAT_VolOrnlm -h`, `CAT_OrnlmAdaptive()` |
+| `CAT_OrnlmAdaptive()` (`Lib/CAT_OrnlmAdaptive.c`) | `cat_vol_ornlm.m`: strength from the noise of the image | `CAT_VolOrnlm` by default |
+
+**The estimator of CAT12** takes the weights relative to the best patch (no float underflow at
+small h), estimates the signal as `sqrt(min(m2 - 2 sigma^2, m1^2 - sigma^2))` with a floor of
+`0.1 sqrt(m2)`, keeps the signed input of a block without a similar patch, takes sigma as a
+scalar or a map, filters single slices and does not depend on the number of threads. Compiled
+next to CAT12's source it gives the same bits: phantoms of five sizes, a hemisphere label map
+and two T1 images, with sigma = h, a scalar sigma, a sigma map, NaN replacement, patch radius
+1 and 2, and 1 to 16 threads. With `normalize` (the default) h, sigma and the map are
+fractions of the image maximum, as h always was here; CAT12 has no such scaling. That
+comparison ran in a scratch harness; `tests/test_ornlm.c` keeps the properties (threads,
+no new zeros, the sign, the Rician bias, NaN, single slices) and the classic values.
+
+**The classic estimator stays, and PBT must not leave it.** It is identical to the code before
+on the same inputs, and `CAT_VolThicknessPbt` writes the same GMT and PPM files for both
+hemispheres of the test subject, with and without `-sulcal-barrier`. It also got faster with
+the same bits, through the path for patches inside the volume: 1.13 -> 0.82 s on a hemisphere
+label map, 3.76 -> 2.31 s on a 0.75 mm T1 image. The new estimator is not
+a drop-in: at PBT's h = 0.005 the classic float weights underflow and filter little, while
+weights relative to the best patch always average a block with its best match, so
+`min(SEG, filtered)` changes in 40% of the voxels of the GM band.
+
+The classic result also depends on its threading, which is why it is frozen rather than
+tidied: the volume is cut into 16 slabs and every slab starts its own grid of block slices,
+so the grid jumps by one slice at some slab borders. Against CAT12's classic mode, which has
+one grid, `min(SEG, filtered)` differs in 36% of the GM band of a hemisphere (mean 5e-4, single
+voxels up to 2 label units). `ORNLM_CLASSIC_SLABS` is therefore part of the result.
+
+Found on the way:
+
+- **A patch radius of 2 or more raced in the classic estimator.** Slabs of the same parity
+  run together and must not touch, which needs slabs of 2 f slices; they were 2 slices
+  whatever f was. Volumes with fewer than 32 f slices gave a different result on every run.
+  No caller uses f > 1. The slabs are now at least 2 f thick (unchanged for f = 1).
+- **CAT12 reads outside the image when the patch radius exceeds a dimension** (f = 2 on a
+  single slice): one mirror reflection is not enough there. The index is clamped here; in
+  CAT12 it is still open.
+- **`cat_parallel_run()` dropped the work of a thread it could not create** and then joined
+  the empty handle. That worker now runs in the calling thread.
+
+### Strength from the noise (`CAT_OrnlmAdaptive`)
+
+The scheme of `cat_vol_ornlm.m`, which the CAT-SPM segmentation of CAT12 runs on its input
+(`denoise_images` in `cat_spm_preproc_run.m`): divide the image by the local intensity of its
+homogeneous tissues; take the noise SD as the robust SD of the residual to the 3x3x3 mean in
+the homogeneous dominant tissue; `NSR = sigma / T` with the intensity T of that tissue; filter
+the normalised image with `h = 2 strength NSR` (0.5: h is the noise SD) and the local noise SD
+as the Rician sigma; apply the change with the weight `min(1, 2 strength (1 - nsr_floor / NSR))`.
+
+The helpers it needs (`cat_vol_resize` reduceV / dereduceV, `cat_vol_approx`, `cat_vol_grad`,
+the box and distance morphology, `cat_vol_median3`, the bin edges of `histcounts`) are ported
+step by step and kept static in that file. **libCAT's functions of the same purpose must not
+be substituted.** With `vol_approx()` for the field the noise mask was 1.6 to 6 times as
+large, NSR was off by -18% to +23% over 20 T1 images and by +26% against the truth on a
+phantom: `vol_approx()` keeps the given values, so image / field is 1 on both sides of a
+tissue border and edge voxels enter the noise estimate. `cat_vol_approx` smooths the given
+values too, on a grid of about 8 mm, and that is what keeps the borders out.
+
+Against MATLAB (CAT12 of 2026-12-04, R2023b) on the 20 images of `~/Dropbox/T1` and a phantom:
+the noise mask has the same number of voxels on 17 of the 21 and one or two more or fewer on
+4 (it is the same voxel for voxel on the three that were compared directly), the intensity
+of the dominant tissue and NSR agree to four digits, and outside the voxels MATLAB clips the
+filtered images differ by 5e-9 to 1e-4 of the tissue intensity (rms), where the filter itself
+changes up to 0.13. An image takes 0.2 to 12 s with reading and writing, against 0.5 to 11 s
+for the MATLAB function alone; the estimate is 0.6 to 0.7 s of that.
+
+Deliberate differences: the output is limited to the range of the input instead of its 0.01
+and 99.99 percentiles (MATLAB cuts the brightest 0.01% of the voxels, 200 to 6000 per image,
+vessels and fat among them, also when it does not filter); an image that gets a weight of 0 is
+not passed through the filter (MATLAB returns `(Y / field) * field`); no 4D data and no slice
+correction.
+
+What the three modes do to real T1 images (8 of the 20; residual noise as NSR in the noise
+mask, mean change in that mask in % of the tissue intensity, median out / in of the voxels at
+15-45% of the local tissue intensity, and non-zero voxels that become 0):
+
+| | residual NSR | change in white matter | dark tissue | new zeros |
+| --- | --- | --- | --- | --- |
+| input | 0.017-0.125 | | | |
+| old default (classic, h 0.05, sigma = h) | 0.005-0.024 | -1.7 to -27% | 0.00-0.85 | 24-86% |
+| `-h 0.05` (sigma = h) | 0.005-0.026 | -1.7 to -16% | 0.13-0.85 | 0 |
+| **default now (strength 0.5)** | 0.016-0.049 | -0.7 to +0.0% | 0.95-1.00 | 0 |
+
+The old default was not usable on T1 images: with sigma = h = 5% of the image *maximum*, which
+is fat or a vessel, the Rician term removed everything below about 7% of it. The same sigma
+still darkens the image with the new estimator, so `-h` wants a `-sigma` unless h is near the
+noise SD.
+
+Weaknesses of the scheme itself, all CAT12's and all measured:
+
+- **It measures the background where the background is noise at tissue level.** On the 7 T
+  image whose background sits at mid-grey (an MP2RAGE uniform image by its intensities) and on
+  the unmasked R1 map of the set the "homogeneous tissue" is 65% of the volume, NSR comes out
+  at 0.17 and 0.16, and both get the strongest filter of the set.
+- **It is mild.** At strength 0.5 the noise SD drops by 2 to 61% (median 33%), and what
+  remains is 1.1 to 3.3 times `nsr_floor`, not the floor.
+- **Its thresholds are per voxel, not per mm** (relative gradient 0.15, erosion by 2 voxels), so
+  the mask depends on the resolution; and the intensity of the dominant tissue is the centre
+  of a histogram bin.
+
 ## Architecture rules
 
 1. **Library-first:** All non-trivial logic belongs in `Lib/`, not `Progs/`.
