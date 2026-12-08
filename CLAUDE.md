@@ -1797,8 +1797,9 @@ bit with clang and with GCC -O2, but under GCC -O3 on Linux aarch64 0.2% of the 
 by 1e-8: contraction to fused multiply-adds fell differently on the two forms of the same
 sum (`-ffp-contract=off` made them equal again). PBT turns such differences into tenths of a
 millimetre, so `ornlm_classic()` is the old source with integers changed only (see below).
-It is identical to the code before with clang -O3 on macOS arm64 and with GCC 11 -O2, -O3 and
--O3 -march=native on Linux aarch64; on x86-64 only `make check` ran.
+It is identical to the code before with clang -O3 on macOS arm64 and with GCC 11 at -O2 and
+-O3 on Linux aarch64 (also -O3 -march=native) and x86-64, where the new estimator equals
+CAT12's source as well.
 
 The classic result also depends on its threading, which is why it is frozen rather than
 tidied: the volume is cut into 16 slabs and every slab starts its own grid of block slices,
