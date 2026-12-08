@@ -2043,6 +2043,7 @@ def vol_unified_seg_defaults():
         "ornlm": bool(o.ornlm),
         "ornlm_strength": o.ornlm_strength,
         "est_filtered": bool(o.est_filtered),
+        "skullstripped": o.skullstripped,
         "sanlm": bool(o.sanlm),
         "sanlm_strength": o.sanlm_strength,
         "sanlm_rician": bool(o.sanlm_rician),
@@ -2066,7 +2067,7 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
                     bias_model=None, biasfwhm=None, biasreg=None, wp_reg=None,
                     tol=None, noise=None, noise_seed=None, est_noise=None,
                     box=None, ornlm=None, ornlm_strength=None,
-                    est_filtered=None, sanlm=None,
+                    est_filtered=None, skullstripped=None, sanlm=None,
                     sanlm_strength=None, sanlm_rician=None, mrf=None,
                     cleanup=None, pve=None, pve_gm_tol=None, pve_gm_vote=None,
                     pve_mrf=None, pve_head=None,
@@ -2140,17 +2141,35 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         of the resulting series.  Template 0 of a shooting series is very
         smooth.
     est_noise : float, optional
-        Noise with an SD of this share of the white matter intensity is added
-        to the samples the parameters are estimated from (CAT-SPM: 0.04):
-        Rician, or Gaussian if the image holds values below zero.
+        Noise added to the samples the parameters are estimated from, with an
+        SD of this share of the white matter intensity; Rician for a
+        magnitude image, Gaussian for one with values below zero.  The
+        segmentation is computed without it.  A negative value (default) is
+        CAT-SPM's 0.04 where the estimation uses the filtered image, and none
+        otherwise; 0 switches it off.
     box : float, optional
         Estimate the parameters only inside the box of the templates, widened
         by this many mm; negative: the whole image.
     ornlm, ornlm_strength, est_filtered : optional
         Segment the image denoised by the noise-adaptive ORNLM filter
-        (:func:`vol_ornlm_adaptive`) of the given strength; with
-        ``est_filtered`` the affine registration and the parameters use the
-        filtered image too.
+        (:func:`vol_ornlm_adaptive` with its defaults, as the CAT-SPM
+        segmentation of CAT12 runs it) of the given strength.  On by
+        default; ``ornlm=False`` segments the image as it is, which is the
+        setting for unmasked R1 or MP2RAGE images, whose background the
+        filter takes for tissue.  With ``est_filtered`` (default) the
+        affine registration and the parameters use the filtered image too,
+        with ``est_noise`` on top, as CAT-SPM does; ``est_filtered=False``
+        estimates from the image as it came.  ``params["ornlm"]`` reports
+        what the filter did.
+    skullstripped : int, optional
+        A skull-stripped image is segmented with the brain classes alone
+        where it holds data and with none outside the brain; voxels without
+        data that the brain encloses, or that ``mask`` took out, keep their
+        prior.  -1 (default) decides from the image: one that holds less
+        than 4 l of data is registered a second time with the voxels without
+        data as an intensity of their own, and is stripped if fewer than half
+        of the voxels where the templates then have bone or soft tissue hold
+        data (``params["head_coverage"]``).  0: never, 1: always.
     sanlm, sanlm_strength, sanlm_rician : optional
         Segment the image denoised with the SANLM filter (its strength, and
         the Rician noise model).  The parameters are still estimated from the
@@ -2297,6 +2316,8 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         opts.ornlm = 1 if ornlm else 0
     if ornlm_strength is not None:
         opts.ornlm_strength = float(ornlm_strength)
+    if skullstripped is not None:
+        opts.skullstripped = int(skullstripped)
     if est_filtered is not None:
         opts.est_filtered = 1 if est_filtered else 0
     if sanlm is not None:
@@ -2435,6 +2456,10 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         "intensity_range": [res.intensity_range[0], res.intensity_range[1]],
         "noise_estimated": res.noise_estimated,
         "noise_added": res.noise_added,
+        "ornlm": {"noise_to_signal": res.ornlm_nsr, "h": res.ornlm_h,
+                  "weight": res.ornlm_weight},
+        "skullstripped": bool(res.skullstripped),
+        "head_coverage": res.head_coverage,
         "est_noise_sd": res.est_noise_sd,
         "est_noise_ref": res.est_noise_ref,
         "est_noise_type": ("none" if not res.est_noise_sd > 0 else

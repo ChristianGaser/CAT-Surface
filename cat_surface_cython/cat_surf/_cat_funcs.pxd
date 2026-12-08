@@ -905,6 +905,7 @@ cdef extern from "CAT_UnifiedSeg.h":
         int ornlm
         double ornlm_strength
         int est_filtered
+        int skullstripped
         int sanlm
         double sanlm_strength
         int sanlm_rician
@@ -938,6 +939,11 @@ cdef extern from "CAT_UnifiedSeg.h":
         double est_noise_sd
         double est_noise_ref
         int est_noise_rician
+        double ornlm_nsr
+        double ornlm_h
+        double ornlm_weight
+        int skullstripped
+        double head_coverage
         int pve_done
         int pve_head_done
         double pve_mean[3]

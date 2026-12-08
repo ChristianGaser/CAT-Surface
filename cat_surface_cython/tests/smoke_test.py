@@ -1085,11 +1085,14 @@ def test_vol_unified_seg():
           d["sanlm"] is False and d["cleanup"] == 1 and d["pve_head"] is False and
           d["pve_gm_tol"] == 0.35)
     check("the affine registration is class-weighted on template 1, the grey "
-          "matter level is voted, and the rest is off",
+          "matter level is voted, the image is denoised for the estimation "
+          "and the segmentation, skull-stripping is detected, and the rest is "
+          "off",
           d["affine_weight"] is True and d["tpl_affine"] == 1 and
           d["tpl_first"] == 0 and d["pve_gm_vote"] is True and
-          d["pve_mrf"] == 0.0 and d["est_noise"] == 0.0 and d["box"] < 0 and
-          d["ornlm"] is False and d["est_filtered"] is False,
+          d["pve_mrf"] == 0.0 and d["est_noise"] < 0 and d["box"] < 0 and
+          d["ornlm"] is True and d["ornlm_strength"] == 0.5 and
+          d["est_filtered"] is True and d["skullstripped"] == -1,
           str({k: d.get(k) for k in ("affine_weight", "tpl_affine", "tpl_first",
                                       "pve_gm_vote", "pve_mrf", "est_noise",
                                       "box", "ornlm")}))
@@ -1191,15 +1194,33 @@ def test_vol_unified_seg():
               res["params"]["pve_gm_spatial"]) <= res["params"]["pve_mean"][1] <=
           max(res["params"]["pve_gm_fit"], res["params"]["pve_gm_hist"],
               res["params"]["pve_gm_spatial"]))
-    res_f = cat_surf.vol_unified_seg(image, templates, mat, mat, ornlm=True,
-                                     est_filtered=True, prob=False,
-                                     corrected=False, **kw)
-    check("the ORNLM filter runs inside the segmentation",
-          res_f["label"].shape == shape and np.isfinite(res_f["label"]).all())
+    res_f = cat_surf.vol_unified_seg(image, templates, mat, mat, ornlm=False,
+                                     prob=False, corrected=False, **kw)
+    check("the ORNLM filter runs by default and can be switched off",
+          res["params"]["ornlm"]["weight"] >= 0.0 and
+          res_f["params"]["ornlm"]["weight"] == 0.0 and
+          res_f["label"].shape == shape and np.isfinite(res_f["label"]).all(),
+          str(res["params"]["ornlm"]))
+    check("the phantom with its head is not taken for skull-stripped",
+          res["params"]["skullstripped"] is False and
+          res["params"]["head_coverage"] > 0.9,
+          f"coverage {res['params']['head_coverage']:.2f}")
+    stripped = np.where(truth <= 2, image, 0).astype(np.float32)
+    res_s = cat_surf.vol_unified_seg(stripped, templates, mat, mat, prob=True,
+                                     corrected=False,
+                                     **dict(kw, samp=float(abs(mat[0, 0]))))
+    ps = res_s["prob"].astype(int)
+    inside = stripped != 0
+    check("a skull-stripped phantom is recognised: brain where it holds data, "
+          "none outside",
+          res_s["params"]["skullstripped"] is True and
+          (ps[..., :3].sum(-1)[inside] > 127).mean() > 0.99 and
+          ps[..., :3].sum(-1)[(~inside) & (truth > 2)].max() == 0,
+          f"coverage {res_s['params']['head_coverage']:.2f}")
 
     for bad, why in ((dict(ngaus=[1, 1, 1]), "three Gaussian counts"),
                      (dict(tpl_affine=7), "an affine template beyond the series"),
-                     (dict(est_noise=-0.1), "a negative noise share"),
+                     (dict(skullstripped=2), "an unknown skull-strip mode"),
                      (dict(bias_model="poly"), "an unknown bias model"),
                      (dict(cleanup=4), "cleanup level 4"),
                      (dict(affine_mode="fixed"), "a fixed matrix that is missing")):
