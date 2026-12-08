@@ -53,6 +53,7 @@ inside(double d, double w)
 
 /* an island of grey matter outside the head, in the templates and the image,
  * that the cleanup must take out of the brain classes */
+static double affine_zoom(const double A[16]);
 static int island = 0;
 #define ISLAND_X 76.0
 #define ISLAND_RADIUS 9.0
@@ -1317,9 +1318,35 @@ test_est_noise(void)
               ret == 0 && res.est_noise_sd > 0.0 && res.est_noise_rician == 0);
     CAT_UnifiedSegResultFree(&res);
 
+    /* By default the noise follows the image the parameters come from.  On
+     * the phantom with its head the filter finds no noise to estimate and
+     * leaves the image alone; on its brain alone it filters. */
+    make_image(img, truth, 4.0, 0);
     phantom_options(&o);
-    o.est_noise = -0.1;
-    MU_ASSERT("a negative share is refused", run(img, tpl, &o, prob, NULL, NULL, &res) == 1);
+    MU_ASSERT("the noise is automatic by default", o.est_noise < 0 && o.ornlm == 1 && o.est_filtered == 1);
+    ret = run(img, tpl, &o, prob, NULL, NULL, &res);
+    MU_ASSERT("an image the filter leaves alone gets none",
+              ret == 0 && res.ornlm_weight == 0.0 && res.est_noise_sd == 0.0);
+    CAT_UnifiedSegResultFree(&res);
+    for (v = 0; v < NI; v++)
+        if (truth[v] > 2) img[v] = 0.0f;
+    o.samp = IVOX;
+    ret = run(img, tpl, &o, prob, NULL, NULL, &res);
+    MU_ASSERT("a filtered image gets CAT-SPM's 4%",
+              ret == 0 && res.ornlm_weight > 0 &&
+              fabs(res.est_noise_sd / (0.04 * res.est_noise_ref) - 1.0) < 1e-9);
+    CAT_UnifiedSegResultFree(&res);
+    o.est_filtered = 0;
+    ret = run(img, tpl, &o, prob, NULL, NULL, &res);
+    MU_ASSERT("the image as it came gets none",
+              ret == 0 && res.ornlm_weight > 0 && res.est_noise_sd == 0.0);
+    CAT_UnifiedSegResultFree(&res);
+    o.est_filtered = 1;
+    o.ornlm = 0;
+    ret = run(img, tpl, &o, prob, NULL, NULL, &res);
+    MU_ASSERT("and neither does an image that is not filtered",
+              ret == 0 && res.est_noise_sd == 0.0 && res.ornlm_weight == 0.0);
+    CAT_UnifiedSegResultFree(&res);
 
     free(img);
     free(label);
@@ -1490,6 +1517,112 @@ test_gm_vote(void)
     free_templates(tpl);
 }
 
+/* A skull-stripped image is recognised, and segmented with the brain classes
+ * alone where it holds data and with none outside; voxels without data that
+ * the brain encloses keep their prior.  An image with its head is not taken
+ * for one, and is segmented as with the detection switched off, bit for bit. */
+static void
+test_skullstripped(void)
+{
+    float **tpl = make_templates();
+    float *img = (float *)malloc(sizeof(float) * NI);
+    float *strip = (float *)malloc(sizeof(float) * NI);
+    float *l0 = (float *)malloc(sizeof(float) * NI);
+    float *l1 = (float *)malloc(sizeof(float) * NI);
+    unsigned char *p0 = (unsigned char *)malloc(NCLS * NI);
+    unsigned char *p1 = (unsigned char *)malloc(NCLS * NI);
+    unsigned char *truth = (unsigned char *)malloc(NI);
+    CAT_UnifiedSegOpts o;
+    CAT_UnifiedSegResult r0, r1;
+    size_t v, ndata = 0, nout = 0, head_in = 0, brain_out = 0, hole = 0, nhole = 0;
+    double lab_hole = 0.0;
+    int ret0, ret1, i, j, k;
+
+    make_image(img, truth, 2.0, 1);
+    phantom_options(&o);
+    MU_ASSERT("the detection is on by default", o.skullstripped == -1);
+
+    /* with its head */
+    ret0 = run(img, tpl, &o, p0, l0, NULL, &r0);
+    o.skullstripped = 0;
+    ret1 = run(img, tpl, &o, p1, l1, NULL, &r1);
+    MU_ASSERT("the image with its head is segmented", ret0 == 0 && ret1 == 0);
+    if (!ret0 && !ret1)
+    {
+        MU_ASSERT("it is not taken for skull-stripped",
+                  r0.skullstripped == 0 && r0.head_coverage > 0.9 && r1.head_coverage == -1.0);
+        MU_ASSERT("and the detection changes nothing",
+                  !memcmp(p0, p1, NCLS * NI) && !memcmp(l0, l1, sizeof(float) * NI));
+    }
+    CAT_UnifiedSegResultFree(&r0);
+    CAT_UnifiedSegResultFree(&r1);
+
+    /* stripped: the brain classes of the phantom keep their voxels, and a
+     * block inside white matter is zero as well */
+    for (v = 0; v < NI; v++) strip[v] = (truth[v] <= 2) ? img[v] : 0.0f;
+    for (k = IZ / 2 - 1; k <= IZ / 2 + 1; k++)
+        for (j = IY / 2 - 1; j <= IY / 2 + 1; j++)
+            for (i = IX / 2 - 1; i <= IX / 2 + 1; i++)
+            {
+                v = i + (size_t)IX * j + (size_t)IX * IY * k;
+                if (truth[v] != 1) continue;
+                strip[v] = 0.0f;
+                nhole++;
+            }
+    o.skullstripped = -1;
+    o.samp = IVOX; /* every voxel: the estimation needs 1000 voxels with data */
+    ret0 = run(strip, tpl, &o, p0, l0, NULL, &r0);
+    MU_ASSERT("the stripped image is segmented", ret0 == 0);
+    if (!ret0)
+    {
+        MU_ASSERT("it is recognised",
+                  r0.skullstripped == 1 && r0.head_coverage >= 0.0 && r0.head_coverage < 0.3);
+        /* nothing but the end of the data fixes the size of a brain alone */
+        MU_ASSERT("and registered at the size of the head", fabs(affine_zoom(r0.affine) - 1.1) < 0.06);
+        for (v = 0; v < NI; v++)
+        {
+            int brain = p0[v] + p0[NI + v] + p0[2 * NI + v];
+            if (strip[v] != 0.0f)
+            {
+                ndata++;
+                head_in += (brain < 128);
+            }
+            else if (truth[v] > 2)
+            {
+                nout++;
+                brain_out += (brain > 0 || l0[v] != 0.0f);
+            }
+            else
+            {
+                hole += (brain > 127);
+                lab_hole += l0[v];
+            }
+        }
+        MU_ASSERT("the phantom has a brain, an outside and a hole", ndata > 5000 && nout > 5000 && nhole >= 8);
+        /* the cleanup may still take a few voxels out of the brain */
+        MU_ASSERT("where it holds data there is brain", head_in * 100 < ndata);
+        MU_ASSERT("outside there is none", brain_out == 0);
+        MU_ASSERT("a hole inside the brain keeps its prior",
+                  hole == nhole && lab_hole / (double)nhole > 2.5);
+        MU_ASSERT("grey matter is recovered", dice(p0, truth, 0) > 0.94);
+        MU_ASSERT("white matter is recovered", dice(p0, truth, 1) > 0.95);
+        MU_ASSERT("CSF is recovered", dice(p0, truth, 2) > 0.9);
+    }
+    CAT_UnifiedSegResultFree(&r0);
+
+    o.skullstripped = 2;
+    MU_ASSERT("an unknown mode is refused", run(strip, tpl, &o, p0, NULL, NULL, &r0) == 1);
+
+    free(img);
+    free(strip);
+    free(l0);
+    free(l1);
+    free(p0);
+    free(p1);
+    free(truth);
+    free_templates(tpl);
+}
+
 /* The brain-specific cleanup (level 3) follows the light one.  Its radii are
  * 1.2 to 2.9 mm, below the 3.6 mm voxels of the phantom, so here it can only
  * show that it leaves a brain without thin structures alone and still takes
@@ -1578,6 +1711,7 @@ int main(void)
     MU_RUN_TEST(test_cleanup_brain);
     MU_RUN_TEST(test_pve_mrf);
     MU_RUN_TEST(test_gm_vote);
+    MU_RUN_TEST(test_skullstripped);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
 }
