@@ -32,6 +32,7 @@
  * the replacement for the former OpenMP `#pragma omp parallel for
  * schedule(static)` regions.  On Windows (no pthreads) the workers run
  * sequentially, matching the convxy_float fallback elsewhere in this file.
+ * A worker whose thread cannot be created runs in the calling thread.
  *
  * \param nthreads (in) number of workers, from cat_parallel_nthreads()
  * \param worker   (in) function run once per argument slot
@@ -47,19 +48,33 @@ cat_parallel_run(int nthreads, void *(*worker)(void *), void *args, size_t argsz
         worker((char *)args + (size_t)t * argsz);
 #else
     pthread_t *threads = (pthread_t *)calloc((size_t)nthreads, sizeof(pthread_t));
-    if (!threads)
+    char *started = (char *)calloc((size_t)nthreads, 1);
+    if (!threads || !started)
     {
-        /* Out of memory for the handle array: run sequentially. */
+        /* Out of memory for the handle arrays: run sequentially. */
+        free(threads);
+        free(started);
         for (t = 0; t < nthreads; ++t)
             worker((char *)args + (size_t)t * argsz);
         return;
     }
     for (t = 0; t < nthreads; ++t)
-        pthread_create(&threads[t], NULL, worker,
-                       (char *)args + (size_t)t * argsz);
+    {
+        void *slot = (char *)args + (size_t)t * argsz;
+
+        /* A thread that cannot be created must not cost its share of the
+           work, and its handle must not be joined: run the worker here. */
+        started[t] = (pthread_create(&threads[t], NULL, worker, slot) == 0);
+        if (!started[t])
+            worker(slot);
+    }
     for (t = 0; t < nthreads; ++t)
-        pthread_join(threads[t], NULL);
+    {
+        if (started[t])
+            pthread_join(threads[t], NULL);
+    }
     free(threads);
+    free(started);
 #endif
 }
 
