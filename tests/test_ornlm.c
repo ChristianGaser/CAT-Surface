@@ -529,6 +529,7 @@ static void test_adaptive(void)
     off = copy_of(src, n);
 
     CAT_OrnlmAdaptiveOptionsInit(&opt);
+    opt.clip = 0.0; /* the limit to the percentiles has its own test */
     rc = CAT_OrnlmAdaptive(cur, d, vx, &opt, &est);
 #ifdef PRINT_REFERENCE
     printf("adaptive: sigma %g (truth %g), tissue %g, nsr %g, nvox %d\n", est.sigma, sigma * scale, est.tissue, est.nsr, est.nvox);
@@ -563,6 +564,7 @@ static void test_adaptive(void)
 
     /* a given noise below the floor: nothing is applied */
     CAT_OrnlmAdaptiveOptionsInit(&opt);
+    opt.clip = 0.0;
     opt.noise = 0.01;
     rc = CAT_OrnlmAdaptive(off, d, vx, &opt, &est2);
     MU_ASSERT("noise below the floor leaves the image",
@@ -573,6 +575,64 @@ static void test_adaptive(void)
     free(cur);
     free(again);
     free(off);
+}
+
+/* The output is limited to the 0.01 and 99.99 percentiles of the input, as
+   cat_vol_ornlm does, whether the image is filtered or not. */
+static void test_adaptive_clip(void)
+{
+    const int d[3] = {72, 72, 72};
+    const int n = d[0] * d[1] * d[2];
+    const double vx[3] = {1.0, 1.0, 1.0};
+    float *src = shells(d, 0.05, 400.0, 61u);
+    float *cut, *sorted, hi, max_in = 0.0f, max_cut = 0.0f;
+    CAT_OrnlmAdaptiveOptions opt;
+    int i, rc, above = 0, changed_below = 0;
+
+    for (i = 0; i < 6 * d[0] * d[1]; i++)
+        src[i] = 0.0f;
+    src[n / 2] = 5000.0f; /* a spike */
+    cut = copy_of(src, n);
+    sorted = copy_of(src, n);
+
+    CAT_OrnlmAdaptiveOptionsInit(&opt);
+    opt.strength = 0.0; /* no filtering: only the limit acts */
+    rc = CAT_OrnlmAdaptive(cut, d, vx, &opt, NULL);
+
+    /* the 99.99 percentile of the input, by sorting (MATLAB's rule) */
+    {
+        int a, b;
+        const double r = 0.9999 * n + 0.5;
+        const int lo = (int)floor(r);
+
+        for (a = 0; a < 40; a++) /* the largest values are all that is needed */
+        {
+            int m = a;
+
+            for (b = a + 1; b < n; b++)
+                m = (sorted[b] > sorted[m]) ? b : m;
+            hi = sorted[a];
+            sorted[a] = sorted[m];
+            sorted[m] = hi;
+        }
+        /* sorted[0..39] descending: order statistic k (1-based ascending) is sorted[n - k] */
+        hi = sorted[n - lo] + (float)(r - lo) * (sorted[n - lo - 1] - sorted[n - lo]);
+    }
+    for (i = 0; i < n; i++)
+    {
+        max_in = (src[i] > max_in) ? src[i] : max_in;
+        max_cut = (cut[i] > max_cut) ? cut[i] : max_cut;
+        above += src[i] > hi;
+        changed_below += (src[i] <= hi) && (cut[i] != src[i]);
+    }
+    MU_ASSERT("the limit acts without filtering", rc == 0 && max_in == 5000.0f);
+    MU_ASSERT("the maximum is the 99.99 percentile of the input", fabsf(max_cut - hi) < 1e-3f * hi);
+    MU_ASSERT("about 0.01% of the voxels are above it", above > 0 && above <= n / 10000 + 1);
+    MU_ASSERT("nothing below it changes", changed_below == 0);
+
+    free(src);
+    free(cut);
+    free(sorted);
 }
 
 static void test_adaptive_without_tissue(void)
@@ -607,6 +667,7 @@ int main(void)
     MU_RUN_TEST(test_single_slice);
     MU_RUN_TEST(test_units);
     MU_RUN_TEST(test_adaptive);
+    MU_RUN_TEST(test_adaptive_clip);
     MU_RUN_TEST(test_adaptive_without_tissue);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
