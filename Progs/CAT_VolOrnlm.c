@@ -24,6 +24,7 @@
 double strength = 0.5;
 double noise = 0.0;
 double nsr_floor = 0.015;
+double clip = 0.01;
 double h_ornlm = -1.0;
 double sigma_ornlm = -1.0;
 char *nan_string = NULL;
@@ -41,6 +42,9 @@ static ArgvInfo argTable[] = {
 
     {"-nsr-floor", ARGV_FLOAT, (char *) 1, (char *) &nsr_floor,
          "Noise (NSR) the result keeps; an image at or below it is not changed."},
+
+    {"-clip", ARGV_FLOAT, (char *) 1, (char *) &clip,
+         "Limit the output to the percentiles <clip> and 100 - <clip> of the input (0: no limit)."},
 
     {"-h", ARGV_FLOAT, (char *) 1, (char *) &h_ornlm,
          "Fixed smoothing parameter as a fraction of the image maximum, instead of the noise-adaptive one (negative: not used)."},
@@ -88,7 +92,11 @@ Options:\n\
                              use instead of the estimate, e.g. that of the original\n\
                              image if the input was filtered before.\n\
     -nsr-floor <float>       Noise the result keeps (default: 0.015). An image with\n\
-                             no more noise than this is not changed.\n\
+                             no more noise than this is not filtered.\n\
+    -clip <float>            Limit the output to the percentiles <clip> and\n\
+                             100 - <clip> of the input, which removes single extreme\n\
+                             values (default: 0.01; 0 switches it off). Applied\n\
+                             also when the image is not filtered.\n\
     -verbose                 Print the noise estimate and the parameters in use.\n\
 \n\
   Fixed strength instead of the noise-adaptive one:\n\
@@ -236,6 +244,7 @@ int main(int argc, char *argv[])
         opt.strength = strength;
         opt.noise = noise;
         opt.nsr_floor = nsr_floor;
+        opt.clip = clip;
 
         /* the smallest step of an integer image is its scaling slope */
         switch (nii_ptr->datatype) {

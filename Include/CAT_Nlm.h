@@ -87,6 +87,9 @@ typedef struct
     double zero_step; /**< value of a voxel the filter turns into 0; <= 0
                            (default): the float spacing at the maximum.  For
                            integer data pass the scaling slope */
+    double clip;      /**< the output is limited to the percentiles clip and
+                           100 - clip of the input, the lower one at most 0
+                           (default 0.01, as cat_vol_ornlm); 0: no limit */
     int v;            /**< radius of the search volume in voxels (default 3) */
     int f;            /**< radius of the patch in voxels (default 1) */
     int nthreads;     /**< threads, <= 0 for the default; no effect on the
@@ -130,6 +133,8 @@ void CAT_OrnlmAdaptiveOptionsInit(CAT_OrnlmAdaptiveOptions *opt);
  * as little noise as nsr_floor alone.
  *
  * Zeros and non-finite values are missing values and come back unchanged.
+ * The output is limited to the 0.01 and 99.99 percentiles of the input, also
+ * when the weight is 0 and nothing is filtered (clip = 0 switches that off).
  * The estimate needs homogeneous tissue that is brighter than the background:
  * where the background is noise at the level of the tissue (MP2RAGE uniform
  * images, quantitative maps that are not masked) it measures the background.

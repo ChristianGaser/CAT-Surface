@@ -959,8 +959,8 @@ ornlm_noise_sd(const float *Y, const float *Ym, const int dims[3], int *nvox)
  * \brief Set the options of CAT_OrnlmAdaptive() to their defaults.
  *
  * Those of cat_vol_ornlm.m: strength 0.5 (h equal to the noise SD), the noise
- * estimated from the image, a noise floor of 0.015, search radius 3 and patch
- * radius 1.
+ * estimated from the image, a noise floor of 0.015, the output limited to the
+ * 0.01 and 99.99 percentiles of the input, search radius 3 and patch radius 1.
  *
  * \param opt (out) options to initialise
  */
@@ -973,6 +973,7 @@ void CAT_OrnlmAdaptiveOptionsInit(CAT_OrnlmAdaptiveOptions *opt)
     opt->noise = 0.0;
     opt->nsr_floor = 0.015;
     opt->zero_step = 0.0;
+    opt->clip = 0.01;
     opt->v = 3;
     opt->f = 1;
     opt->nthreads = 0;
@@ -998,14 +999,15 @@ void CAT_OrnlmAdaptiveOptionsInit(CAT_OrnlmAdaptiveOptions *opt)
  *
  * Zeros and non-finite values are missing values and come back unchanged; a
  * voxel the filter turns into 0 gets zero_step instead, so that a mask of
- * exact zeros neither grows nor shrinks.  The result stays within the range
- * of the input.  Without homogeneous tissue the noise cannot be estimated
- * and the image is returned as it came.
+ * exact zeros neither grows nor shrinks.  Without homogeneous tissue the
+ * noise cannot be estimated and the image is returned as it came.
  *
- * Differences to cat_vol_ornlm.m: the output is limited to the range of the
- * input rather than to its 0.01 and 99.99 percentiles, an image that gets a
- * weight of 0 is not passed through the filter, and there is no handling of
- * 4D data.
+ * The output is limited to the 0.01 and 99.99 percentiles of the input
+ * (CAT_OrnlmAdaptiveOptions::clip), also when nothing is filtered.
+ *
+ * Differences to cat_vol_ornlm.m: an image that gets a weight of 0 is not
+ * passed through the filter, an image whose noise cannot be estimated is not
+ * clipped either, and there is no handling of 4D data.
  *
  * \param ima       (in/out) image volume, filtered in place
  * \param dims      (in)     volume dimensions {nx, ny, nz}
@@ -1026,6 +1028,7 @@ int CAT_OrnlmAdaptive(float *ima, const int *dims, const double *voxelsize,
     int bb[6], cd[3], a, x, y, z, i, n, nvox = 0, rc = 0;
     float *Y, *Yw, *Ym;
     float vmin = FLT_MAX, vmax = -FLT_MAX, zstep;
+    float clip_lo = -FLT_MAX, clip_hi = FLT_MAX;
     double tissue = NAN, sigma = NAN, nsr = NAN, h = 0.0, fb = 0.0;
 
     est.sigma = est.tissue = est.nsr = NAN;
@@ -1110,6 +1113,21 @@ int CAT_OrnlmAdaptive(float *ima, const int *dims, const double *voxelsize,
         }
     }
 
+    /* the percentiles the output is limited to, over the box with its
+       missing values (Yw is free until the field is estimated) */
+    if (opt.clip > 0.0 && opt.clip < 50.0)
+    {
+        memcpy(Yw, Y, sizeof(float) * n);
+        clip_lo = (float)ornlm_prctile(Yw, n, opt.clip);
+        clip_hi = (float)ornlm_prctile(Yw, n, 100.0 - opt.clip);
+        if (clip_lo > 0.0f)
+            clip_lo = 0.0f;
+    }
+    zstep = (opt.zero_step > 0.0) ? (float)opt.zero_step
+                                  : nextafterf(fabsf(vmax) > fabsf(vmin) ? fabsf(vmax) : fabsf(vmin),
+                                               INFINITY) -
+                                        (fabsf(vmax) > fabsf(vmin) ? fabsf(vmax) : fabsf(vmin));
+
     /* intensity field, dominant tissue and noise */
     if (ornlm_field(Y, cd, vx, Yw, &tissue) == 0)
     {
@@ -1160,10 +1178,6 @@ int CAT_OrnlmAdaptive(float *ima, const int *dims, const double *voxelsize,
         ko.nthreads = opt.nthreads;
         (void)CAT_Ornlm(Ys, cd, opt.v, opt.f, (float)h, &ko);
 
-        zstep = (opt.zero_step > 0.0) ? (float)opt.zero_step
-                                      : nextafterf(fabsf(vmax) > fabsf(vmin) ? fabsf(vmax) : fabsf(vmin),
-                                                   INFINITY) -
-                                            (fabsf(vmax) > fabsf(vmin) ? fabsf(vmax) : fabsf(vmin));
         if (vmin > 0.0f)
             vmin = 0.0f;
 
@@ -1195,6 +1209,29 @@ int CAT_OrnlmAdaptive(float *ima, const int *dims, const double *voxelsize,
             }
         }
         free(Ys);
+    }
+
+    /* Limit the output to the percentiles of the input, filtered or not, as
+       cat_vol_ornlm does: single extreme values (vessels, fat, spikes) would
+       otherwise set the intensity range of whatever comes next.  A voxel
+       this turns into 0 gets zero_step. */
+    if (rc == 0 && (clip_lo > -FLT_MAX || clip_hi < FLT_MAX))
+    {
+        const size_t nall = (size_t)dims[0] * dims[1] * dims[2];
+        size_t q;
+
+        for (q = 0; q < nall; q++)
+        {
+            float val = ima[q];
+
+            if (val == 0.0f || !isfinite(val))
+                continue;
+            if (val < clip_lo)
+                val = clip_lo;
+            if (val > clip_hi)
+                val = clip_hi;
+            ima[q] = (val == 0.0f) ? zstep : val;
+        }
     }
 
     est.sigma = sigma;
