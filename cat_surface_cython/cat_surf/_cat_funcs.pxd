@@ -912,6 +912,8 @@ cdef extern from "CAT_UnifiedSeg.h":
         int cleanup
         int pve
         double pve_gm_tol
+        int pve_gm_vote
+        double pve_mrf
         int pve_head
         CAT_VolShootOpts shoot
         int n_threads
@@ -933,6 +935,9 @@ cdef extern from "CAT_UnifiedSeg.h":
         double intensity_range[2]
         double noise_estimated
         double noise_added
+        double est_noise_sd
+        double est_noise_ref
+        int est_noise_rician
         int pve_done
         int pve_head_done
         double pve_mean[3]
@@ -941,6 +946,9 @@ cdef extern from "CAT_UnifiedSeg.h":
         double pve_gm_spatial
         double pve_gm_volume
         int pve_gm_corrected
+        double pve_gm_hist
+        double pve_mrf_weight
+        double pve_mrf_nsr
         double volume[6]
         double pve_volume[6]
         CAT_VolShootInfo shoot

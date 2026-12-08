@@ -1043,6 +1043,7 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
                     est_noise=None, box=None, ornlm=None, ornlm_strength=None,
                     est_filtered=None,
                     mrf=None, cleanup=None, pve=None, pve_gm_tol=None,
+                    pve_gm_vote=None, pve_mrf=None,
                     pve_head=None, regstr=None, reg_scale=None, lowres=None,
                     nits=None, n_threads=None, verbose=0):
     """Mirror of ``CAT_VolUnifiedSeg``.
@@ -1069,14 +1070,19 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
         (JSON).  At least one must be given, as for the binary.
     sanlm, sanlm_strength, rician, noise, noise_seed, ngaus, samp, bias_model,
     biasfwhm, biasreg, wp_reg, tol, affreg, affine, affine_mode, mask_file,
-    mrf, cleanup, pve, pve_gm_tol, pve_head, regstr, reg_scale, lowres, nits,
-    n_threads, verbose
+    affine_weight, tpl_first, tpl_affine, est_noise, box, ornlm,
+    ornlm_strength, est_filtered, mrf, cleanup, pve, pve_gm_tol, pve_gm_vote,
+    pve_mrf, pve_head, regstr, reg_scale, lowres, nits, n_threads, verbose
         ``-sanlm``, ``-sanlm-strength``, ``-rician``, ``-noise``,
         ``-noise-seed``, ``-ngaus``, ``-samp``, ``-bias-model``, ``-biasfwhm``,
         ``-biasreg``, ``-wp-reg``, ``-tol``, ``-affreg``, ``-affine`` (a 4x4
         matrix or a text file with it; ``affine_mode`` ``"refine"`` and
         ``"fixed"`` are ``-affine-refine`` and ``-affine-fixed``), ``-mask``,
+        ``-affine-weight``, ``-tpl-first``, ``-tpl-affine``, ``-est-noise``,
+        ``-box``, ``-ornlm`` (``ornlm=True``), ``-ornlm-strength``,
+        ``-est-filtered`` (``est_filtered=True``),
         ``-mrf``, ``-cleanup``, ``-no-pve`` (``pve=False``), ``-pve-gm-tol``,
+        ``-pve-gm-vote``, ``-pve-mrf``,
         ``-pve-head`` (``pve_head=True``), ``-regstr``, ``-reg-scale``,
         ``-lowres``, ``-nits``, ``-threads`` and ``-verbose`` (2: ``-debug``).
         ``None`` uses the library defaults.
@@ -1127,6 +1133,7 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
         est_filtered=est_filtered,
         sanlm=sanlm, sanlm_strength=sanlm_strength, sanlm_rician=rician,
         mrf=mrf, cleanup=cleanup, pve=pve, pve_gm_tol=pve_gm_tol,
+        pve_gm_vote=pve_gm_vote, pve_mrf=pve_mrf,
         pve_head=pve_head, regstr=regstr,
         reg_scale=reg_scale, lowres=lowres,
         nits=nits, n_threads=n_threads, verbose=verbose,

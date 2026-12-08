@@ -2050,6 +2050,8 @@ def vol_unified_seg_defaults():
         "cleanup": o.cleanup,
         "pve": bool(o.pve),
         "pve_gm_tol": o.pve_gm_tol,
+        "pve_gm_vote": bool(o.pve_gm_vote),
+        "pve_mrf": o.pve_mrf,
         "pve_head": bool(o.pve_head),
         "regstr": o.shoot.regstr,
         "reg_scale": o.shoot.reg_scale,
@@ -2066,7 +2068,8 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
                     box=None, ornlm=None, ornlm_strength=None,
                     est_filtered=None, sanlm=None,
                     sanlm_strength=None, sanlm_rician=None, mrf=None,
-                    cleanup=None, pve=None, pve_gm_tol=None, pve_head=None,
+                    cleanup=None, pve=None, pve_gm_tol=None, pve_gm_vote=None,
+                    pve_mrf=None, pve_head=None,
                     regstr=None, reg_scale=None, lowres=None, nits=None,
                     n_threads=None, int verbose=0, bint prob=True,
                     bint label=True, bint fractions=False, bint corrected=True,
@@ -2179,6 +2182,23 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         of the way from pure CSF to pure white matter, the estimate replaces
         the value of the model.  0 only reports the estimate
         (``params["pve_gm_spatial"]``), a negative value does not compute it.
+    pve_gm_vote : bool, optional
+        The intensity of pure grey matter is the middle of three estimates:
+        that of the partial volume model, the spatial one of ``pve_gm_tol``
+        and one from the histogram of the brain alone
+        (``params["pve_gm_hist"]``, 0 where it finds none).  They fail in
+        different images: the model finds grey matter too dark in atrophy,
+        the histogram fails where CSF dominates, the spatial estimate runs
+        bright on motion scans and R1 maps.  Needs ``pve_gm_tol >= 0``.
+    pve_mrf : float, optional
+        Markov random field inside the partial volume model (mean field, 10
+        red-black sweeps over the six neighbours).  A positive value is its
+        weight; a negative one gives a weight that follows the noise, up to
+        its absolute value: 0 below a ratio of 0.06 of the noise SD of the
+        pure voxels to the smaller tissue contrast, full from 0.15
+        (``params["pve_mrf_weight"]``, ``params["pve_mrf_noise_contrast"]``).
+        0 (default) switches it off.  The class maps do not change.  It
+        needs 28 bytes per voxel of the image.
     pve_head : bool, optional
         Estimate partial volumes of bone, soft tissue and air (mixtures of
         soft tissue with bone and with air) for ``fractions`` as well.  Off by
@@ -2293,6 +2313,10 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         opts.pve = 1 if pve else 0
     if pve_gm_tol is not None:
         opts.pve_gm_tol = float(pve_gm_tol)
+    if pve_gm_vote is not None:
+        opts.pve_gm_vote = 1 if pve_gm_vote else 0
+    if pve_mrf is not None:
+        opts.pve_mrf = float(pve_mrf)
     if pve_head is not None:
         opts.pve_head = 1 if pve_head else 0
     if regstr is not None:
@@ -2411,6 +2435,10 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         "intensity_range": [res.intensity_range[0], res.intensity_range[1]],
         "noise_estimated": res.noise_estimated,
         "noise_added": res.noise_added,
+        "est_noise_sd": res.est_noise_sd,
+        "est_noise_ref": res.est_noise_ref,
+        "est_noise_type": ("none" if not res.est_noise_sd > 0 else
+                           "rician" if res.est_noise_rician else "gaussian"),
         "pve_done": bool(res.pve_done),
         "pve_head_done": bool(res.pve_head_done),
         "pve_mean": [res.pve_mean[k] for k in range(3)],
@@ -2419,6 +2447,9 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         "pve_gm_spatial": res.pve_gm_spatial,
         "pve_gm_volume_ml": res.pve_gm_volume,
         "pve_gm_corrected": bool(res.pve_gm_corrected),
+        "pve_gm_hist": res.pve_gm_hist,
+        "pve_mrf_weight": res.pve_mrf_weight,
+        "pve_mrf_noise_contrast": res.pve_mrf_nsr,
         "volume_ml": [res.volume[k] for k in range(6)],
         "volume_pve_ml": [res.pve_volume[k] for k in range(6)],
         "shooting": {

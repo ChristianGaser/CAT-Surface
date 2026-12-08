@@ -1084,6 +1084,15 @@ def test_vol_unified_seg():
           d["affreg"] == "mni" and d["noise"] == 0.0 and d["pve"] is True and
           d["sanlm"] is False and d["cleanup"] == 1 and d["pve_head"] is False and
           d["pve_gm_tol"] == 0.35)
+    check("the affine registration is class-weighted on template 1, the grey "
+          "matter level is voted, and the rest is off",
+          d["affine_weight"] is True and d["tpl_affine"] == 1 and
+          d["tpl_first"] == 0 and d["pve_gm_vote"] is True and
+          d["pve_mrf"] == 0.0 and d["est_noise"] == 0.0 and d["box"] < 0 and
+          d["ornlm"] is False and d["est_filtered"] is False,
+          str({k: d.get(k) for k in ("affine_weight", "tpl_affine", "tpl_first",
+                                      "pve_gm_vote", "pve_mrf", "est_noise",
+                                      "box", "ornlm")}))
 
     res = cat_surf.vol_unified_seg(image, templates, mat, mat, fractions=True,
                                    bias=True, deformation=True, inverse=True,
@@ -1129,17 +1138,21 @@ def test_vol_unified_seg():
           p["affine"].shape == (4, 4) and p["bias_coef"].ndim == 3)
     check("the means of the tissues are ordered as in the phantom",
           p["mn"][2] < p["mn"][0] < p["mn"][1])
+    # the spatial check alone, without the vote of the three estimates
+    res_t = cat_surf.vol_unified_seg(image, templates, mat, mat,
+                                     pve_gm_vote=False, corrected=False, **kw)
+    pt = res_t["params"]
     check("pure grey matter is estimated from where it lies too, and agrees",
-          p["pve_gm_volume_ml"] >= 10 and not p["pve_gm_corrected"] and
-          p["pve_gm_fit"] == p["pve_mean"][1] and
-          abs(p["pve_gm_spatial"] - p["pve_gm_fit"]) <
-          0.1 * (p["pve_mean"][2] - p["pve_mean"][0]),
-          f"model {p['pve_gm_fit']:.1f}, estimate {p['pve_gm_spatial']:.1f}")
+          pt["pve_gm_volume_ml"] >= 10 and not pt["pve_gm_corrected"] and
+          pt["pve_gm_fit"] == pt["pve_mean"][1] and
+          abs(pt["pve_gm_spatial"] - pt["pve_gm_fit"]) <
+          0.1 * (pt["pve_mean"][2] - pt["pve_mean"][0]),
+          f"model {pt['pve_gm_fit']:.1f}, estimate {pt['pve_gm_spatial']:.1f}")
     res_g = cat_surf.vol_unified_seg(image, templates, mat, mat,
                                      pve_gm_tol=-1, corrected=False, **kw)
     check("without that check the result is the same and no estimate is reported",
           res_g["params"]["pve_gm_spatial"] == 0.0 and
-          np.array_equal(res_g["label"], res["label"]) and
+          np.array_equal(res_g["label"], res_t["label"]) and
           np.array_equal(res_g["prob"], prob))
 
     res_f = cat_surf.vol_unified_seg(
@@ -1159,7 +1172,34 @@ def test_vol_unified_seg():
           res_c["params"]["pve_head_done"] and
           np.abs(res_c["fractions"].sum(axis=-1).astype(int) - 255).max() <= 4)
 
+    res_o = cat_surf.vol_unified_seg(image, templates, mat, mat,
+                                     affine_weight=False, tpl_affine=0,
+                                     tpl_first=1, est_noise=0.04, box=0.0,
+                                     pve_mrf=0.5, pve_gm_vote=False,
+                                     prob=False, corrected=False, **kw)
+    po = res_o["params"]
+    check("the options of the affine registration, the estimation and the "
+          "partial volume model are passed on",
+          po["est_noise_sd"] > 0 and po["est_noise_type"] in ("rician", "gaussian") and
+          po["pve_mrf_weight"] == 0.5 and po["pve_gm_hist"] == 0.0 and
+          res_o["label"].shape == shape,
+          f"noise {po['est_noise_sd']:.2f} ({po['est_noise_type']}), "
+          f"MRF weight {po['pve_mrf_weight']}")
+    check("the vote reports the histogram estimate of grey matter",
+          res["params"]["pve_gm_hist"] > 0 and
+          min(res["params"]["pve_gm_fit"], res["params"]["pve_gm_hist"],
+              res["params"]["pve_gm_spatial"]) <= res["params"]["pve_mean"][1] <=
+          max(res["params"]["pve_gm_fit"], res["params"]["pve_gm_hist"],
+              res["params"]["pve_gm_spatial"]))
+    res_f = cat_surf.vol_unified_seg(image, templates, mat, mat, ornlm=True,
+                                     est_filtered=True, prob=False,
+                                     corrected=False, **kw)
+    check("the ORNLM filter runs inside the segmentation",
+          res_f["label"].shape == shape and np.isfinite(res_f["label"]).all())
+
     for bad, why in ((dict(ngaus=[1, 1, 1]), "three Gaussian counts"),
+                     (dict(tpl_affine=7), "an affine template beyond the series"),
+                     (dict(est_noise=-0.1), "a negative noise share"),
                      (dict(bias_model="poly"), "an unknown bias model"),
                      (dict(cleanup=4), "cleanup level 4"),
                      (dict(affine_mode="fixed"), "a fixed matrix that is missing")):
