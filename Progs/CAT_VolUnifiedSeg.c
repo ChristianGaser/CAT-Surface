@@ -73,15 +73,21 @@ static ArgvInfo argTable[] = {
     {"-noise", ARGV_FLOAT, (char *)1, (char *)&opts.noise,
      "Add Gaussian noise to the image the affine registration and the parameters\n\t\t\tare estimated from, until its noise SD reaches this fraction of the intensity\n\t\t\trange (e.g. 0.02).  The segmentation itself is computed without it."},
     {"-est-noise", ARGV_FLOAT, (char *)1, (char *)&opts.est_noise,
-     "Noise added to the samples of the estimation, as a share of the white\n\t\t\tmatter intensity; Rician for a magnitude image (CAT-SPM: 0.04)."},
+     "Noise added to the samples of the estimation, as a share of the white\n\t\t\tmatter intensity; Rician for a magnitude image.  Negative: 0.04 where\n\t\t\tthe estimation uses the filtered image, none otherwise."},
     {"-box", ARGV_FLOAT, (char *)1, (char *)&opts.box,
      "Estimate the parameters inside the box of the templates plus this margin\n\t\t\tin mm; negative: the whole image."},
     {"-ornlm", ARGV_CONSTANT, (char *)1, (char *)&opts.ornlm,
-     "Segment the image denoised with the noise-adaptive ORNLM filter."},
+     "Segment the image denoised with the noise-adaptive ORNLM filter (default)."},
+    {"-no-ornlm", ARGV_CONSTANT, (char *)0, (char *)&opts.ornlm,
+     "Segment the image as it is."},
+    {"-skullstripped", ARGV_INT, (char *)1, (char *)&opts.skullstripped,
+     "Skull-stripped image: brain classes alone where it holds data and none\n\t\t\toutside the brain.  -1: decided from the image, 0: never, 1: always."},
     {"-ornlm-strength", ARGV_FLOAT, (char *)1, (char *)&opts.ornlm_strength,
      "Strength of the ORNLM filter."},
     {"-est-filtered", ARGV_CONSTANT, (char *)1, (char *)&opts.est_filtered,
-     "With -ornlm: register and estimate from the filtered image too."},
+     "Register and estimate from the ORNLM-filtered image too (default)."},
+    {"-no-est-filtered", ARGV_CONSTANT, (char *)0, (char *)&opts.est_filtered,
+     "Register and estimate from the image as it came."},
     {"-noise-seed", ARGV_INT, (char *)1, (char *)&opts.noise_seed,
      "Seed of the added noise."},
     {"-ngaus", ARGV_INT, (char *)CAT_USEG_NCLASSES, (char *)opts.ngaus,
@@ -163,7 +169,8 @@ usage(const char *executable)
             "A single template whose name contains _0_ names the series: the other four\n"
             "replace that with _1_ .. _4_.  Every template holds the six classes.\n"
             "Voxels that are zero or not finite carry no data and get their prior, so\n"
-            "skull-stripped and defaced images can be segmented.\n\n"
+            "defaced images can be segmented.  A skull-stripped image is recognised and\n"
+            "segmented with the brain classes alone (-skullstripped).\n\n"
             "Outputs (at least one):\n"
             "  -prob <file>       the six class maps, 4-D\n"
             "  -label <file>      label map with partial volumes (0, CSF 1, GM 2, WM 3)\n"
@@ -180,18 +187,24 @@ usage(const char *executable)
             "                     estimated from the image as it came)\n"
             "  -sanlm-strength <f>  strength of the filter [%g]\n"
             "  -rician            Rician noise model of the filter\n"
-            "  -ornlm             segment the image denoised by the ORNLM filter whose\n"
-            "                     strength follows the noise (not for unmasked R1 or\n"
-            "                     MP2RAGE images, whose background it takes for tissue)\n"
+            "  -no-ornlm          do not denoise.  By default the image that is\n"
+            "                     segmented is denoised by the ORNLM filter whose\n"
+            "                     strength follows the noise (switch it off for\n"
+            "                     unmasked R1 or MP2RAGE images, whose background it\n"
+            "                     takes for tissue)\n"
             "  -ornlm-strength <f>  strength of that filter [%g]\n"
-            "  -est-filtered      with -ornlm: register and estimate from the filtered\n"
-            "                     image too\n"
+            "  -skullstripped <n> brain classes alone where the image holds data and\n"
+            "                     none outside the brain: -1 decided from the image,\n"
+            "                     0 never, 1 always [%d]\n"
+            "  -no-est-filtered   register and estimate from the image as it came, and\n"
+            "                     not from the filtered one\n"
             "  -noise <f>         register the image and estimate the parameters with\n"
             "                     noise added up to this fraction of its intensity\n"
             "                     range; the segmentation is computed without it [%g]\n"
             "  -est-noise <f>     add noise of this share of the white matter intensity\n"
             "                     to the samples of the estimation, Rician for a\n"
-            "                     magnitude image (CAT-SPM: 0.04) [%g]\n"
+            "                     magnitude image; <0: 0.04 where the estimation uses\n"
+            "                     the filtered image, none otherwise [%g]\n"
             "  -noise-seed <n>    seed of the added noise [%u]\n"
             "  -box <mm>          estimate inside the box of the templates plus this\n"
             "                     margin; negative: the whole image [%g]\n"
@@ -235,7 +248,8 @@ usage(const char *executable)
             "  -threads <n>       worker threads\n"
             "  -verbose           print stages and parameters\n"
             "  -debug             print every iteration\n\n",
-            executable, executable, d.sanlm_strength, d.ornlm_strength, d.noise, d.est_noise,
+            executable, executable, d.sanlm_strength, d.ornlm_strength, d.skullstripped, d.noise,
+            d.est_noise,
             d.noise_seed, d.box, d.ngaus[0], d.ngaus[1], d.ngaus[2], d.ngaus[3], d.ngaus[4],
             d.ngaus[5], d.samp, (d.bias_model == CAT_USEG_BIAS_DCT) ? "dct" : "spline",
             d.biasfwhm, d.biasreg, d.wp_reg, d.tol, d.tpl_affine, d.affine_weight, d.tpl_first,

@@ -111,7 +111,11 @@ typedef struct
                              All of it is added whatever noise the image has.
                              It keeps the Gaussian of white matter from
                              getting too narrow; the segmentation is computed
-                             from the image without it.  0: off */
+                             from the image without it.  0: off.  < 0
+                             (default): 0.04 where the parameters are
+                             estimated from the filtered image (ornlm with
+                             est_filtered, and the filter did filter), none
+                             otherwise */
     double box;         /**< >= 0: the parameters are estimated from the
                              voxels inside the box of the templates under the
                              affine registration, widened by this many mm, so
@@ -120,12 +124,33 @@ typedef struct
                              whole image above the bottom of the templates */
     int ornlm;          /**< 1: the segmentation is computed from the image
                              denoised by the ORNLM filter whose strength
-                             follows the noise (CAT_OrnlmAdaptive()) */
+                             follows the noise (CAT_OrnlmAdaptive() with its
+                             defaults, as the CAT-SPM segmentation of CAT12
+                             runs it); the default.  With est_filtered the
+                             affine registration and the parameters use the
+                             filtered image as well.  sanlm takes its place
+                             when both are set.  Where the filter
+                             finds no noise to estimate the image is left as
+                             it is.  Not for unmasked R1 or MP2RAGE images,
+                             whose background it takes for tissue */
     double ornlm_strength; /**< strength of that filter (0.5) */
-    int est_filtered;   /**< 1: with ornlm, the affine registration and the
-                             parameters use the filtered image too (with
-                             est_noise on top, as CAT-SPM); 0: the image as it
-                             came */
+    int skullstripped;  /**< a skull-stripped image is segmented with the
+                             brain classes alone where it holds data, and
+                             with none of them outside the brain -- the
+                             voxels without data that the border of the
+                             volume reaches through voxels without data;
+                             voxels without data that the brain encloses, or
+                             that a mask took out, keep their prior.  -1
+                             (default): decided from the image -- stripped if
+                             fewer than half of the voxels where the
+                             templates under the affine registration have
+                             bone or soft tissue hold data; 0: never,
+                             1: always */
+    int est_filtered;   /**< 1 (default): with ornlm, the affine registration
+                             and the parameters use the filtered image too,
+                             with est_noise on top, as CAT-SPM does; 0: the
+                             image as it came.  Without that noise the
+                             filtered image is the worse choice */
     int sanlm;          /**< 1: the segmentation is computed from the image
                              denoised with the SANLM filter; the parameters
                              are still estimated from the image as it came,
@@ -229,6 +254,14 @@ typedef struct
     double est_noise_ref;   /**< intensity of the brightest brain tissue that
                                  SD is a share of */
     int est_noise_rician;   /**< 1: that noise was Rician, 0: Gaussian */
+    double ornlm_nsr;       /**< noise SD over the tissue intensity as the
+                                 ORNLM filter estimated it (0: not filtered) */
+    double ornlm_h;         /**< its smoothing parameter, same unit */
+    double ornlm_weight;    /**< weight the filtered image got (0..1) */
+    int skullstripped;      /**< the image was segmented as skull-stripped */
+    double head_coverage;   /**< share of the voxels where the templates have
+                                 bone or soft tissue that hold data, which
+                                 decides that (-1: not computed) */
     int pve_done;       /**< partial volumes were estimated */
     int pve_head_done;  /**< partial volumes of the head were estimated */
     double pve_mean[3]; /**< intensity of pure CSF, GM and WM */

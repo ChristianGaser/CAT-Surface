@@ -39,6 +39,7 @@
 #define DBL_EPS 2.220446049250313e-16
 #define AFF_SAMP_COARSE 8.0 /* mm between the voxels of the coarse affine search */
 #define AFF_SAMP_FINE 5.0   /* and of its refinement */
+#define AFF_MIN_VOXELS 1000 /* voxels with data either needs; sampled more densely below */
 #define PVE_NTAB 1024       /* intensity bins of the partial volume tables */
 #define PVE_NINT 32         /* nodes of the integral over the mixing fraction */
 #define HEAD_NTAB_MAX 16384 /* intensity bins of the tables of the head */
@@ -831,8 +832,12 @@ typedef struct
     int d[3], sk[3];
     size_t n;
     unsigned char *g, *msk;
+    int empty; /* voxels without data are in msk as well, with g = 0 */
     double ff; /* fudge factor for the dependence of neighbouring voxels */
 } AffLat;
+
+/* whether lattice voxel i holds data */
+#define AFF_DATA(A, i) ((A)->msk[i] && (!(A)->empty || (A)->g[i] > 0))
 
 static void
 afflat_free(AffLat *A)
@@ -858,13 +863,14 @@ fudge_factor(double fwhm, const double vx[3], const int sk[3])
 /* loadbuf of spm_maff8.m */
 static int
 afflat_build(AffLat *A, const float *src, const unsigned char *mask, const int dims[3],
-             const double vx[3], double samp)
+             const double vx[3], double samp, int empty)
 {
     size_t nxy = (size_t)dims[0] * dims[1], i, nv = 0;
     double mn = HUGE_VAL, mx = -HUGE_VAL, h[4000], cum = 0.0, lo, hi;
     int x, y, z, k, ilo = -1, ihi = -1;
 
     memset(A, 0, sizeof(AffLat));
+    A->empty = (empty != 0);
     for (k = 0; k < 3; k++)
     {
         A->sk[k] = (int)floor(samp / vx[k] + 0.5);
@@ -889,7 +895,15 @@ afflat_build(AffLat *A, const float *src, const unsigned char *mask, const int d
                 if (src[v] < mn) mn = src[v];
                 if (src[v] > mx) mx = src[v];
             }
-    if (nv < 1000 || !(mx > mn)) return 3;
+    if (nv < AFF_MIN_VOXELS && (A->sk[0] > 1 || A->sk[1] > 1 || A->sk[2] > 1))
+    {
+        /* too few voxels with data at this distance -- a small brain without
+         * its head: sample twice as densely */
+        free(A->g);
+        free(A->msk);
+        return afflat_build(A, src, mask, dims, vx, 0.5 * samp, empty);
+    }
+    if (nv < AFF_MIN_VOXELS || !(mx > mn)) return 3;
 
     /* the range between the 0.05% and 99.95% quantiles becomes 0..255 */
     memset(h, 0, sizeof(h));
@@ -922,9 +936,22 @@ afflat_build(AffLat *A, const float *src, const unsigned char *mask, const int d
                            nxy * ((size_t)z * A->sk[2]);
                 double q;
                 i = x + (size_t)A->d[0] * (y + (size_t)A->d[1] * z);
-                if (!A->msk[i]) continue;
-                q = floor((src[v] - lo) / (hi - lo) * 255.0 + 0.5);
-                A->g[i] = (unsigned char)((q < 0) ? 0 : ((q > 255) ? 255 : q));
+                if (!A->msk[i])
+                {
+                    /* a skull-stripped image: having no data is seen as well,
+                     * as an intensity of its own, so that the brain of the
+                     * templates is held to where the data are.  Without it
+                     * nothing fixes the size: on a stripped phantom the
+                     * registration ends 20-34% too large. */
+                    if (empty && !is_valid(src[v]) && !(mask && !mask[v]))
+                    {
+                        A->msk[i] = 1;
+                        A->g[i] = 0;
+                    }
+                    continue;
+                }
+                q = floor((src[v] - lo) / (hi - lo) * (empty ? 254.0 : 255.0) + 0.5) + (empty ? 1.0 : 0.0);
+                A->g[i] = (unsigned char)((q < empty) ? empty : ((q > 255) ? 255 : q));
             }
     return 0;
 }
@@ -995,6 +1022,16 @@ maff_range(void *p, int z0, int z1)
                 {
                     tpl_sample(c->T, t[0], t[1], t[2], a, NULL);
                     softmax_k(a, NULL, b, NULL);
+                    if (A->empty)
+                    {
+                        /* a brain alone: bone, soft tissue and air are one
+                         * class, "no brain".  As three, mutual information
+                         * pays for giving each an intensity of its own --
+                         * CSF to soft tissue, grey matter to CSF and bone --
+                         * and the brain comes out 30-40% too large. */
+                        b[C_BONE] += b[C_SOFT] + b[C_AIR];
+                        b[C_SOFT] = b[C_AIR] = 0.0;
+                    }
                     for (k = 0; k < KB; k++) c->b[KB * i + k] = (float)b[k];
                     if (c->w)
                     {
@@ -1006,12 +1043,14 @@ maff_range(void *p, int z0, int z1)
                 }
                 else
                 {
-                    const double *h = c->h1 + (size_t)A->g[i] * KB;
-                    double mi = DBL_EPS, dm[3] = {0, 0, 0}, da[3] = {0, 0, 0}, Av[12];
+                    const double *h0 = c->h1 + (size_t)A->g[i] * KB;
+                    double mi = DBL_EPS, dm[3] = {0, 0, 0}, da[3] = {0, 0, 0}, Av[12], h[KB];
                     double *Al = acc + AFF_NH + 1, *Be = Al + 144;
                     const double wi = c->w ? (double)c->w[i] : 1.0;
                     tpl_sample(c->T, t[0], t[1], t[2], a, g);
                     softmax_k(a, NULL, b, NULL);
+                    /* the one class of "no brain": its three parts share its ratio */
+                    for (k = 0; k < KB; k++) h[k] = (A->empty && k > C_BONE) ? h0[C_BONE] : h0[k];
                     for (k = 0; k < KB; k++)
                         for (r = 0; r < 3; r++) da[r] += b[k] * g[k][r];
                     for (k = 0; k < KB; k++)
@@ -1953,7 +1992,15 @@ typedef struct
     int initialised;
     double *acc;     /* E-step accumulators */
     float *ireg;     /* image on the registration grid */
+    unsigned char *oreg; /* registration grid: outside a skull-stripped brain */
     size_t nreg;
+    int ss;          /* the image is skull-stripped: brain classes only where it
+                        holds data, and none outside */
+    double head_cov; /* share of the head of the templates that holds data */
+    unsigned char *outside; /* ss: voxels without data that the border of the
+                               volume reaches through voxels without data */
+    double ornlm_nsr, ornlm_h, ornlm_weight; /* what the ORNLM filter did */
+    int est_is_filtered; /* the parameters are estimated from a filtered image */
     double range[2];
     double noise_ref;  /* intensity the estimation noise refers to */
     double noise_sd;   /* SD of the noise added to the lattice (0: none) */
@@ -2127,6 +2174,136 @@ estimate(State *S, int n_inner, int split)
 }
 
 /* ======================================================================== */
+/* Skull-stripped images                                                    */
+/* ======================================================================== */
+
+#define EST_NOISE_FILTERED 0.04 /* automatic est_noise for a filtered image */
+#define SS_STEP 3.0      /* mm between the voxels the detection looks at */
+#define SS_COVERAGE 0.5  /* below this share of the head with data: stripped */
+#define SS_MIN 200       /* voxels of head the detection needs */
+#define SS_HEAD 0.9      /* above this share: a head */
+#define SS_BRAIN 2.6     /* litres of data a brain alone holds at most */
+
+/* The priors of a voxel with data in a skull-stripped image: the brain
+ * classes alone, in their proportions (alike if the templates have none of
+ * them there).  lb may be NULL. */
+static void
+brain_only(double b[KB], double *lb)
+{
+    double sb = b[C_GM] + b[C_WM] + b[C_CSF];
+    int k;
+
+    for (k = 0; k < KB; k++)
+    {
+        int brain = (k == C_GM || k == C_WM || k == C_CSF);
+        b[k] = !brain ? 0.0 : (sb > 0) ? b[k] / sb : 1.0 / 3.0;
+        if (lb) lb[k] = brain ? log(b[k]) : -HUGE_VAL;
+    }
+}
+
+/* ... and of a voxel outside the brain of such an image: no brain class. */
+static void
+head_only(double b[KB])
+{
+    double sh = b[C_BONE] + b[C_SOFT] + b[C_AIR];
+
+    b[C_GM] = b[C_WM] = b[C_CSF] = 0.0;
+    if (sh > 0)
+    {
+        b[C_BONE] /= sh;
+        b[C_SOFT] /= sh;
+        b[C_AIR] /= sh;
+    }
+    else
+        b[C_AIR] = 1.0;
+}
+
+/* Whether the image is skull-stripped: where the templates under the affine
+ * registration have bone or soft tissue, does the image hold data?  Of 40
+ * images the six stripped ones hold data in 7-24% of these voxels and the
+ * other 34 in 91-100%, among them images whose background is zero and
+ * defaced ones.  cov gets that share (-1 with too little head in the field
+ * of view to tell).  The template of the affine registration must be loaded. */
+static int
+detect_skullstripped(const State *S, double *cov)
+{
+    const int *d = S->dims;
+    size_t nxy = (size_t)d[0] * d[1], nhead = 0, ndata = 0;
+    int st[3], x, y, z, r;
+
+    for (r = 0; r < 3; r++)
+    {
+        st[r] = (int)floor(SS_STEP / S->vx[r] + 0.5);
+        if (st[r] < 1) st[r] = 1;
+    }
+    for (z = 0; z < d[2]; z += st[2])
+        for (y = 0; y < d[1]; y += st[1])
+            for (x = 0; x < d[0]; x += st[0])
+            {
+                size_t v = x + (size_t)d[0] * y + nxy * z;
+                double t[3], a[KB], b[KB];
+                for (r = 0; r < 3; r++)
+                    t[r] = S->Tvox[r * 4] * x + S->Tvox[r * 4 + 1] * y + S->Tvox[r * 4 + 2] * z +
+                           S->Tvox[r * 4 + 3];
+                tpl_sample(&S->tpl, t[0], t[1], t[2], a, NULL);
+                softmax_k(a, NULL, b, NULL);
+                if (!(b[C_BONE] + b[C_SOFT] > 0.5)) continue;
+                nhead++;
+                ndata += is_valid(S->clean[v]);
+            }
+    *cov = (nhead >= SS_MIN) ? (double)ndata / (double)nhead : -1.0;
+    return nhead >= SS_MIN && *cov < SS_COVERAGE;
+}
+
+/* The voxels outside the brain of a skull-stripped image: those without data
+ * that the border of the volume reaches through voxels without data.  Voxels
+ * without data that the brain encloses -- ventricles clipped to zero -- are
+ * not among them and keep their prior, as do voxels a mask took out.  Raster
+ * sweeps forwards and backwards until nothing changes. */
+static int
+mark_outside(State *S)
+{
+    const int *d = S->dims;
+    size_t n = (size_t)d[0] * d[1] * d[2], nxy = (size_t)d[0] * d[1], v, changed = 1;
+    unsigned char *o = (unsigned char *)calloc(n, 1);
+    int x, y, z, pass;
+
+    if (!o) return 2;
+    for (pass = 0; pass < 64 && changed; pass++)
+    {
+        changed = 0;
+        for (z = 0; z < d[2]; z++)
+            for (y = 0; y < d[1]; y++)
+                for (x = 0; x < d[0]; x++)
+                {
+                    v = x + (size_t)d[0] * y + nxy * z;
+                    if (o[v] || is_valid(S->clean[v])) continue;
+                    if (x == 0 || y == 0 || z == 0 || x == d[0] - 1 || y == d[1] - 1 || z == d[2] - 1 ||
+                        o[v - 1] || o[v - d[0]] || o[v - nxy])
+                    {
+                        o[v] = 1;
+                        changed++;
+                    }
+                }
+        for (z = d[2] - 1; z >= 0; z--)
+            for (y = d[1] - 1; y >= 0; y--)
+                for (x = d[0] - 1; x >= 0; x--)
+                {
+                    v = x + (size_t)d[0] * y + nxy * z;
+                    if (o[v] || is_valid(S->clean[v])) continue;
+                    if ((x < d[0] - 1 && o[v + 1]) || (y < d[1] - 1 && o[v + d[0]]) ||
+                        (z < d[2] - 1 && o[v + nxy]))
+                    {
+                        o[v] = 1;
+                        changed++;
+                    }
+                }
+    }
+    S->outside = o;
+    return 0;
+}
+
+/* ======================================================================== */
 /* Priors on the lattice                                                    */
 /* ======================================================================== */
 
@@ -2161,6 +2338,7 @@ prior_range(void *p, int z0, int z1)
                 }
                 tpl_sample(&S->tpl, t[0], t[1], t[2], a, NULL);
                 softmax_k(a, NULL, b, lb);
+                if (S->ss) brain_only(b, lb);
                 for (k = 0; k < KB; k++)
                 {
                     L->b[KB * i + k] = (float)b[k];
@@ -2250,6 +2428,7 @@ regimage_range(void *p, int z0, int z1)
                     if (!(s[r] >= -0.5 && s[r] <= d[r] - 0.5)) in = 0;
                 }
                 S->ireg[v] = NAN;
+                S->oreg[v] = 0;
                 if (!in) continue;
                 for (r = 0; r < 3; r++)
                 {
@@ -2271,11 +2450,17 @@ regimage_range(void *p, int z0, int z1)
                     sum += w * S->est[j];
                     wsum += w;
                 }
-                if (wsum > 0.5) S->ireg[v] = (float)(sum / wsum);
+                if (wsum > 0.5)
+                    S->ireg[v] = (float)(sum / wsum);
+                else if (S->ss)
+                    S->oreg[v] = S->outside[(size_t)floor(s[0] + 0.5) + (size_t)d[0] * (size_t)floor(s[1] + 0.5) +
+                                            nxy * (size_t)floor(s[2] + 0.5)];
             }
 }
 
-/* The likelihoods of the classes on the registration grid, summing to one. */
+/* The likelihoods of the classes on the registration grid, summing to one.
+ * In a skull-stripped image a voxel with data can only be brain and one
+ * outside the brain cannot: having data or none is part of what is seen. */
 static void
 regfill_range(void *p, int z0, int z1)
 {
@@ -2297,7 +2482,11 @@ regfill_range(void *p, int z0, int z1)
                 int i0[3];
                 if (!isfinite(S->ireg[v]))
                 {
-                    for (k = 0; k < KB; k++) c->f[k * n + v] = 1.0f / KB;
+                    for (k = 0; k < KB; k++)
+                    {
+                        int brain = (k == C_GM || k == C_WM || k == C_CSF);
+                        c->f[k * n + v] = !S->oreg[v] ? 1.0f / KB : brain ? 1e-6f : (float)((1.0 - 3e-6) / 3.0);
+                    }
                     continue;
                 }
                 /* the bias field, trilinearly from the lattice */
@@ -2329,6 +2518,16 @@ regfill_range(void *p, int z0, int z1)
                 }
                 for (k = 0; k < KB; k++) pk[k] = 0.0;
                 for (g = 0; g < G->K; g++) pk[G->lkp[g]] += exp(lq[g] - mx);
+                if (S->ss)
+                {
+                    /* relative to the brain classes, whose best may not be the
+                     * best of all */
+                    double mb = pk[C_GM];
+                    if (pk[C_WM] > mb) mb = pk[C_WM];
+                    if (pk[C_CSF] > mb) mb = pk[C_CSF];
+                    for (k = 0; k < KB; k++)
+                        pk[k] = (k == C_GM || k == C_WM || k == C_CSF) ? ((mb > 0) ? pk[k] / mb : 1.0) : 0.0;
+                }
                 for (k = 0; k < KB; k++)
                 {
                     pk[k] += 1e-6; /* keeps the posterior of a class off zero */
@@ -2430,8 +2629,10 @@ model_update(void *ctx, const CAT_VolShootLevel *lv, float *f, double *logw)
         if (n > S->nreg)
         {
             free(S->ireg);
+            free(S->oreg);
             S->ireg = (float *)malloc(sizeof(float) * n);
-            if (!S->ireg) return 2;
+            S->oreg = (unsigned char *)malloc(n);
+            if (!S->ireg || !S->oreg) return 2;
             S->nreg = n;
         }
         par_for(lv->dims[2], S->nthreads, regimage_range, &c);
@@ -3870,6 +4071,15 @@ write_range(void *p, int z0, int z1)
                                S->Tvox[r * 4 + 3];
                 tpl_sample(&S->tpl, t[0], t[1], t[2], a, NULL);
                 softmax_k(a, c->lwp, pr, NULL);
+                if (S->ss)
+                {
+                    /* skull-stripped: data are brain, and outside the brain
+                     * there is none */
+                    if (is_valid(fv))
+                        brain_only(pr, NULL);
+                    else if (S->outside[v])
+                        head_only(pr);
+                }
 
                 /* the likelihoods of the classes and the posterior; without
                  * data the posterior is the prior */
@@ -4643,7 +4853,7 @@ head_anchors(const State *S, const AffLat *A, double cs[3], double ct[3])
     for (z = 0; z < A->d[2]; z++)
         for (y = 0; y < A->d[1]; y++)
             for (x = 0; x < A->d[0]; x++)
-                if (A->msk[x + (size_t)A->d[0] * (y + (size_t)A->d[1] * z)])
+                if (AFF_DATA(A, x + (size_t)A->d[0] * (y + (size_t)A->d[1] * z)))
                 {
                     mean += S->est[(size_t)x * A->sk[0] + (size_t)S->dims[0] * ((size_t)y * A->sk[1]) +
                                      nxy * ((size_t)z * A->sk[2])];
@@ -4663,7 +4873,7 @@ head_anchors(const State *S, const AffLat *A, double cs[3], double ct[3])
             for (x = 0; x < A->d[0]; x++)
             {
                 double xv[3] = {(double)x * A->sk[0], (double)y * A->sk[1], (double)z * A->sk[2]};
-                if (!A->msk[x + (size_t)A->d[0] * (y + (size_t)A->d[1] * z)]) continue;
+                if (!AFF_DATA(A, x + (size_t)A->d[0] * (y + (size_t)A->d[1] * z))) continue;
                 if (!(S->est[(size_t)xv[0] + (size_t)S->dims[0] * (size_t)xv[1] + nxy * (size_t)xv[2]] > mean))
                     continue;
                 for (r = 0; r < 3; r++)
@@ -4800,19 +5010,23 @@ affine_distance(const double A[16], const double B[16], const double p[3])
  * of those is kept.  The centre of mass changed the result in one of 54
  * shifted, tilted and cropped images (6 subjects), from 5.7 to 2.7 mm off. */
 static int
-affine_register(State *S, const double *init, double Aff[16], double *ll_out)
+affine_register(State *S, const double *init, double Aff[16], double *ll_out, int empty)
 {
     static const double zooms[3] = {1.0, 1.2, 1.4};
     /* GM, WM, CSF, bone, soft tissue, air: n .. 1 over their sum, as CAT-SPM */
     static const double cw_linear[KB] = {6.0 / 21, 5.0 / 21, 4.0 / 21, 3.0 / 21, 2.0 / 21, 1.0 / 21};
-    const double *cw = S->o.affine_weight ? cw_linear : NULL;
+    /* not for a brain alone: there are no layers of the head to slip onto, and
+     * the voxels without data, which fix its size, would count least (on the
+     * stripped test phantom a zoom of 1.27 with the weights, 1.09 without,
+     * where 1.09 is right) */
+    const double *cw = (S->o.affine_weight && !empty) ? cw_linear : NULL;
     AffLat A;
     double M[AFF_NSTART][16], ll[AFF_NSTART], cand[AFF_NREFINE][16], cs[3], ct[3], cm[3];
     double bestll = -HUGE_VAL;
     int ns = 0, nc = 0, i, k, zi, err = 0, ret, used[AFF_NSTART], use_com;
 
     tpl_load(&S->tpl, S->o.tpl_affine, S->nthreads);
-    if ((ret = afflat_build(&A, S->est, S->mask, S->dims, S->vx, AFF_SAMP_COARSE))) goto done;
+    if ((ret = afflat_build(&A, S->est, S->mask, S->dims, S->vx, AFF_SAMP_COARSE, empty))) goto done;
     A.ff = fudge_factor(16.0, S->vx, A.sk);
     if ((ret = head_anchors(S, &A, cs, ct))) goto done;
     use_com = !com_anchor(S, &A, cm);
@@ -4860,7 +5074,7 @@ affine_register(State *S, const double *init, double Aff[16], double *ll_out)
         goto done;
     }
     /* closer to rigid first, then with the regularisation of the image */
-    if ((ret = afflat_build(&A, S->est, S->mask, S->dims, S->vx, AFF_SAMP_FINE))) goto done;
+    if ((ret = afflat_build(&A, S->est, S->mask, S->dims, S->vx, AFF_SAMP_FINE, empty))) goto done;
     for (k = 0; k < nc; k++)
     {
         double l;
@@ -4921,11 +5135,12 @@ CAT_UnifiedSegOptionsInit(CAT_UnifiedSegOpts *opts)
     opts->tpl_affine = 1;
     opts->noise = 0.0;
     opts->noise_seed = 1;
-    opts->est_noise = 0.0;
+    opts->est_noise = -1.0;
     opts->box = -1.0;
-    opts->ornlm = 0;
+    opts->ornlm = 1;
     opts->ornlm_strength = 0.5;
-    opts->est_filtered = 0;
+    opts->skullstripped = -1;
+    opts->est_filtered = 1;
     opts->sanlm = 0;
     opts->sanlm_strength = 1.0;
     opts->sanlm_rician = 0;
@@ -5014,11 +5229,23 @@ prepare_images(State *S, const float *src, float **clean_own, float **est_own,
         S->clean = *clean_own;
         if (S->o.est_filtered) S->est = *clean_own;
         if (res) res->time_filter = wall_time() - t0;
+        if (rc == 0)
+        {
+            S->ornlm_nsr = on.nsr;
+            S->ornlm_h = on.h;
+            S->ornlm_weight = on.blend;
+            S->est_is_filtered = (S->o.est_filtered && on.blend > 0);
+        }
         if (S->o.verbose && rc == 0)
             printf("ORNLM filter: NSR %.4f, h %.4f, weight %.3f, %.1f s\n", on.nsr, on.h, on.blend,
                    wall_time() - t0);
         if (S->o.verbose && rc) printf("ORNLM filter: noise not estimated, image not filtered\n");
     }
+    /* the noise of the estimation by default: CAT-SPM's 4% where the
+     * parameters come from the filtered image, whose tissues are too narrow
+     * for the mixture otherwise, and none where they come from the image as
+     * it is */
+    if (S->o.est_noise < 0) S->o.est_noise = S->est_is_filtered ? EST_NOISE_FILTERED : 0.0;
     target = S->o.noise * range;
     if (target > sd) add = sqrt(target * target - sd * sd);
     if (add > 0)
@@ -5117,7 +5344,7 @@ CAT_UnifiedSeg(const float *src, const int dims[3], const double mat[16],
     float *clean_own = NULL, *est_own = NULL, *y_own = NULL, *iy_own = NULL;
     double Aff[16], itmat[16], t0 = wall_time(), t1;
     size_t n, ntpl;
-    int k, r, ret = 0;
+    int k, r, ret = 0, again = 0;
 
     memset(&S, 0, sizeof(S));
     memset(&P, 0, sizeof(P));
@@ -5137,9 +5364,10 @@ CAT_UnifiedSeg(const float *src, const int dims[3], const double mat[16],
         if (S.o.ngaus[k] < 1 || S.o.ngaus[k] > CAT_USEG_MAXGAUSS) return 1;
     if (!(S.o.samp > 0) || !(S.o.tol > 0) || !(S.o.biasreg >= 0) || S.o.noise < 0 || S.o.mrf < 0)
         return 1;
-    if (!(S.o.est_noise >= 0) || !(S.o.ornlm_strength >= 0) || S.o.box != S.o.box) return 1;
+    if (S.o.est_noise != S.o.est_noise || !(S.o.ornlm_strength >= 0) || S.o.box != S.o.box) return 1;
     if (!(S.o.wp_reg >= 0) || S.o.cleanup < 0 || S.o.cleanup > 3) return 1;
     if (S.o.pve_gm_tol != S.o.pve_gm_tol || S.o.pve_mrf != S.o.pve_mrf) return 1;
+    if (S.o.skullstripped < -1 || S.o.skullstripped > 1) return 1;
     if (S.o.bias_model != CAT_USEG_BIAS_DCT && S.o.bias_model != CAT_USEG_BIAS_SPLINE) return 1;
     if (S.o.affine_mode != CAT_USEG_AFFINE_ESTIMATE && !affine) return 1;
     for (k = 0; k < 3; k++)
@@ -5174,24 +5402,92 @@ CAT_UnifiedSeg(const float *src, const int dims[3], const double mat[16],
     /* 1. the images */
     if ((ret = prepare_images(&S, src, &clean_own, &est_own, res))) goto done;
 
-    /* 2. affine registration */
+    /* 2. affine registration, and whether the image is skull-stripped */
     t1 = wall_time();
+    again = 0;
+    S.head_cov = -1.0;
+    S.ss = (S.o.skullstripped > 0);
     if (S.o.affine_mode == CAT_USEG_AFFINE_FIXED)
+    {
         memcpy(Aff, affine, sizeof(Aff));
+        m4_mul(itmat, Aff, S.Tvox);
+        m4_mul(S.Tvox, mat, S.Tvox);
+        if (S.o.skullstripped < 0)
+        {
+            tpl_load(&S.tpl, S.o.tpl_affine, S.nthreads);
+            S.ss = detect_skullstripped(&S, &S.head_cov);
+        }
+    }
     else
     {
-        double ll = 0.0;
+        double ll = 0.0, vdata = 0.0;
+        size_t i;
         if (S.o.verbose) printf("Affine registration\n");
-        if ((ret = affine_register(&S, affine, Aff, &ll))) goto done;
+        if (S.o.skullstripped <= 0)
+        {
+            if ((ret = affine_register(&S, affine, Aff, &ll, 0))) goto done;
+            m4_mul(itmat, Aff, S.Tvox);
+            m4_mul(S.Tvox, mat, S.Tvox);
+        }
+        if (S.o.skullstripped < 0)
+        {
+            tpl_load(&S.tpl, S.o.tpl_affine, S.nthreads);
+            (void)detect_skullstripped(&S, &S.head_cov);
+            for (i = 0; i < n; i++) vdata += is_valid(S.clean[i]);
+            vdata *= S.vx[0] * S.vx[1] * S.vx[2] * 1e-6;
+        }
+        /* A head holds data nearly everywhere the templates have bone or
+         * soft tissue (91-100% in 34 images, also with a background of
+         * zeros); a brain alone that is registered well in few of these
+         * voxels (7-24% in six).  In between the registration has slipped --
+         * a brain alone blown up over the head of the templates -- and
+         * cannot be asked.  So a brain alone is registered once more with
+         * what tells its size: the voxels without data as an intensity of
+         * their own, bone, soft tissue and air as one class, all voxels
+         * alike.  That registration is kept for a stripped image.  It cannot
+         * decide by itself, though: it puts whatever holds data on the
+         * brain, a head on a background of zeros included, so in between it
+         * is only asked for an image no larger than a brain. */
+        if (S.o.skullstripped > 0 ||
+            (S.o.skullstripped < 0 && S.head_cov >= 0 &&
+             (S.head_cov < SS_COVERAGE || (S.head_cov <= SS_HEAD && vdata < SS_BRAIN))))
+        {
+            double A1[16], T0[16], l1 = 0.0, cov = -1.0;
+            int is, sure = (S.o.skullstripped > 0 || S.head_cov < SS_COVERAGE);
+            memcpy(T0, S.Tvox, sizeof(T0));
+            if ((ret = affine_register(&S, affine, A1, &l1, 1))) goto done;
+            m4_mul(itmat, A1, S.Tvox);
+            m4_mul(S.Tvox, mat, S.Tvox);
+            tpl_load(&S.tpl, S.o.tpl_affine, S.nthreads);
+            is = detect_skullstripped(&S, &cov);
+            S.ss = (sure || is);
+            if (is || S.o.skullstripped > 0)
+            {
+                S.head_cov = cov;
+                memcpy(Aff, A1, sizeof(A1));
+                ll = l1;
+                again = 1;
+            }
+            else
+                memcpy(S.Tvox, T0, sizeof(T0)); /* the first one was the better */
+        }
         if (res) res->affine_ll = ll;
     }
-    m4_mul(itmat, Aff, S.Tvox);
-    m4_mul(S.Tvox, mat, S.Tvox);
+    if (S.ss && (ret = mark_outside(&S))) goto done;
     if (res)
     {
         memcpy(res->affine, Aff, sizeof(Aff));
         res->time_affine = wall_time() - t1;
+        res->skullstripped = S.ss;
+        res->head_coverage = S.head_cov;
+        res->ornlm_nsr = S.ornlm_nsr;
+        res->ornlm_h = S.ornlm_h;
+        res->ornlm_weight = S.ornlm_weight;
     }
+    if (S.o.verbose && S.o.skullstripped < 0)
+        printf("Skull-stripped: %s (%.0f%% of the head of the templates holds data)\n",
+               S.ss ? "yes" : "no", 100.0 * S.head_cov);
+    if (S.o.verbose && again) printf("Registered again as a brain alone\n");
 
     /* 3. the parameters of the image and the deformation */
     t1 = wall_time();
@@ -5327,6 +5623,8 @@ done:
     lattice_free(&S.L);
     free(S.acc);
     free(S.ireg);
+    free(S.oreg);
+    free(S.outside);
     free(S.tpl.lt);
     free(clean_own);
     free(est_own);
@@ -5444,6 +5742,10 @@ CAT_UnifiedSegWriteJson(const char *file, const CAT_UnifiedSegResult *res,
             res->noise_estimated, res->noise_added, opts->noise, opts->noise_seed, opts->est_noise,
             res->est_noise_sd, res->est_noise_ref,
             (res->est_noise_sd > 0) ? (res->est_noise_rician ? "rician" : "gaussian") : "none");
+    fprintf(fp, "  \"ornlm\": {\"noise_to_signal\": %.6g, \"h\": %.6g, \"weight\": %.6g},\n"
+                "  \"skullstripped\": %s,\n  \"head_coverage\": %.6g,\n",
+            res->ornlm_nsr, res->ornlm_h, res->ornlm_weight, res->skullstripped ? "true" : "false",
+            res->head_coverage);
     fprintf(fp, "  \"pve\": {\"done\": %s, \"mean\": ", res->pve_done ? "true" : "false");
     json_array(fp, res->pve_mean, 3);
     fprintf(fp, ", \"sd\": %.9g, \"head\": %s, \"gm_fit\": %.9g, \"gm_spatial\": %.9g, "
@@ -5475,10 +5777,10 @@ CAT_UnifiedSegWriteJson(const char *file, const CAT_UnifiedSegResult *res,
             opts->shoot.reg_scale, opts->shoot.lowres);
     fprintf(fp, "\"affine_weight\": %s, \"tpl_first\": %d, \"tpl_affine\": %d, \"wp_reg\": %g, "
                 "\"box\": %g, \"ornlm\": %s, \"ornlm_strength\": %g, \"est_filtered\": %s, "
-                "\"biasfwhm\": %g, \"pve_mrf\": %g, \"pve_gm_vote\": %s},\n",
+                "\"biasfwhm\": %g, \"pve_mrf\": %g, \"pve_gm_vote\": %s, \"skullstripped\": %d},\n",
             opts->affine_weight ? "true" : "false", opts->tpl_first, opts->tpl_affine, opts->wp_reg,
             opts->box, opts->ornlm ? "true" : "false", opts->ornlm_strength,
-            opts->est_filtered ? "true" : "false", opts->biasfwhm, opts->pve_mrf, opts->pve_gm_vote ? "true" : "false");
+            opts->est_filtered ? "true" : "false", opts->biasfwhm, opts->pve_mrf, opts->pve_gm_vote ? "true" : "false", opts->skullstripped);
     fprintf(fp, "  \"time_s\": {\"filter\": %.2f, \"affine\": %.2f, \"estimation\": %.2f, "
                 "\"segmentation\": %.2f, \"total\": %.2f}\n}\n",
             res->time_filter, res->time_affine, res->time_fit, res->time_write, res->time_total);
