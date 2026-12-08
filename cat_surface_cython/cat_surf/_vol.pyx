@@ -71,6 +71,226 @@ def vol_sanlm(volume, bint is_rician=False, double strength=1.0):
 
 
 # ===================================================================
+# ORNLM denoising  (mirrors CAT_VolOrnlm)
+# ===================================================================
+def vol_ornlm_defaults():
+    """
+    Defaults of :func:`vol_ornlm` and :func:`vol_ornlm_adaptive`, as the C
+    library sets them (``CAT_OrnlmOptionsInit``,
+    ``CAT_OrnlmAdaptiveOptionsInit``).
+
+    Returns
+    -------
+    dict
+        ``sigma`` and ``normalize`` of the filter with a fixed ``h``;
+        ``strength``, ``noise``, ``nsr_floor``, ``zero_step``, ``clip``,
+        ``search`` and ``patch`` of the noise-adaptive one.
+    """
+    cdef C.CAT_OrnlmOptions o
+    cdef C.CAT_OrnlmAdaptiveOptions a
+    C.CAT_OrnlmOptionsInit(&o)
+    C.CAT_OrnlmAdaptiveOptionsInit(&a)
+    return {
+        "sigma": o.sigma,
+        "normalize": bool(o.normalize),
+        "classic": bool(o.classic),
+        "strength": a.strength,
+        "noise": a.noise,
+        "nsr_floor": a.nsr_floor,
+        "zero_step": a.zero_step,
+        "clip": a.clip,
+        "search": a.v,
+        "patch": a.f,
+    }
+
+
+def vol_ornlm(volume, double h, sigma=None, sigma_map=None, bint classic=False,
+              bint normalize=True, nan_value=None, int search=3, int patch=1,
+              int nthreads=0):
+    """
+    Optimized blockwise non-local means (ORNLM) filter with a fixed strength.
+
+    The estimator of CAT12 (``CAT_Ornlm``): weights relative to the best
+    patch, so that the filter still works at a small ``h``; the Rician estimate
+    ``sqrt(min(m2 - 2 sigma^2, m1^2 - sigma^2))`` with a floor that creates no
+    zeros; a result that does not depend on the number of threads.  Use
+    :func:`vol_ornlm_adaptive` to let the noise of the image set the strength.
+
+    Parameters
+    ----------
+    volume : array_like, 3-D
+        Input volume; a single slice (``shape[2] == 1``) is filtered as an
+        image.
+    h : float
+        Smoothing parameter, as a fraction of the image maximum (in image
+        units with ``normalize=False``).  ``h <= 0`` returns the input.
+    sigma : float, optional
+        Noise SD of the Rician correction, in the units of ``h``.  The default
+        of the library applies none (0); a negative value takes ``h``, which
+        only fits an ``h`` that is the noise SD.  With ``classic`` the default
+        is ``h``, as it always was.
+    sigma_map : array_like, optional
+        Noise SD per voxel, of the shape of ``volume``; replaces ``sigma``.
+        Not with ``classic``.
+    classic : bool
+        The estimator of earlier versions (float weights that underflow at
+        small ``h``, low intensities and NaN become 0).
+    normalize : bool
+        ``h``, ``sigma`` and ``sigma_map`` are fractions of the image maximum
+        (default); ``False``: image units.
+    nan_value : float, optional
+        Value for voxels that are NaN in the input.  Default: they stay NaN
+        (0 with ``classic``).
+    search, patch : int
+        Radius of the search volume and of the patch in voxels (3, 1).
+    nthreads : int
+        Threads; 0 for the default.  No effect on the result.
+
+    Returns
+    -------
+    ndarray, 3-D, float32
+    """
+    vol = np.asfortranarray(volume, dtype=np.float32)
+    if vol.ndim != 3:
+        raise ValueError("volume must be 3-D")
+    if search < 0 or patch < 0:
+        raise ValueError("search and patch must not be negative")
+
+    cdef cnp.ndarray[cnp.float32_t, ndim=3] out = vol.copy(order='F')
+    cdef cnp.ndarray[cnp.float32_t, ndim=3] smap
+    cdef C.CAT_OrnlmOptions o
+    cdef int dims[3]
+    cdef int rc
+    dims[0] = out.shape[0]
+    dims[1] = out.shape[1]
+    dims[2] = out.shape[2]
+
+    C.CAT_OrnlmOptionsInit(&o)
+    o.classic = 1 if classic else 0
+    o.normalize = 1 if normalize else 0
+    o.nthreads = nthreads
+    if sigma is not None:
+        o.sigma = float(sigma)
+    elif classic:
+        o.sigma = -1.0
+    if nan_value is not None:
+        o.replace_nan = 1
+        o.nan_value = float(nan_value)
+    if sigma_map is not None:
+        if classic:
+            raise ValueError("sigma_map cannot be combined with classic")
+        smap = np.asfortranarray(sigma_map, dtype=np.float32)
+        if (smap.shape[0], smap.shape[1], smap.shape[2]) != (out.shape[0], out.shape[1], out.shape[2]):
+            raise ValueError("sigma_map must have the shape of volume")
+        o.sigma_map = <const float *>smap.data
+
+    rc = C.CAT_Ornlm(<float *>out.data, dims, search, patch, <float>h, &o)
+    if rc:
+        raise ValueError("CAT_Ornlm refused its arguments")
+    return out
+
+
+def vol_ornlm_adaptive(volume, voxelsize=(1.0, 1.0, 1.0), strength=None,
+                       noise=None, nsr_floor=None, clip=None, zero_step=None,
+                       search=None, patch=None, int nthreads=0,
+                       bint return_info=False):
+    """
+    ORNLM filter whose strength follows the noise of the image.
+
+    The scheme of CAT12's ``cat_vol_ornlm`` (``CAT_OrnlmAdaptive``), which its
+    CAT-SPM segmentation runs on the input: the image is divided by the local
+    intensity of its homogeneous tissues, the noise SD is taken in the dominant
+    one (white matter), and the filter runs with ``h = 2 * strength * NSR``
+    and the Rician correction for the local noise.  Zeros and non-finite
+    values are missing values and come back unchanged.
+
+    Every keyword left at ``None`` keeps the default of the C library
+    (:func:`vol_ornlm_defaults`).
+
+    Parameters
+    ----------
+    volume : array_like, 3-D
+    voxelsize : sequence of 3 floats
+        Voxel size in mm.
+    strength : float, optional
+        0.5 makes ``h`` the noise SD; 0 only estimates the noise.
+    noise : float, optional
+        NSR (noise SD / intensity of the dominant tissue) to use instead of
+        the estimate.
+    nsr_floor : float, optional
+        Noise the result keeps; an image with no more noise is not filtered.
+    clip : float, optional
+        The output is limited to the percentiles ``clip`` and ``100 - clip``
+        of the input, also when nothing is filtered; 0 switches it off.
+    zero_step : float, optional
+        Value of a voxel the filter turns into 0 (for integer data: the
+        scaling slope).
+    search, patch : int, optional
+        Radius of the search volume and of the patch in voxels.
+    nthreads : int
+        Threads; 0 for the default.  No effect on the result.
+    return_info : bool
+        Also return what was estimated.
+
+    Returns
+    -------
+    ndarray, 3-D, float32
+        The filtered volume; the input unchanged if the noise could not be
+        estimated (``info["estimated"]`` is then ``False``).
+    dict
+        Only with ``return_info``: ``sigma`` (noise SD in image units),
+        ``tissue``, ``nsr``, ``h``, ``blend``, ``nvox``, ``estimated``.
+    """
+    vol = np.asfortranarray(volume, dtype=np.float32)
+    if vol.ndim != 3:
+        raise ValueError("volume must be 3-D")
+    if len(voxelsize) != 3:
+        raise ValueError("voxelsize must have three values")
+
+    cdef cnp.ndarray[cnp.float32_t, ndim=3] out = vol.copy(order='F')
+    cdef C.CAT_OrnlmAdaptiveOptions o
+    cdef C.CAT_OrnlmNoise est
+    cdef int dims[3]
+    cdef double vx[3]
+    cdef int rc, i
+    for i in range(3):
+        dims[i] = out.shape[i]
+        vx[i] = float(voxelsize[i])
+
+    C.CAT_OrnlmAdaptiveOptionsInit(&o)
+    o.nthreads = nthreads
+    if strength is not None:
+        o.strength = float(strength)
+    if noise is not None:
+        o.noise = float(noise)
+    if nsr_floor is not None:
+        o.nsr_floor = float(nsr_floor)
+    if clip is not None:
+        o.clip = float(clip)
+    if zero_step is not None:
+        o.zero_step = float(zero_step)
+    if search is not None:
+        o.v = int(search)
+    if patch is not None:
+        o.f = int(patch)
+
+    rc = C.CAT_OrnlmAdaptive(<float *>out.data, dims, vx, &o, &est)
+    if rc == 1:
+        raise ValueError("CAT_OrnlmAdaptive refused its arguments")
+    if not return_info:
+        return out
+    return out, {
+        "sigma": est.sigma,
+        "tissue": est.tissue,
+        "nsr": est.nsr,
+        "h": est.h,
+        "blend": est.blend,
+        "nvox": est.nvox,
+        "estimated": rc == 0,
+    }
+
+
+# ===================================================================
 # Blood-vessel correction
 #
 # The standalone CAT_VolBloodVesselCorrection tool was removed; this is
@@ -1813,8 +2033,16 @@ def vol_unified_seg_defaults():
         "wp_reg": o.wp_reg,
         "affreg": names[o.affreg],
         "affine_mode": mode[o.affine_mode],
+        "affine_weight": bool(o.affine_weight),
+        "tpl_first": o.tpl_first,
+        "tpl_affine": o.tpl_affine,
         "noise": o.noise,
         "noise_seed": o.noise_seed,
+        "est_noise": o.est_noise,
+        "box": o.box,
+        "ornlm": bool(o.ornlm),
+        "ornlm_strength": o.ornlm_strength,
+        "est_filtered": bool(o.est_filtered),
         "sanlm": bool(o.sanlm),
         "sanlm_strength": o.sanlm_strength,
         "sanlm_rician": bool(o.sanlm_rician),
@@ -1831,9 +2059,12 @@ def vol_unified_seg_defaults():
 
 
 def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
-                    affine_mode=None, affreg=None, ngaus=None, samp=None,
+                    affine_mode=None, affreg=None, affine_weight=None,
+                    tpl_first=None, tpl_affine=None, ngaus=None, samp=None,
                     bias_model=None, biasfwhm=None, biasreg=None, wp_reg=None,
-                    tol=None, noise=None, noise_seed=None, sanlm=None,
+                    tol=None, noise=None, noise_seed=None, est_noise=None,
+                    box=None, ornlm=None, ornlm_strength=None,
+                    est_filtered=None, sanlm=None,
                     sanlm_strength=None, sanlm_rician=None, mrf=None,
                     cleanup=None, pve=None, pve_gm_tol=None, pve_head=None,
                     regstr=None, reg_scale=None, lowres=None, nits=None,
@@ -1894,6 +2125,29 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         filtered one with ``sanlm``).
     noise_seed : int, optional
         Seed of the added noise.
+    affine_weight : bool, optional
+        Weight the voxels of the affine registration by their class, 6 : 5 :
+        4 : 3 : 2 : 1 for GM, WM, CSF, bone, soft tissue and air (CAT-SPM), so
+        that the brain decides and not the head, whose layers can otherwise
+        be matched one too far out (children: bone on the scalp, CSF on the
+        skull, total intracranial volume 40% too large).
+    tpl_first, tpl_affine : int, optional
+        The shooting levels below ``tpl_first`` use that template instead of
+        their own, and the affine registration uses template ``tpl_affine``
+        of the resulting series.  Template 0 of a shooting series is very
+        smooth.
+    est_noise : float, optional
+        Noise with an SD of this share of the white matter intensity is added
+        to the samples the parameters are estimated from (CAT-SPM: 0.04):
+        Rician, or Gaussian if the image holds values below zero.
+    box : float, optional
+        Estimate the parameters only inside the box of the templates, widened
+        by this many mm; negative: the whole image.
+    ornlm, ornlm_strength, est_filtered : optional
+        Segment the image denoised by the noise-adaptive ORNLM filter
+        (:func:`vol_ornlm_adaptive`) of the given strength; with
+        ``est_filtered`` the affine registration and the parameters use the
+        filtered image too.
     sanlm, sanlm_strength, sanlm_rician : optional
         Segment the image denoised with the SANLM filter (its strength, and
         the Rician noise model).  The parameters are still estimated from the
@@ -1902,7 +2156,11 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         filtered one.
     mrf : float, optional
         Strength of the Markov random field cleanup of the class maps.
-    cleanup : {0, 1, 2}, optional
+    cleanup : {0, 1, 2, 3}, optional
+        3 is the light cleanup followed by CAT-SPM's brain-specific one, which
+        moves thin grey and white matter to CSF, thin brain and what lies
+        apart from its main body (eye balls) to bone, and thin bone inside
+        the brain to CSF.
         SPM's cleanup of the brain classes (``clean_gwc``), after the MRF:
         grey and white matter, then CSF, that conditional dilation from white
         matter does not reach are removed.  The partial volume model follows
@@ -2001,10 +2259,26 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         if affine_mode not in _USEG_AFFINE:
             raise ValueError("affine_mode must be estimate, refine or fixed")
         opts.affine_mode = _USEG_AFFINE[affine_mode]
+    if affine_weight is not None:
+        opts.affine_weight = 1 if affine_weight else 0
+    if tpl_first is not None:
+        opts.tpl_first = int(tpl_first)
+    if tpl_affine is not None:
+        opts.tpl_affine = int(tpl_affine)
     if noise is not None:
         opts.noise = float(noise)
     if noise_seed is not None:
         opts.noise_seed = int(noise_seed)
+    if est_noise is not None:
+        opts.est_noise = float(est_noise)
+    if box is not None:
+        opts.box = float(box)
+    if ornlm is not None:
+        opts.ornlm = 1 if ornlm else 0
+    if ornlm_strength is not None:
+        opts.ornlm_strength = float(ornlm_strength)
+    if est_filtered is not None:
+        opts.est_filtered = 1 if est_filtered else 0
     if sanlm is not None:
         opts.sanlm = 1 if sanlm else 0
     if sanlm_strength is not None:

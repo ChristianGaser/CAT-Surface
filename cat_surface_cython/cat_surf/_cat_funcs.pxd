@@ -377,6 +377,37 @@ cdef extern from "CAT_Nlm.h":
                double strength, const int *dims)
     void ornlm(float *ima, int v, int f, float h, float sigma,
                const int *dims)
+    ctypedef struct CAT_OrnlmOptions:
+        int classic
+        int normalize
+        float sigma
+        const float *sigma_map
+        int replace_nan
+        float nan_value
+        int nthreads
+    void CAT_OrnlmOptionsInit(CAT_OrnlmOptions *opt)
+    int CAT_Ornlm(float *ima, const int *dims, int v, int f, float h,
+                  const CAT_OrnlmOptions *options)
+    ctypedef struct CAT_OrnlmAdaptiveOptions:
+        double strength
+        double noise
+        double nsr_floor
+        double zero_step
+        double clip
+        int v
+        int f
+        int nthreads
+    ctypedef struct CAT_OrnlmNoise:
+        double sigma
+        double tissue
+        double nsr
+        double h
+        double blend
+        int nvox
+    void CAT_OrnlmAdaptiveOptionsInit(CAT_OrnlmAdaptiveOptions *opt)
+    int CAT_OrnlmAdaptive(float *ima, const int *dims, const double *voxelsize,
+                          const CAT_OrnlmAdaptiveOptions *options,
+                          CAT_OrnlmNoise *noise)
 
 
 # ---------------------------------------------------------------------------
@@ -864,8 +895,16 @@ cdef extern from "CAT_UnifiedSeg.h":
         double wp_reg
         int affreg
         int affine_mode
+        int affine_weight
+        int tpl_first
+        int tpl_affine
         double noise
         unsigned int noise_seed
+        double est_noise
+        double box
+        int ornlm
+        double ornlm_strength
+        int est_filtered
         int sanlm
         double sanlm_strength
         int sanlm_rician

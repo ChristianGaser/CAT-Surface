@@ -44,6 +44,7 @@ The binary ``CAT_<X>`` maps to ``cat_surf.cli.<x>`` where ``<x>`` is
     CAT_VolMarchingCubes              -> vol_marching_cubes
     CAT_VolLocalStat                  -> vol_local_stat
     CAT_VolSanlm                      -> vol_sanlm
+    CAT_VolOrnlm                      -> vol_ornlm
     CAT_VolSheetness                  -> vol_sheetness
     CAT_VolSmooth                     -> vol_smooth
     CAT_VolThicknessPbt               -> vol_thickness_pbt
@@ -84,6 +85,8 @@ from cat_surf import (
     vol_amap as _vol_amap,
     vol_marching_cubes as _vol_marching_cubes,
     vol_sanlm as _vol_sanlm,
+    vol_ornlm as _vol_ornlm,
+    vol_ornlm_adaptive as _vol_ornlm_adaptive,
     vol_thickness_pbt as _vol_thickness_pbt,
     vol_pbt_barrier_reference as _vol_pbt_barrier_reference,
     vol_blood_vessel_correction as _vol_blood_vessel_correction,
@@ -525,6 +528,61 @@ def vol_sanlm(input_file, output_file=None, is_rician=False, strength=1.0):
         b = os.path.basename(input_file)
         output_file = os.path.join(d, "n" + b)
     _save_volume_like(output_file, out, img, dtype=np.float32)
+
+
+def vol_ornlm(input_file, output_file=None, strength=None, noise=None,
+              nsr_floor=None, clip=None, h=None, sigma=None, sigma_map=None,
+              absolute=False, nan_value=None, classic=False,
+              return_info=False):
+    """Mirror of ``CAT_VolOrnlm``.
+
+    Without ``h`` the strength follows the noise of the image
+    (``strength``, ``noise``, ``nsr_floor``, ``clip``); with ``h`` it is fixed
+    (``sigma``, ``sigma_map`` as a file, ``absolute``, ``nan_value``), and
+    ``classic`` gives the estimator of earlier versions with ``h`` 0.05 unless
+    given.  Zeros and non-finite values are missing in the adaptive mode.
+
+    Returns the dict of :func:`cat_surf.vol_ornlm_adaptive` with
+    ``return_info`` (``None`` in the fixed mode).
+    """
+    import nibabel as nib
+    img = nib.load(input_file)
+    vol = np.asarray(img.get_fdata(dtype=np.float32))
+    if vol.ndim == 2:
+        vol = vol[:, :, None]
+    if vol.ndim != 3:
+        raise ValueError("CAT_VolOrnlm filters one volume")
+    fixed = (h is not None or classic or absolute or sigma is not None
+             or sigma_map is not None or nan_value is not None)
+    info = None
+    if fixed:
+        if h is None:
+            if not classic:
+                raise ValueError("sigma, sigma_map, absolute and nan_value need h")
+            h = 0.05
+        smap = None
+        if sigma_map is not None:
+            smap = np.asarray(nib.load(sigma_map).get_fdata(dtype=np.float32))
+            if smap.ndim == 2:
+                smap = smap[:, :, None]
+        out = _vol_ornlm(vol, h, sigma=sigma, sigma_map=smap, classic=classic,
+                         normalize=not absolute, nan_value=nan_value)
+    else:
+        zero_step = None
+        if np.issubdtype(img.get_data_dtype(), np.integer):
+            slope = img.header["scl_slope"]
+            zero_step = abs(float(slope)) if np.isfinite(slope) and slope != 0 else 1.0
+        out, info = _vol_ornlm_adaptive(vol, img.header.get_zooms()[:3],
+                                        strength=strength, noise=noise,
+                                        nsr_floor=nsr_floor, clip=clip,
+                                        zero_step=zero_step, return_info=True)
+    if output_file is None:
+        d = os.path.dirname(input_file) or "."
+        b = os.path.basename(input_file)
+        output_file = os.path.join(d, "ornlm_" + b)
+    _save_volume_like(output_file, out.reshape(img.shape), img, dtype=np.float32)
+    if return_info:
+        return info
 
 
 def vol_thickness_pbt(input_file, gmt_file=None, ppm_file=None,
@@ -981,6 +1039,9 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
                     noise_seed=None, ngaus=None, samp=None, bias_model=None,
                     biasfwhm=None, biasreg=None, wp_reg=None, tol=None,
                     affreg=None, affine=None, affine_mode=None, mask_file=None,
+                    affine_weight=None, tpl_first=None, tpl_affine=None,
+                    est_noise=None, box=None, ornlm=None, ornlm_strength=None,
+                    est_filtered=None,
                     mrf=None, cleanup=None, pve=None, pve_gm_tol=None,
                     pve_head=None, regstr=None, reg_scale=None, lowres=None,
                     nits=None, n_threads=None, verbose=0):
@@ -1061,6 +1122,9 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
         affine=affine, affine_mode=affine_mode, affreg=affreg, ngaus=ngaus,
         samp=samp, bias_model=bias_model, biasfwhm=biasfwhm, biasreg=biasreg,
         wp_reg=wp_reg, tol=tol, noise=noise, noise_seed=noise_seed,
+        affine_weight=affine_weight, tpl_first=tpl_first, tpl_affine=tpl_affine,
+        est_noise=est_noise, box=box, ornlm=ornlm, ornlm_strength=ornlm_strength,
+        est_filtered=est_filtered,
         sanlm=sanlm, sanlm_strength=sanlm_strength, sanlm_rician=rician,
         mrf=mrf, cleanup=cleanup, pve=pve, pve_gm_tol=pve_gm_tol,
         pve_head=pve_head, regstr=regstr,
@@ -1340,6 +1404,7 @@ __all__ = [
     "vol_marching_cubes",
     "vol_local_stat",
     "vol_sanlm",
+    "vol_ornlm",
     "vol_sheetness",
     "vol_smooth",
     "vol_calc",

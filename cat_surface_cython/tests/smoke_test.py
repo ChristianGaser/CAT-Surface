@@ -1161,7 +1161,7 @@ def test_vol_unified_seg():
 
     for bad, why in ((dict(ngaus=[1, 1, 1]), "three Gaussian counts"),
                      (dict(bias_model="poly"), "an unknown bias model"),
-                     (dict(cleanup=3), "cleanup level 3"),
+                     (dict(cleanup=4), "cleanup level 4"),
                      (dict(affine_mode="fixed"), "a fixed matrix that is missing")):
         try:
             cat_surf.vol_unified_seg(image, templates, mat, mat, **dict(kw, **bad))
@@ -1337,6 +1337,68 @@ def test_bbreg_contrast_direction():
 # FreeSurfer format whatever the name, so T1Prep's *.label.gii parcellations
 # were annot files that no GIfTI reader could open.
 # ---------------------------------------------------------------------------
+def test_ornlm():
+    section("vol_ornlm / vol_ornlm_adaptive: defaults, units, noise estimate")
+    rng = np.random.default_rng(1)
+    x, y, z = np.mgrid[:64, :64, :64]
+    r = np.sqrt((x - 32) ** 2 + (y - 32) ** 2 + (z - 32) ** 2)
+    truth = np.where(r < 16, 400.0, np.where(r < 22, 260.0, np.where(r < 27, 80.0, 0.0)))
+    vol = np.hypot(truth + rng.normal(0, 20, truth.shape),
+                   rng.normal(0, 20, truth.shape)).astype(np.float32)
+    core = r < 11
+
+    d = cat_surf.vol_ornlm_defaults()
+    check("defaults come from the C library",
+          d["strength"] == 0.5 and d["nsr_floor"] == 0.015 and d["clip"] == 0.01 and
+          d["sigma"] == 0.0 and d["normalize"] is True and d["search"] == 3 and d["patch"] == 1,
+          str(d))
+
+    out, info = cat_surf.vol_ornlm_adaptive(vol, (1.0, 1.0, 1.0), return_info=True)
+    out = np.asarray(out)
+    check("the noise is estimated within 15%",
+          info["estimated"] and abs(info["sigma"] / 20.0 - 1.0) < 0.15, str(info))
+    check("h follows the noise", abs(info["h"] - 2 * d["strength"] * info["nsr"]) < 1e-12)
+    check("the noise in the core is more than halved",
+          out[core].std() < 0.5 * vol[core].std(),
+          f"{vol[core].std():.2f} -> {out[core].std():.2f}")
+    again = np.asarray(cat_surf.vol_ornlm_adaptive(vol, (1.0, 1.0, 1.0), nthreads=3))
+    check("threads do not change the result", np.array_equal(out, again))
+    same = np.asarray(cat_surf.vol_ornlm_adaptive(vol, (1.0, 1.0, 1.0), strength=0, clip=0))
+    check("strength 0 without the clip returns the input", np.array_equal(same, vol))
+    clipped = np.asarray(cat_surf.vol_ornlm_adaptive(vol, (1.0, 1.0, 1.0), strength=0))
+    check("the clip limits the output to the 99.99 percentile",
+          clipped.max() < vol.max() and (clipped != vol).mean() < 2e-4,
+          f"max {vol.max():.1f} -> {clipped.max():.1f}")
+
+    fixed = np.asarray(cat_surf.vol_ornlm(vol, 0.05))
+    scaled = np.asarray(cat_surf.vol_ornlm(vol * 10, 0.05)) / 10
+    check("h is a fraction of the maximum",
+          np.abs(fixed - scaled).max() < 2e-3 * float(vol.max()),
+          f"max |diff| {np.abs(fixed - scaled).max():.3g}")
+    check("the fixed filter reduces the noise too", fixed[core].std() < 0.7 * vol[core].std())
+    absolute = np.asarray(cat_surf.vol_ornlm(vol, 0.05 * float(vol.max()), normalize=False))
+    check("normalize=False takes h in image units",
+          np.abs(fixed - absolute).max() < 2e-3 * float(vol.max()),
+          f"max |diff| {np.abs(fixed - absolute).max():.3g}")
+    classic = np.asarray(cat_surf.vol_ornlm(vol, 0.05, classic=True))
+    check("classic sets the dark background to 0, the default does not",
+          (classic[vol > 0] == 0).mean() > 0.2 and (fixed[vol > 0] == 0).sum() == 0)
+    smap = np.full(vol.shape, 0.02, np.float32)
+    check("a constant sigma_map is the scalar sigma",
+          np.array_equal(np.asarray(cat_surf.vol_ornlm(vol, 0.05, sigma=0.02)),
+                         np.asarray(cat_surf.vol_ornlm(vol, 0.05, sigma_map=smap))))
+    nanvol = vol.copy()
+    nanvol[32, 32, 32] = np.nan
+    check("nan_value replaces NaN",
+          np.asarray(cat_surf.vol_ornlm(nanvol, 0.05, nan_value=-1.0))[32, 32, 32] == -1.0)
+    try:
+        cat_surf.vol_ornlm(vol, 0.05, sigma_map=smap, classic=True)
+        ok = False
+    except ValueError:
+        ok = True
+    check("sigma_map with classic is refused", ok)
+
+
 def test_sanlm_repeatable():
     section("vol_sanlm: repeatable, and the noise model does not stick")
     rng = np.random.default_rng(0)
@@ -1500,7 +1562,7 @@ def main():
                  test_vol_shoot_affine, test_vol_unified_seg,
                  test_bbreg_defaults,
                  test_bbreg_contrast_direction,
-                 test_resample_annot_formats, test_sanlm_repeatable,
+                 test_resample_annot_formats, test_sanlm_repeatable, test_ornlm,
                  test_amap_rejects_bad_labels, test_missing_files_raise,
                  test_hull_and_normalized_area):
         try:

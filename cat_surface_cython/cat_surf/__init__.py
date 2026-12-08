@@ -89,6 +89,9 @@ from cat_surf._surf import (
 # --- Volume operations ---
 from cat_surf._vol import (
     vol_sanlm,
+    vol_ornlm,
+    vol_ornlm_adaptive,
+    vol_ornlm_defaults,
     vol_blood_vessel_correction,
     vol_thickness_pbt,
     vol_pbt_barrier_reference,
@@ -350,6 +353,9 @@ __all__ = [
     "vol_smooth",
     "vol_calc",
     "vol_sanlm",
+    "vol_ornlm",
+    "vol_ornlm_adaptive",
+    "vol_ornlm_defaults",
     "vol_blood_vessel_correction",
     "vol_thickness_pbt",
     "vol_pbt_barrier_reference",

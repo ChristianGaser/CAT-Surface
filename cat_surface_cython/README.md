@@ -125,6 +125,8 @@ smoothed = cat_surf.smooth_heatkernel(vertices, faces, area, fwhm=20.0)
 | Function | Description | Mirrors |
 | --- | --- | --- |
 | `vol_sanlm` | Structure-adaptive non-local means denoising | `CAT_VolSanlm` |
+| `vol_ornlm_adaptive` | ORNLM denoising whose strength follows the noise of the image (CAT12's `cat_vol_ornlm`) | `CAT_VolOrnlm` |
+| `vol_ornlm` | ORNLM denoising with a fixed strength and Rician correction | `CAT_VolOrnlm -h` |
 | `vol_blood_vessel_correction` | Blood vessel intensity correction | *(no CLI; the correction `CAT_VolThicknessPbt` applies unless `-no-bvc`)* |
 | `vol_thickness_pbt` | Cortical thickness via projection-based method; unlike the binary it does not apply the blood-vessel correction first (see `vol_blood_vessel_correction`) | `CAT_VolThicknessPbt` |
 | `vol_amap` | Adaptive maximum a posteriori tissue segmentation | `CAT_VolAmap` (core only) |
@@ -363,6 +365,7 @@ The full mapping:
 | `CAT_VolMarchingCubes` | `vol_marching_cubes` |
 | `CAT_VolRealign` | `vol_realign` (mcflirt's flags as keywords: `reffile`, `refvol`, `mats`, `plots`, `rmsabs`, `rmsrel`) |
 | `CAT_VolSanlm` | `vol_sanlm` |
+| `CAT_VolOrnlm` | `vol_ornlm` |
 | `CAT_VolSheetness` | `vol_sheetness` |
 | `CAT_VolSmooth` | `vol_smooth` |
 | `CAT_VolThicknessPbt` | `vol_thickness_pbt` (applies the blood-vessel correction like the binary; `blood_vessel_correction=False` is `-no-bvc`) |
