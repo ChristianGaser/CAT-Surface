@@ -193,6 +193,7 @@ static void test_threads_do_not_change_the_result(void)
     int i, differs = 0;
 
     CAT_OrnlmOptionsInit(&opt);
+    opt.sigma = 0.03f;
     CAT_Ornlm(ref, d, 3, 1, 0.05f, &opt);
     for (i = 0; i < 5; i++)
     {
@@ -254,6 +255,7 @@ static void test_no_new_zeros(void)
     cur = copy_of(src, n);
     ornlm(cls, 3, 1, 0.05f, 0.05f, d);
     CAT_OrnlmOptionsInit(&opt);
+    opt.sigma = 0.05f;
     CAT_Ornlm(cur, d, 3, 1, 0.05f, &opt);
     for (i = 0; i < n; i++)
     {
@@ -388,6 +390,7 @@ static void test_nan(void)
     cls = copy_of(src, n);
 
     CAT_OrnlmOptionsInit(&opt);
+    opt.sigma = 0.02f;
     CAT_Ornlm(cur, d, 3, 1, 0.05f, &opt);
     opt.replace_nan = 1;
     opt.nan_value = -3.0f;
@@ -445,7 +448,8 @@ static void test_single_slice(void)
     free(big);
 }
 
-/* h and sigma are fractions of the image maximum unless normalize is off */
+/* h and sigma are fractions of the image maximum unless normalize is off,
+   and the defaults apply no Rician correction */
 static void test_units(void)
 {
     const int d[3] = {30, 30, 30};
@@ -466,6 +470,7 @@ static void test_units(void)
     c = copy_of(b, n);
 
     CAT_OrnlmOptionsInit(&opt);
+    opt.sigma = -1.0f; /* equal to h, in whatever units h has */
     CAT_Ornlm(a, d, 3, 1, 0.05f, &opt);
     CAT_Ornlm(b, d, 3, 1, 0.05f, &opt);
     opt.normalize = 0;
@@ -484,6 +489,15 @@ static void test_units(void)
     MU_ASSERT("image units with h * maximum give the same", dmax_ac < 1e-3);
     MU_ASSERT("invalid arguments are refused", CAT_Ornlm(a, d, -1, 1, 0.05f, NULL) == 1 &&
                                                 CAT_Ornlm(NULL, d, 3, 1, 0.05f, NULL) == 1);
+
+    /* NULL options are the defaults, and those are sigma = 0 */
+    memcpy(a, src, sizeof(float) * (size_t)n);
+    memcpy(b, src, sizeof(float) * (size_t)n);
+    CAT_OrnlmOptionsInit(&opt);
+    opt.sigma = 0.0f;
+    CAT_Ornlm(a, d, 3, 1, 0.05f, &opt);
+    CAT_Ornlm(b, d, 3, 1, 0.05f, NULL);
+    MU_ASSERT("the default is no Rician correction", memcmp(a, b, sizeof(float) * (size_t)n) == 0);
     free(src);
     free(a);
     free(b);
