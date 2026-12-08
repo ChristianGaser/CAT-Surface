@@ -704,6 +704,12 @@ test_cleanup(void)
     island = 0;
     grid_matrix(IX, IY, IZ, IVOX, M);
     phantom_options(&o);
+    /* The test is about the cleanup, so it needs the island of the image on
+     * that of the templates.  The class-weighted registration does not put
+     * it there (all 33 voxels of the island come out as soft tissue), while
+     * the brain itself is recovered better with it (Dice of grey matter
+     * 0.980 against 0.953): the unweighted one is used here. */
+    o.affine_weight = 0;
     o.cleanup = 0;
     ret0 = run(img, tpl, &o, p0, NULL, NULL, &r0);
     o.cleanup = 1;
@@ -1024,6 +1030,7 @@ test_gm_level(void)
 
     make_image(img, truth, 2.0, 1);
     phantom_options(&o);
+    o.pve_gm_vote = 0; /* the check alone */
     MU_ASSERT("the check is on by default", o.pve_gm_tol > 0);
     ret0 = run(img, tpl, &o, p0, l0, NULL, &r0);
     o.pve_gm_tol = -1.0;
@@ -1180,6 +1187,379 @@ test_invalid(void)
     free_templates(tpl);
 }
 
+/** \brief Cube root of the determinant of the affine matrix: its zoom. */
+static double
+affine_zoom(const double A[16])
+{
+    return pow(fabs(A[0] * (A[5] * A[10] - A[6] * A[9]) - A[1] * (A[4] * A[10] - A[6] * A[8]) +
+                    A[2] * (A[4] * A[9] - A[5] * A[8])),
+               1.0 / 3.0);
+}
+
+/* The class-weighted affine registration, the template it uses, the template
+ * of the first shooting level and the box of the estimation: each recovers
+ * the phantom, and the box leaves out voxels. */
+static void
+test_affine_and_box(void)
+{
+    float **tpl = make_templates();
+    float *img = (float *)malloc(sizeof(float) * NI);
+    unsigned char *prob = (unsigned char *)malloc(NCLS * NI);
+    unsigned char *truth = (unsigned char *)malloc(NI);
+    CAT_UnifiedSegOpts o;
+    CAT_UnifiedSegResult res;
+    int ret, n_all = 0, variant;
+
+    make_image(img, truth, 2.0, 1);
+    phantom_options(&o);
+    MU_ASSERT("the weighted affine registration on template 1 is the default",
+              o.affine_weight == 1 && o.tpl_affine == 1 && o.tpl_first == 0 && o.box < 0);
+    for (variant = 0; variant < 5; variant++)
+    {
+        phantom_options(&o);
+        o.affine_weight = 0;
+        o.tpl_first = o.tpl_affine = 0;
+        o.box = -1.0;
+        if (variant == 1) o.affine_weight = 1;
+        if (variant == 2) o.tpl_affine = 1;
+        if (variant == 3) o.tpl_first = 1;
+        if (variant == 4) o.box = 0.0;
+        ret = run(img, tpl, &o, prob, NULL, NULL, &res);
+        MU_ASSERT("the phantom is segmented with every affine option", ret == 0);
+        if (!ret)
+        {
+            MU_ASSERT("the zoom of the head is found", fabs(affine_zoom(res.affine) - 1.1) < 0.05);
+            MU_ASSERT("grey matter is recovered", dice(prob, truth, 0) > 0.94);
+            MU_ASSERT("white matter is recovered", dice(prob, truth, 1) > 0.96);
+            MU_ASSERT("bone is recovered", dice(prob, truth, 3) > 0.70);
+            if (variant == 0) n_all = res.n_samples;
+            /* the image is larger than the templates under the affine: the
+             * box takes voxels away, but not the head */
+            if (variant == 4)
+                MU_ASSERT("the box leaves out voxels outside the templates",
+                          res.n_samples < n_all && res.n_samples > n_all / 2);
+        }
+        CAT_UnifiedSegResultFree(&res);
+    }
+
+    phantom_options(&o);
+    o.tpl_first = CAT_SHOOT_NTEMPLATES;
+    MU_ASSERT("a first template beyond the series is refused",
+              run(img, tpl, &o, prob, NULL, NULL, &res) == 1);
+    phantom_options(&o);
+    o.tpl_affine = -1;
+    MU_ASSERT("a negative affine template is refused", run(img, tpl, &o, prob, NULL, NULL, &res) == 1);
+
+    free(img);
+    free(prob);
+    free(truth);
+    free_templates(tpl);
+}
+
+/* Noise for the estimation as CAT-SPM adds it: a share of the white matter
+ * intensity, Rician for a magnitude image and Gaussian for one with values
+ * below zero; the segmentation is computed without it. */
+static void
+test_est_noise(void)
+{
+    float **tpl = make_templates();
+    float *img = (float *)malloc(sizeof(float) * NI);
+    float *label = (float *)malloc(sizeof(float) * NI);
+    unsigned char *prob = (unsigned char *)malloc(NCLS * NI);
+    unsigned char *again = (unsigned char *)malloc(NCLS * NI);
+    unsigned char *truth = (unsigned char *)malloc(NI);
+    CAT_UnifiedSegOpts o;
+    CAT_UnifiedSegResult res;
+    double sd_plain = 0.0, sd_noise = 0.0, excess;
+    size_t v;
+    int ret, g;
+
+    make_image(img, truth, 0.0, 0);
+    phantom_options(&o);
+    o.est_noise = 0.0;
+    ret = run(img, tpl, &o, prob, NULL, NULL, &res);
+    MU_ASSERT("the image without noise is segmented", ret == 0 && res.est_noise_sd == 0.0);
+    for (g = 0; !ret && g < res.n_gauss; g++)
+        if (res.lkp[g] == 1) sd_plain = sqrt(res.vr[g]);
+    CAT_UnifiedSegResultFree(&res);
+
+    o.est_noise = 0.04;
+    ret = run(img, tpl, &o, prob, label, NULL, &res);
+    MU_ASSERT("the image is segmented with noise in the estimation", ret == 0);
+    if (!ret)
+    {
+        MU_ASSERT("the noise refers to white matter", fabs(res.est_noise_ref / MU[1] - 1.0) < 0.1);
+        MU_ASSERT("its SD is the share asked for",
+                  fabs(res.est_noise_sd / (0.04 * res.est_noise_ref) - 1.0) < 1e-9);
+        MU_ASSERT("a magnitude image gets Rician noise", res.est_noise_rician == 1);
+        for (g = 0; g < res.n_gauss; g++)
+            if (res.lkp[g] == 1) sd_noise = sqrt(res.vr[g]);
+        MU_ASSERT("the noise widens the Gaussian of white matter",
+                  sd_noise > sd_plain && sd_noise > 0.7 * res.est_noise_sd);
+        MU_ASSERT("grey matter is recovered", dice(prob, truth, 0) > 0.9);
+        MU_ASSERT("white matter is recovered", dice(prob, truth, 1) > 0.95);
+        /* the image that is segmented has none of it */
+        excess = tissue_variance(&res) - res.pve_sd * res.pve_sd;
+        MU_ASSERT("the pure tissues of the partial volume model lose the noise",
+                  res.pve_done && fabs(excess / (res.est_noise_sd * res.est_noise_sd) - 1.0) < 0.3);
+    }
+    CAT_UnifiedSegResultFree(&res);
+
+    ret = run(img, tpl, &o, again, NULL, NULL, &res);
+    MU_ASSERT("the same seed gives the same segmentation",
+              ret == 0 && memcmp(prob, again, NCLS * NI) == 0);
+    CAT_UnifiedSegResultFree(&res);
+
+    /* values below zero: the noise cannot be that of a magnitude */
+    for (v = 0; v < NI; v++) img[v] -= 20.0f;
+    ret = run(img, tpl, &o, prob, NULL, NULL, &res);
+    MU_ASSERT("an image with values below zero gets Gaussian noise",
+              ret == 0 && res.est_noise_sd > 0.0 && res.est_noise_rician == 0);
+    CAT_UnifiedSegResultFree(&res);
+
+    phantom_options(&o);
+    o.est_noise = -0.1;
+    MU_ASSERT("a negative share is refused", run(img, tpl, &o, prob, NULL, NULL, &res) == 1);
+
+    free(img);
+    free(label);
+    free(prob);
+    free(again);
+    free(truth);
+    free_templates(tpl);
+}
+
+/* The Markov random field of the partial volume model acts on the label map
+ * and the fractions only.  Without noise its automatic weight is 0 and the
+ * result is the one without it, bit for bit; with noise it gets a weight
+ * and brings the label inside white matter back towards 3. */
+static void
+test_pve_mrf(void)
+{
+    float **tpl = make_templates();
+    float *img = (float *)malloc(sizeof(float) * NI);
+    float *l0 = (float *)malloc(sizeof(float) * NI);
+    float *l1 = (float *)malloc(sizeof(float) * NI);
+    unsigned char *p0 = (unsigned char *)malloc(NCLS * NI);
+    unsigned char *p1 = (unsigned char *)malloc(NCLS * NI);
+    unsigned char *truth = (unsigned char *)malloc(NI);
+    CAT_UnifiedSegOpts o;
+    CAT_UnifiedSegResult r0, r1;
+    double s0 = 0.0, s1 = 0.0;
+    size_t v, nw = 0;
+    int ret0, ret1, i, j, k;
+
+    phantom_options(&o);
+    MU_ASSERT("the field is off by default", o.pve_mrf == 0.0);
+
+    make_image(img, truth, 0.0, 0);
+    ret0 = run(img, tpl, &o, p0, l0, NULL, &r0);
+    o.pve_mrf = -1.0;
+    ret1 = run(img, tpl, &o, p1, l1, NULL, &r1);
+    MU_ASSERT("the image without noise is segmented with the field", ret0 == 0 && ret1 == 0);
+    if (!ret0 && !ret1)
+    {
+        MU_ASSERT("without the field nothing is reported",
+                  r0.pve_mrf_weight == 0.0 && r0.pve_mrf_nsr == 0.0);
+        MU_ASSERT("without noise the weight is 0",
+                  r1.pve_mrf_weight == 0.0 && r1.pve_mrf_nsr < 0.06);
+        MU_ASSERT("and the result is the one without the field",
+                  !memcmp(p0, p1, NCLS * NI) && !memcmp(l0, l1, sizeof(float) * NI));
+    }
+    CAT_UnifiedSegResultFree(&r0);
+    CAT_UnifiedSegResultFree(&r1);
+
+    /* noise of a sixth of the contrast of grey and white matter */
+    make_image(img, truth, 6.0, 0);
+    o.pve_mrf = 0.0;
+    ret0 = run(img, tpl, &o, p0, l0, NULL, &r0);
+    o.pve_mrf = -1.0;
+    ret1 = run(img, tpl, &o, p1, l1, NULL, &r1);
+    MU_ASSERT("the noisy image is segmented with the field", ret0 == 0 && ret1 == 0);
+    if (!ret0 && !ret1)
+    {
+        MU_ASSERT("the noise over the contrast is found",
+                  r1.pve_mrf_nsr > 0.08 && r1.pve_mrf_nsr < 0.3);
+        MU_ASSERT("and gives a weight", r1.pve_mrf_weight > 0.2 && r1.pve_mrf_weight <= 1.0);
+        MU_ASSERT("the class maps do not change", !memcmp(p0, p1, NCLS * NI));
+        MU_ASSERT("the label map does", memcmp(l0, l1, sizeof(float) * NI) != 0);
+        /* white matter voxels whose six neighbours are white matter too:
+         * the noise takes their label off 3, their neighbours bring it back */
+        for (k = 1; k < IZ - 1; k++)
+            for (j = 1; j < IY - 1; j++)
+                for (i = 1; i < IX - 1; i++)
+                {
+                    v = i + (size_t)IX * j + (size_t)IX * IY * k;
+                    if (truth[v] != 1 || truth[v - 1] != 1 || truth[v + 1] != 1 ||
+                        truth[v - IX] != 1 || truth[v + IX] != 1 ||
+                        truth[v - (size_t)IX * IY] != 1 || truth[v + (size_t)IX * IY] != 1)
+                        continue;
+                    nw++;
+                    s0 += fabs(l0[v] - 3.0);
+                    s1 += fabs(l1[v] - 3.0);
+                }
+        MU_ASSERT("the label inside white matter gets closer to 3", nw > 200 && s1 < 0.8 * s0);
+    }
+    CAT_UnifiedSegResultFree(&r0);
+    CAT_UnifiedSegResultFree(&r1);
+
+    o.pve_mrf = 0.5;
+    o.n_threads = 1;
+    ret1 = run(img, tpl, &o, p1, l1, NULL, &r1);
+    MU_ASSERT("a positive value is the weight itself", ret1 == 0 && r1.pve_mrf_weight == 0.5);
+    CAT_UnifiedSegResultFree(&r1);
+    o.n_threads = 3;
+    ret0 = run(img, tpl, &o, p0, l0, NULL, &r0);
+    MU_ASSERT("the field does not depend on the number of threads",
+              ret0 == 0 && !memcmp(l0, l1, sizeof(float) * NI) && !memcmp(p0, p1, NCLS * NI));
+    CAT_UnifiedSegResultFree(&r0);
+    o.n_threads = 0;
+
+    o.pve_mrf = NAN;
+    MU_ASSERT("a weight that is no number is refused", run(img, tpl, &o, p1, NULL, NULL, &r1) == 1);
+
+    free(img);
+    free(l0);
+    free(l1);
+    free(p0);
+    free(p1);
+    free(truth);
+    free_templates(tpl);
+}
+
+/* The intensity of pure grey matter as the middle of three estimates: on the
+ * phantom, where the model is right, the histogram agrees with the model and
+ * with the spatial estimate, the value taken is one of the three and lies
+ * between the other two, and the class maps do not depend on it. */
+static void
+test_gm_vote(void)
+{
+    float **tpl = make_templates();
+    float *img = (float *)malloc(sizeof(float) * NI);
+    float *l0 = (float *)malloc(sizeof(float) * NI);
+    float *l1 = (float *)malloc(sizeof(float) * NI);
+    unsigned char *p0 = (unsigned char *)malloc(NCLS * NI);
+    unsigned char *p1 = (unsigned char *)malloc(NCLS * NI);
+    unsigned char *truth = (unsigned char *)malloc(NI);
+    CAT_UnifiedSegOpts o;
+    CAT_UnifiedSegResult r0, r1;
+    double way, lo, hi, x[3];
+    int ret0, ret1, k;
+
+    make_image(img, truth, 2.0, 1);
+    phantom_options(&o);
+    MU_ASSERT("the vote is on by default", o.pve_gm_vote == 1);
+    o.pve_gm_vote = 0;
+    ret0 = run(img, tpl, &o, p0, l0, NULL, &r0);
+    o.pve_gm_vote = 1;
+    ret1 = run(img, tpl, &o, p1, l1, NULL, &r1);
+    MU_ASSERT("the phantom is segmented with and without the vote", ret0 == 0 && ret1 == 0);
+    if (!ret0 && !ret1)
+    {
+        way = r1.pve_mean[2] - r1.pve_mean[0];
+        MU_ASSERT("without the vote there is no histogram estimate", r0.pve_gm_hist == 0.0);
+        MU_ASSERT("the histogram gives an estimate", r1.pve_gm_hist != 0.0);
+        MU_ASSERT("it agrees with the model", fabs(r1.pve_gm_hist - r1.pve_gm_fit) < 0.1 * fabs(way));
+        MU_ASSERT("and with the intensity of grey matter in the phantom",
+                  fabs((r1.pve_gm_hist - r1.pve_mean[0]) / way - (MU[0] - MU[2]) / (MU[1] - MU[2])) < 0.1);
+        x[0] = r1.pve_gm_fit;
+        x[1] = r1.pve_gm_hist;
+        x[2] = r1.pve_gm_spatial;
+        lo = hi = x[0];
+        for (k = 1; k < 3; k++)
+        {
+            if (x[k] < lo) lo = x[k];
+            if (x[k] > hi) hi = x[k];
+        }
+        MU_ASSERT("the value taken is the middle one of the three",
+                  (r1.pve_mean[1] == x[0] || r1.pve_mean[1] == x[1] || r1.pve_mean[1] == x[2]) &&
+                  r1.pve_mean[1] >= lo && r1.pve_mean[1] <= hi &&
+                  (x[0] + x[1] + x[2] - lo - hi) == r1.pve_mean[1]);
+        MU_ASSERT("the model's own value is still reported", r1.pve_gm_fit == r0.pve_gm_fit);
+        MU_ASSERT("the class maps do not depend on it", !memcmp(p0, p1, NCLS * NI));
+    }
+    CAT_UnifiedSegResultFree(&r0);
+    CAT_UnifiedSegResultFree(&r1);
+
+    free(img);
+    free(l0);
+    free(l1);
+    free(p0);
+    free(p1);
+    free(truth);
+    free_templates(tpl);
+}
+
+/* The brain-specific cleanup (level 3) follows the light one.  Its radii are
+ * 1.2 to 2.9 mm, below the 3.6 mm voxels of the phantom, so here it can only
+ * show that it leaves a brain without thin structures alone and still takes
+ * out the island. */
+static void
+test_cleanup_brain(void)
+{
+    float **tpl;
+    float *img = (float *)malloc(sizeof(float) * NI);
+    unsigned char *p1 = (unsigned char *)malloc(NCLS * NI);
+    unsigned char *p3 = (unsigned char *)malloc(NCLS * NI);
+    unsigned char *truth = (unsigned char *)malloc(NI);
+    CAT_UnifiedSegOpts o;
+    CAT_UnifiedSegResult r1, r3;
+    double b1 = 0.0, b3 = 0.0, isl = 0.0;
+    size_t v;
+    int ret1, ret3, k;
+
+    island = 1;
+    tpl = make_templates();
+    make_image(img, truth, 2.0, 1);
+    phantom_options(&o);
+    o.cleanup = 1;
+    ret1 = run(img, tpl, &o, p1, NULL, NULL, &r1);
+    o.cleanup = 3;
+    ret3 = run(img, tpl, &o, p3, NULL, NULL, &r3);
+    MU_ASSERT("cleanup levels 1 and 3 run", ret1 == 0 && ret3 == 0);
+    if (!ret1 && !ret3)
+    {
+        double M[16], s[3], t[3];
+        int i, j;
+
+        grid_matrix(IX, IY, IZ, IVOX, M);
+        for (k = 0; k < 3; k++)
+        {
+            b1 += r1.volume[k];
+            b3 += r3.volume[k];
+        }
+        MU_ASSERT("the brain keeps its volume within 3%", fabs(b3 / b1 - 1.0) < 0.03);
+        MU_ASSERT("grey matter is recovered", dice(p3, truth, 0) > dice(p1, truth, 0) - 0.02);
+        MU_ASSERT("white matter is recovered", dice(p3, truth, 1) > dice(p1, truth, 1) - 0.01);
+        for (k = 0; k < IZ; k++)
+            for (j = 0; j < IY; j++)
+                for (i = 0; i < IX; i++)
+                {
+                    v = i + (size_t)IX * (j + (size_t)IY * k);
+                    s[0] = M[0] * i + M[3];
+                    s[1] = M[5] * j + M[7];
+                    s[2] = M[10] * k + M[11];
+                    to_template(s, t);
+                    if (sqrt((t[0] - ISLAND_X) * (t[0] - ISLAND_X) + t[1] * t[1] + t[2] * t[2]) < ISLAND_RADIUS)
+                        isl += p3[v] + p3[NI + v] + p3[2 * NI + v];
+                }
+        MU_ASSERT("the island outside the head is still removed", isl / 255.0 < 2.0);
+    }
+    CAT_UnifiedSegResultFree(&r1);
+    CAT_UnifiedSegResultFree(&r3);
+    island = 0;
+
+    phantom_options(&o);
+    o.cleanup = 4;
+    MU_ASSERT("cleanup level 4 is refused", run(img, tpl, &o, p1, NULL, NULL, &r1) == 1);
+
+    free(img);
+    free(p1);
+    free(p3);
+    free(truth);
+    free_templates(tpl);
+}
+
 int main(void)
 {
     MU_RUN_TEST(test_invalid);
@@ -1193,6 +1573,11 @@ int main(void)
     MU_RUN_TEST(test_head_fractions);
     MU_RUN_TEST(test_gm_level);
     MU_RUN_TEST(test_options);
+    MU_RUN_TEST(test_affine_and_box);
+    MU_RUN_TEST(test_est_noise);
+    MU_RUN_TEST(test_cleanup_brain);
+    MU_RUN_TEST(test_pve_mrf);
+    MU_RUN_TEST(test_gm_vote);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
 }

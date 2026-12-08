@@ -27,6 +27,7 @@
 #include "CAT_UnifiedSeg.h"
 #include "CAT_Nlm.h"
 #include "CAT_Vol.h"
+#include "CAT_Cat12Utils.h"
 #include "spm_shoot.h"
 
 #define KB CAT_USEG_NCLASSES
@@ -937,6 +938,8 @@ typedef struct
     const Tpl *T;
     double Tm[16];       /* input voxel -> template voxel, 0-based */
     float *b;            /* KB*n priors */
+    float *w;            /* weight of every voxel, mean 1 (NULL: all 1) */
+    const double *cw;    /* weight of every class that the voxel weights come from */
     unsigned char *msk1; /* voxel is used with this transform */
     const double *h1;    /* 256 x KB */
     double *acc;         /* per slice: histogram, ll, Alpha, Beta */
@@ -965,15 +968,16 @@ maff_range(void *p, int z0, int z1)
                 {
                     const double *h = c->h1 + (size_t)A->g[i] * KB;
                     const float *bi = c->b + KB * i;
-                    double q[KB], sq = DBL_EPS;
+                    double q[KB], sq = DBL_EPS, wi;
                     if (!c->msk1[i]) continue;
+                    wi = c->w ? (double)c->w[i] : 1.0;
                     for (k = 0; k < KB; k++)
                     {
                         q[k] = h[k] * bi[k];
                         sq += q[k];
                     }
-                    acc[AFF_NH] += log(sq);
-                    for (k = 0; k < KB; k++) acc[(size_t)A->g[i] * KB + k] += q[k] / sq;
+                    acc[AFF_NH] += wi * log(sq);
+                    for (k = 0; k < KB; k++) acc[(size_t)A->g[i] * KB + k] += wi * q[k] / sq;
                     continue;
                 }
                 xv[0] = (double)x * A->sk[0];
@@ -992,6 +996,12 @@ maff_range(void *p, int z0, int z1)
                     tpl_sample(c->T, t[0], t[1], t[2], a, NULL);
                     softmax_k(a, NULL, b, NULL);
                     for (k = 0; k < KB; k++) c->b[KB * i + k] = (float)b[k];
+                    if (c->w)
+                    {
+                        double wi = 0.0;
+                        for (k = 0; k < KB; k++) wi += c->cw[k] * b[k];
+                        c->w[i] = (float)wi;
+                    }
                     c->msk1[i] = 1;
                 }
                 else
@@ -999,6 +1009,7 @@ maff_range(void *p, int z0, int z1)
                     const double *h = c->h1 + (size_t)A->g[i] * KB;
                     double mi = DBL_EPS, dm[3] = {0, 0, 0}, da[3] = {0, 0, 0}, Av[12];
                     double *Al = acc + AFF_NH + 1, *Be = Al + 144;
+                    const double wi = c->w ? (double)c->w[i] : 1.0;
                     tpl_sample(c->T, t[0], t[1], t[2], a, g);
                     softmax_k(a, NULL, b, NULL);
                     for (k = 0; k < KB; k++)
@@ -1014,8 +1025,8 @@ maff_range(void *p, int z0, int z1)
                     for (r = 0; r < 3; r++) Av[9 + r] = dm[r];
                     for (r = 0; r < 12; r++)
                     {
-                        Be[r] -= Av[r];
-                        for (s = 0; s < 12; s++) Al[r * 12 + s] += Av[r] * Av[s];
+                        Be[r] -= wi * Av[r];
+                        for (s = 0; s < 12; s++) Al[r * 12 + s] += wi * Av[r] * Av[s];
                     }
                 }
             }
@@ -1077,10 +1088,20 @@ maff_derivs(const double itmat[16], const double mat[16], const double P[12], do
 
 /* Affine registration of the image to the template by maximising the mutual
  * information of intensity and class: affreg of spm_maff8.m.  M holds the
- * starting estimate and the result; the objective is returned. */
+ * starting estimate and the result; the objective is returned.
+ *
+ * With class weights cw (cat_spm_maff8.m) a voxel counts with the weight
+ * sum_k cw[k] prior_k, scaled to a mean of 1, in the histogram, the objective
+ * and the derivatives.  The mutual information does not know which class is
+ * bright: without the weights the head, which holds most of the voxels, can
+ * be matched with every layer one too far out (bone on the scalp, CSF on the
+ * skull), which the brain classes would not allow.  The weights follow the
+ * template at every trial transform, unlike CAT's, which are fixed during a
+ * call: the objective is then a function of the transform alone and the
+ * solutions of different starts can be compared. */
 static double
 maff8(const AffLat *A, const Tpl *T, const double mat[16], const double tmat[16], double M[16],
-      int regtyp, int maxit, int nthreads, int *err)
+      int regtyp, int maxit, const double *cw, int nthreads, int *err)
 {
     double mu[12], isig[36], Alpha0[144], sol[12], sol1[12], dsol[12], itmat[16];
     double *h0, *h1, *acc, krn[25], ll = -HUGE_VAL;
@@ -1111,7 +1132,9 @@ maff8(const AffLat *A, const Tpl *T, const double mat[16], const double tmat[16]
     acc = (double *)malloc(sizeof(double) * AFF_ACC * A->d[2]);
     c.b = (float *)malloc(sizeof(float) * KB * A->n);
     c.msk1 = (unsigned char *)malloc(A->n);
-    if (!h0 || !h1 || !acc || !c.b || !c.msk1)
+    c.w = cw ? (float *)malloc(sizeof(float) * A->n) : NULL;
+    c.cw = cw;
+    if (!h0 || !h1 || !acc || !c.b || !c.msk1 || (cw && !c.w))
     {
         *err = 2;
         goto done;
@@ -1138,6 +1161,23 @@ maff8(const AffLat *A, const Tpl *T, const double mat[16], const double tmat[16]
             m4_mul(c.Tm, mat, c.Tm);
             c.mode = 0;
             par_for(A->d[2], nthreads, maff_range, &c);
+            if (c.w)
+            {
+                /* the weights of the voxels in use get a mean of 1 */
+                double sw = 0.0;
+                size_t nw = 0, q;
+                for (q = 0; q < A->n; q++)
+                    if (A->msk[q] && c.msk1[q])
+                    {
+                        sw += (double)c.w[q];
+                        nw++;
+                    }
+                if (sw > 0.0)
+                {
+                    const float f = (float)((double)nw / sw);
+                    for (q = 0; q < A->n; q++) c.w[q] *= f;
+                }
+            }
 
             ll1 = 0.0;
             for (subit = 1; subit <= 32; subit++)
@@ -1234,6 +1274,7 @@ done:
     free(acc);
     free(c.b);
     free(c.msk1);
+    free(c.w);
     return ll;
 }
 
@@ -1568,7 +1609,8 @@ lattice_bias(Lattice *L, int nthreads)
 static int
 lattice_build(Lattice *L, const float *est, const float *clean, const unsigned char *mask,
               const int dims[3], const double vx[3], const double Tvox[16], double zmin,
-              double samp, int model, double biasfwhm, double biasreg, int nthreads)
+              const int tdims[3], const double box[3], double samp, int model, double biasfwhm,
+              double biasreg, int nthreads)
 {
     size_t nxy = (size_t)dims[0] * dims[1], i;
     int x, y, z, k, ret;
@@ -1612,6 +1654,17 @@ lattice_build(Lattice *L, const float *est, const float *clean, const unsigned c
                 double tz = Tvox[8] * xv + Tvox[9] * yv + Tvox[10] * zv + Tvox[11];
                 i = x + (size_t)L->d[0] * (y + (size_t)L->d[1] * z);
                 if (!is_valid(clean[v]) || (mask && !mask[v]) || !(tz > zmin)) continue;
+                if (box)
+                {
+                    /* the box of the templates, so that the mixture does not
+                       depend on how much neck, face and background the field
+                       of view holds (CAT-SPM) */
+                    double tx = Tvox[0] * xv + Tvox[1] * yv + Tvox[2] * zv + Tvox[3];
+                    double ty = Tvox[4] * xv + Tvox[5] * yv + Tvox[6] * zv + Tvox[7];
+                    if (tx < -box[0] || tx > tdims[0] - 1 + box[0] || ty < -box[1] ||
+                        ty > tdims[1] - 1 + box[1] || tz > tdims[2] - 1 + box[2])
+                        continue;
+                }
                 L->msk[i] = 1;
                 L->f[i] = est[v];
                 L->fseg[i] = clean[v];
@@ -1902,6 +1955,9 @@ typedef struct
     float *ireg;     /* image on the registration grid */
     size_t nreg;
     double range[2];
+    double noise_ref;  /* intensity the estimation noise refers to */
+    double noise_sd;   /* SD of the noise added to the lattice (0: none) */
+    int noise_rician;  /* it was Rician */
     double t_em, t_bias, t_prior, t_fill; /* seconds spent in the model */
     int n_bias, n_cg;                     /* bias updates and their CG iterations */
 } State;
@@ -2284,6 +2340,75 @@ regfill_range(void *p, int z0, int z1)
 
 static void print_model(const State *S);
 
+/* Noise for the estimation, as cat_spm_preproc8.m adds it: its SD is the
+ * share est_noise of the brightest brain tissue, whose intensity is the mean
+ * of the samples weighted by the fourth power of the prior (the core of the
+ * class).  Without it an image with little noise, or a denoised one, gives
+ * white matter a Gaussian so narrow that it loses its border to grey matter.
+ * The noise is that of a magnitude image (Rician) unless the image holds
+ * values below zero, and all of it is added whatever noise the image has:
+ * variances add.  Only the samples of the estimation get it; the image that
+ * is segmented does not. */
+static void
+lattice_add_noise(State *S)
+{
+    Lattice *L = &S->L;
+    double sfp[3] = {0, 0, 0}, sp[3] = {0, 0, 0}, ref = 0.0, s0;
+    size_t i, nneg = 0, nt = 0;
+    int k, z;
+
+    for (i = 0; i < L->n; i++)
+    {
+        if (!L->msk[i]) continue;
+        for (k = 0; k < 3; k++)
+        {
+            double w = (double)L->b[KB * i + k];
+            w *= w;
+            w *= w;
+            sfp[k] += w * (double)L->f[i];
+            sp[k] += w;
+        }
+    }
+    for (k = 0; k < 3; k++)
+        if (sp[k] > 0 && sfp[k] / sp[k] > ref) ref = sfp[k] / sp[k];
+    s0 = S->o.est_noise * ref;
+    if (!(s0 > 0)) return;
+
+    for (i = 0; i < L->n; i++)
+    {
+        if (!L->msk[i]) continue;
+        nt++;
+        nneg += (double)L->f[i] < -0.5 * s0;
+    }
+    S->noise_ref = ref;
+    S->noise_sd = s0;
+    S->noise_rician = !((double)nneg > 0.01 * (double)nt);
+    /* every slice of the lattice has its own stream */
+    for (z = 0; z < L->d[2]; z++)
+    {
+        uint64_t s = (uint64_t)S->o.noise_seed * 0x2545F4914F6CDD1DULL +
+                     (uint64_t)(z + 1) * 0x9E3779B97F4A7C15ULL;
+        size_t nxy = (size_t)L->d[0] * L->d[1], j;
+        (void)rng_next(&s);
+        for (j = 0; j < nxy; j++)
+        {
+            double f;
+            i = nxy * z + j;
+            if (!L->msk[i]) continue;
+            f = (double)L->f[i] + s0 * rng_normal(&s);
+            if (S->noise_rician)
+            {
+                double q = s0 * rng_normal(&s);
+                f = sqrt(f * f + q * q);
+            }
+            L->f[i] = (float)f;
+        }
+    }
+    if (S->o.verbose)
+        printf("Estimation noise: SD %.4g, %.1f%% of the tissue intensity %.4g (%s)\n", s0,
+               100.0 * S->o.est_noise, ref, S->noise_rician ? "Rician" : "Gaussian");
+}
+
 /* CAT_VolShootModel.update: the priors under the current deformation, the
  * parameters of the image given these priors, and from them the class
  * likelihoods the next Gauss-Newton step registers the templates to. */
@@ -2317,6 +2442,7 @@ model_update(void *ctx, const CAT_VolShootLevel *lv, float *f, double *logw)
     S->t_prior += wall_time() - t0;
     if (!S->initialised)
     {
+        if (S->o.est_noise > 0) lattice_add_noise(S);
         gmm_init(&S->G, &S->L);
         S->G.wp_reg = S->o.wp_reg;
         ret = estimate(S, 16, 1);
@@ -2357,6 +2483,8 @@ typedef struct
     double y0, dy;
     float *dens;     /* PVE_NTAB x 6: C, G, W, CG, GW, CW */
     float *frac;    /* PVE_NTAB x 6: E[t] and E[t^2] of CG, GW, CW */
+    int hist_ok;    /* the intensity of pure GM from the histogram is valid */
+    double gm_hist;
 } Pve;
 
 static const int pve_pair[3][2] = {{0, 1}, {1, 2}, {0, 2}};
@@ -2522,7 +2650,7 @@ pve_excess_variance(const State *S)
     GmmLogs gl;
     size_t i;
 
-    if (S->est == S->clean) return 0.0;
+    if (S->est == S->clean && !(S->noise_sd > 0)) return 0.0;
     gmm_logs(&S->G, &gl);
     for (i = 0; i < L->n; i++)
     {
@@ -2583,6 +2711,95 @@ pve_em_step(const State *S, const Pve *P, double m[3])
     if (solve_dense(A, rhs, 3)) return 1;
     for (k = 0; k < 3; k++) m[k] = rhs[k];
     return 0;
+}
+
+#define GMH_NBIN 256     /* intensity bins of the histogram estimate of pure GM */
+#define GMH_LO 0.25      /* its search range, as a share of the way from CSF to WM */
+#define GMH_HI 0.95
+#define GMH_STEP 0.01
+#define GMH_NIT 40       /* EM steps for the weights of every candidate */
+
+/* The intensity of pure grey matter from the histogram of the brain alone:
+ * with pure CSF and WM and the variance of the model, the value that makes
+ * the histogram most likely as a sum of the three pure tissues and the
+ * uniform mixtures CSF-GM and GM-WM, each with a weight of its own.  No
+ * template enters but through the posterior that a voxel is brain, so cortex
+ * the templates do not cover -- atrophy, where they put grey matter into
+ * widened sulci and the model then finds it too dark -- does not mislead
+ * it.  It fails the other way: where CSF dominates the brain the mode of
+ * grey matter drowns in its mixtures and the best value runs to an end of
+ * the search range; that is reported as no estimate (returns 0). */
+static int
+pve_gm_histogram(const State *S, const Pve *P, double *est)
+{
+    const Lattice *L = &S->L;
+    double h[GMH_NBIN], den[5][GMH_NBIN], sd = sqrt(P->v), a = P->m[0], b = P->m[2];
+    double lo, hi, dy, tot = 0.0, best = -HUGE_VAL, rel, rbest = -1.0;
+    GmmLogs gl;
+    size_t i;
+    int j, k, it;
+
+    if (!(sd > 0) || a == b) return 0;
+    lo = ((a < b) ? a : b) - 4.0 * sd;
+    hi = ((a < b) ? b : a) + 4.0 * sd;
+    dy = (hi - lo) / GMH_NBIN;
+    for (j = 0; j < GMH_NBIN; j++) h[j] = 0.0;
+    gmm_logs(&S->G, &gl);
+    for (i = 0; i < L->n; i++)
+    {
+        double cr, pb;
+        if (!L->msk[i]) continue;
+        pb = lattice_brain(S, &gl, i, &cr);
+        cr = (double)L->fseg[i] * L->bf[i];
+        j = (int)floor((cr - lo) / dy);
+        if (!(pb > 0.01) || j < 0 || j >= GMH_NBIN) continue;
+        h[j] += pb;
+        tot += pb;
+    }
+    if (!(tot > 0)) return 0;
+    for (rel = GMH_LO; rel < GMH_HI + 0.5 * GMH_STEP; rel += GMH_STEP)
+    {
+        double m[3], w[5] = {0.2, 0.2, 0.2, 0.2, 0.2}, ll = 0.0;
+        m[0] = a;
+        m[1] = a + rel * (b - a);
+        m[2] = b;
+        for (j = 0; j < GMH_NBIN; j++)
+        {
+            double y = lo + (j + 0.5) * dy;
+            for (k = 0; k < 3; k++)
+            {
+                double d = (y - m[k]) / sd;
+                den[k][j] = exp(-0.5 * d * d) / (sd * sqrt(2.0 * M_PI));
+            }
+            for (k = 0; k < 2; k++)
+                den[3 + k][j] = fabs(erf((y - m[k]) / (sd * M_SQRT2)) - erf((y - m[k + 1]) / (sd * M_SQRT2))) /
+                                (2.0 * fabs(m[k + 1] - m[k]));
+        }
+        for (it = 0; it <= GMH_NIT; it++)
+        {
+            double wn[5] = {0, 0, 0, 0, 0};
+            ll = 0.0;
+            for (j = 0; j < GMH_NBIN; j++)
+            {
+                double p = 0.0;
+                if (!(h[j] > 0)) continue;
+                for (k = 0; k < 5; k++) p += w[k] * den[k][j];
+                if (!(p > 0)) continue;
+                ll += h[j] * log(p);
+                for (k = 0; k < 5; k++) wn[k] += h[j] * w[k] * den[k][j] / p;
+            }
+            if (it < GMH_NIT)
+                for (k = 0; k < 5; k++) w[k] = wn[k] / tot;
+        }
+        if (ll > best)
+        {
+            best = ll;
+            rbest = rel;
+        }
+    }
+    if (rbest < GMH_LO + 0.5 * GMH_STEP || rbest > GMH_HI - 0.5 * GMH_STEP) return 0;
+    *est = a + rbest * (b - a);
+    return 1;
 }
 
 /* The intensities of pure CSF, GM and WM and the variance of a pure tissue.
@@ -2665,6 +2882,7 @@ pve_setup(State *S, Pve *P)
     if (!(P->v > 1e-4 * dmin * dmin)) P->v = 1e-4 * dmin * dmin;
     if ((ret = pve_tables(P))) return ret;
     P->ok = 1;
+    if (S->o.pve_gm_vote) P->hist_ok = pve_gm_histogram(S, P, &P->gm_hist);
     return 0;
 }
 
@@ -3106,6 +3324,240 @@ clean_gwc(const State *S, const unsigned char *P, int level, unsigned char *keep
 }
 
 /* ======================================================================== */
+/* Brain-specific cleanup (cleanup_brain of cat_spm_preproc_write8.m)       */
+/* ======================================================================== */
+
+/* Sum over the 3x3x3 neighbourhood of every voxel, the border repeated:
+ * 27 times MATLAB's smooth3(). */
+static int
+sum27(const unsigned char *in, unsigned short *out, const int d[3])
+{
+    size_t n = (size_t)d[0] * d[1] * d[2], nxy = (size_t)d[0] * d[1], v;
+    unsigned short *t = (unsigned short *)malloc(sizeof(unsigned short) * n);
+    int x, y, z;
+
+    if (!t) return 2;
+    for (z = 0; z < d[2]; z++)
+        for (y = 0; y < d[1]; y++)
+        {
+            const unsigned char *p = in + nxy * z + (size_t)d[0] * y;
+            unsigned short *q = out + nxy * z + (size_t)d[0] * y;
+            for (x = 0; x < d[0]; x++)
+                q[x] = (unsigned short)(p[x > 0 ? x - 1 : 0] + p[x] + p[x < d[0] - 1 ? x + 1 : x]);
+        }
+    for (z = 0; z < d[2]; z++)
+        for (y = 0; y < d[1]; y++)
+        {
+            const unsigned short *a = out + nxy * z + (size_t)d[0] * (y > 0 ? y - 1 : 0);
+            const unsigned short *b = out + nxy * z + (size_t)d[0] * y;
+            const unsigned short *c = out + nxy * z + (size_t)d[0] * (y < d[1] - 1 ? y + 1 : y);
+            unsigned short *q = t + nxy * z + (size_t)d[0] * y;
+            for (x = 0; x < d[0]; x++) q[x] = (unsigned short)(a[x] + b[x] + c[x]);
+        }
+    for (z = 0; z < d[2]; z++)
+    {
+        const unsigned short *a = t + nxy * (z > 0 ? z - 1 : 0);
+        const unsigned short *b = t + nxy * z;
+        const unsigned short *c = t + nxy * (z < d[2] - 1 ? z + 1 : z);
+        unsigned short *q = out + nxy * z;
+        for (v = 0; v < nxy; v++) q[v] = (unsigned short)(a[v] + b[v] + c[v]);
+    }
+    free(t);
+    return 0;
+}
+
+/* Dilation of a 0/1 mask by its six face neighbours, nit times. */
+static int
+dilate6(unsigned char *m, const int d[3], int nit)
+{
+    size_t n = (size_t)d[0] * d[1] * d[2], nxy = (size_t)d[0] * d[1];
+    unsigned char *t = (unsigned char *)malloc(n);
+    int x, y, z, it;
+
+    if (!t) return 2;
+    for (it = 0; it < nit; it++)
+    {
+        memcpy(t, m, n);
+        for (z = 0; z < d[2]; z++)
+            for (y = 0; y < d[1]; y++)
+                for (x = 0; x < d[0]; x++)
+                {
+                    size_t v = x + (size_t)d[0] * y + nxy * z;
+                    if (t[v]) continue;
+                    if ((x > 0 && t[v - 1]) || (x < d[0] - 1 && t[v + 1]) ||
+                        (y > 0 && t[v - d[0]]) || (y < d[1] - 1 && t[v + d[0]]) ||
+                        (z > 0 && t[v - nxy]) || (z < d[2] - 1 && t[v + nxy]))
+                        m[v] = 1;
+                }
+    }
+    free(t);
+    return 0;
+}
+
+/* Opening of a 0/1 mask by a sphere of r mm; an empty mask stays empty. */
+static void
+open_mm(unsigned char *m, const int d[3], const double vx[3], double r)
+{
+    size_t n = (size_t)d[0] * d[1] * d[2], v;
+    int dd[3] = {d[0], d[1], d[2]}, any = 0;
+    double vv[3] = {vx[0], vx[1], vx[2]};
+
+    for (v = 0; v < n && !any; v++) any = m[v] != 0;
+    if (!any) return;
+    dist_open(m, dd, vv, r, 0.5, DT_UINT8);
+    for (v = 0; v < n; v++) m[v] = m[v] != 0;
+}
+
+/* The share smooth3(1 - mask)^4 of a class that leaves it, as 0..255: 0
+ * inside the mask, 1 a voxel away from it, soft in between. */
+static int
+leave_share(const unsigned char *mask, unsigned short *s16, unsigned char *out, const int d[3])
+{
+    size_t n = (size_t)d[0] * d[1] * d[2], v;
+    int ret;
+
+    for (v = 0; v < n; v++) out[v] = !mask[v];
+    if ((ret = sum27(out, s16, d))) return ret;
+    for (v = 0; v < n; v++)
+    {
+        double f = (double)s16[v] / 27.0;
+        f *= f;
+        out[v] = (unsigned char)floor(255.0 * f * f + 0.5);
+    }
+    return 0;
+}
+
+/**
+ * \brief The brain-specific cleanup of the CAT-SPM segmentation.
+ *
+ * cleanup_brain of cat_spm_preproc_write8.m, after the light clean_gwc():
+ * it assumes that the brain is one smooth connected body, and moves what does
+ * not fit that between the classes instead of discarding it.
+ *
+ *  1. Grey and white matter that an opening by 1.2 mm removes (meninges,
+ *     vessels, thin bridges into the skull) and that is not part of the large
+ *     component of certain brain tissue becomes CSF.
+ *  2. Brain (CSF included) that an opening by 2.9 mm removes, or that lies
+ *     more than two voxels from the main body opened by 2 mm (eye balls),
+ *     becomes bone.
+ *  3. Bone that an opening of everything that is not brain by 2 mm removes,
+ *     i.e. thin bone inside the brain, becomes CSF.
+ *
+ * Every mask is dilated by a voxel to keep the partial volumes, and its edge
+ * is softened: a class loses the share smooth3(1 - mask)^4.  The radii are
+ * CAT's, in mm.
+ *
+ * \param S    (in)  state: dimensions, voxel size
+ * \param P    (in)  KB volumes of posteriors, 0..255, before clean_gwc()
+ * \param keep (in)  what clean_gwc() keeps
+ * \param mv   (out) three volumes, 0..255: the shares of steps 1 to 3
+ * \return 0, or 2 without memory
+ */
+static int
+clean_brain(const State *S, const unsigned char *P, const unsigned char *keep, unsigned char *mv)
+{
+    const int *d = S->dims;
+    size_t n = (size_t)d[0] * d[1] * d[2], v;
+    unsigned char *cls[4], *m = NULL, *t = NULL, *e = NULL;
+    unsigned short *s16 = NULL;
+    static const int idx[4] = {C_GM, C_WM, C_CSF, C_BONE};
+    int k, ret = 2;
+
+    for (k = 0; k < 4; k++) cls[k] = (unsigned char *)malloc(n);
+    m = (unsigned char *)malloc(n);
+    t = (unsigned char *)malloc(n);
+    e = (unsigned char *)malloc(n);
+    s16 = (unsigned short *)malloc(sizeof(unsigned short) * n);
+    if (!cls[0] || !cls[1] || !cls[2] || !cls[3] || !m || !t || !e || !s16) goto done;
+
+    /* the classes as clean_gwc() leaves them */
+    for (v = 0; v < n; v++)
+    {
+        double q[KB], sq = 0.0;
+        for (k = 0; k < KB; k++) q[k] = P[k * n + v] / 255.0;
+        if (!(keep[v] & 1)) q[C_GM] = q[C_WM] = 0.0;
+        if (!(keep[v] & 2)) q[C_CSF] = 0.0;
+        q[C_SOFT] += 1e-4;
+        for (k = 0; k < KB; k++) sq += q[k];
+        for (k = 0; k < 4; k++) cls[k][v] = (unsigned char)floor(255.0 * q[idx[k]] / sq + 0.5);
+    }
+
+    /* 1. thin grey and white matter to CSF */
+    for (v = 0; v < n; v++)
+    {
+        int pb = cls[0][v] + cls[1][v];
+        t[v] = (unsigned char)(pb > 255 ? 255 : pb);
+        m[v] = pb > 240;
+    }
+    cat12_vol_morph_lab(m, d);
+    if ((ret = sum27(t, s16, d))) goto done;
+    for (v = 0; v < n; v++) t[v] = s16[v] > 128 * 27;
+    open_mm(t, d, S->vx, 1.2);
+    if ((ret = dilate6(t, d, 1))) goto done;
+    for (v = 0; v < n; v++) m[v] = m[v] || t[v];
+    if ((ret = leave_share(m, s16, mv, d))) goto done;
+    for (v = 0; v < n; v++)
+    {
+        double f = mv[v] / 255.0;
+        for (k = 0; k < 2; k++)
+        {
+            int q = (int)floor(cls[k][v] * f + 0.5), c = cls[2][v] + q;
+            cls[k][v] = (unsigned char)(cls[k][v] - q);
+            cls[2][v] = (unsigned char)(c > 255 ? 255 : c);
+        }
+    }
+
+    /* 2. thin brain, and what lies apart from its main body, to bone */
+    for (v = 0; v < n; v++)
+    {
+        int pb = cls[0][v] + cls[1][v] + cls[2][v];
+        t[v] = (unsigned char)(pb > 255 ? 255 : pb);
+        m[v] = pb >= 255;
+        e[v] = pb > 128;
+    }
+    cat12_vol_morph_open(e, d, 2.0, S->vx);
+    cat12_vol_morph_lab(e, d);
+    if ((ret = dilate6(e, d, 2))) goto done;
+    cat12_vol_morph_lab(m, d);
+    if ((ret = sum27(t, s16, d))) goto done;
+    for (v = 0; v < n; v++) t[v] = s16[v] > 192 * 27;
+    open_mm(t, d, S->vx, 2.9);
+    if ((ret = dilate6(t, d, 1))) goto done;
+    for (v = 0; v < n; v++) m[v] = e[v] && (m[v] || t[v]);
+    if ((ret = leave_share(m, s16, mv + n, d))) goto done;
+    for (v = 0; v < n; v++)
+    {
+        double f = mv[n + v] / 255.0;
+        for (k = 0; k < 3; k++)
+        {
+            int q = (int)floor(cls[k][v] * f + 0.5), b = cls[3][v] + q;
+            cls[k][v] = (unsigned char)(cls[k][v] - q);
+            cls[3][v] = (unsigned char)(b > 255 ? 255 : b);
+        }
+    }
+
+    /* 3. thin bone inside the brain to CSF */
+    for (v = 0; v < n; v++)
+    {
+        int pb = cls[0][v] + cls[1][v] + cls[2][v];
+        t[v] = (unsigned char)(255 - (pb > 255 ? 255 : pb));
+    }
+    if ((ret = sum27(t, s16, d))) goto done;
+    for (v = 0; v < n; v++) t[v] = s16[v] > 192 * 27;
+    open_mm(t, d, S->vx, 2.0);
+    if ((ret = dilate6(t, d, 1))) goto done;
+    ret = leave_share(t, s16, mv + 2 * n, d);
+
+done:
+    for (k = 0; k < 4; k++) free(cls[k]);
+    free(m);
+    free(t);
+    free(e);
+    free(s16);
+    return ret;
+}
+
+/* ======================================================================== */
 /* The intensity of pure grey matter, from where it lies                    */
 /* ======================================================================== */
 
@@ -3306,12 +3758,16 @@ typedef struct
     unsigned char *hard;  /* final pass: the class of largest posterior */
     int from_prob;        /* final pass: the posteriors are those in prob (MRF) */
     const unsigned char *keep; /* cleanup: bit 0 keeps GM and WM, bit 1 CSF */
+    const unsigned char *mv;   /* brain cleanup: three volumes of shares, or NULL */
     unsigned char *prob;  /* KB volumes */
     unsigned char *gms;   /* first pass: GMS_* of every voxel, or NULL */
     double gms_c, gms_d;  /* intensity of pure CSF, and of pure WM less that */
     float *Q;             /* KB volumes for the MRF, or NULL */
     float *label;
     unsigned char *pve;   /* KB volumes */
+    float *my, *mpt, *mF; /* for the MRF of the partial volume model: the
+                             intensity (NaN: no model), the three priors and
+                             the three fractions times the brain posterior */
     float *corrected, *bias;
     double *vol;          /* per slice: KB sums of the posteriors */
     double *pvol;         /* per slice: KB sums of the fractions */
@@ -3464,6 +3920,28 @@ write_range(void *p, int z0, int z1)
                     for (k = 0; k < KB; k++) sq += q[k];
                     for (k = 0; k < KB; k++) q[k] /= sq;
                 }
+                if (c->mv)
+                {
+                    /* the brain cleanup moves shares between the classes:
+                     * thin GM and WM to CSF, thin brain to bone, and thin
+                     * bone inside the brain to CSF */
+                    double f1 = c->mv[v] / 255.0, f2 = c->mv[n + v] / 255.0;
+                    double f3 = c->mv[2 * n + v] / 255.0, mq;
+                    mq = (q[C_GM] + q[C_WM]) * f1;
+                    q[C_GM] *= 1.0 - f1;
+                    q[C_WM] *= 1.0 - f1;
+                    q[C_CSF] += mq;
+                    mq = (q[C_GM] + q[C_WM] + q[C_CSF]) * f2;
+                    q[C_GM] *= 1.0 - f2;
+                    q[C_WM] *= 1.0 - f2;
+                    q[C_CSF] *= 1.0 - f2;
+                    q[C_BONE] += mq;
+                    mq = q[C_BONE] * f3;
+                    q[C_BONE] -= mq;
+                    q[C_CSF] += mq;
+                    /* what became CSF is no mixture with grey matter */
+                    if (f1 > 0.5) pr[C_GM] = pr[C_WM] = 0.0;
+                }
                 if (c->head_pass)
                 {
                     double ht[3], sh = pr[C_BONE] + pr[C_SOFT] + pr[C_AIR];
@@ -3514,14 +3992,22 @@ write_range(void *p, int z0, int z1)
                 if (!c->label && !c->pve) continue;
                 pb = q[C_CSF] + q[C_GM] + q[C_WM];
                 ph = q[C_BONE] + q[C_SOFT] + q[C_AIR];
+                if (c->my) c->my[v] = (float)NAN;
                 if (c->P && c->P->ok && ok && pb > 0)
                 {
                     double pt[3], sb = pr[C_CSF] + pr[C_GM] + pr[C_WM];
                     for (k = 0; k < 3; k++) pt[k] = (sb > 0) ? pr[pve_cls[k]] / sb : 0.0;
                     pve_fractions(c->P, cr, pt, fr);
+                    if (c->my)
+                    {
+                        c->my[v] = (float)cr;
+                        for (k = 0; k < 3; k++) c->mpt[k * n + v] = (float)pt[k];
+                    }
                 }
                 else
                     for (k = 0; k < 3; k++) fr[k] = (pb > 0) ? q[pve_cls[k]] / pb : 0.0;
+                if (c->mF)
+                    for (k = 0; k < 3; k++) c->mF[k * n + v] = (float)(pb * fr[k]);
                 /* the head: its posteriors, unless the head pass follows */
                 for (k = 0; k < 3; k++) hf[k] = (ph > 0) ? q[C_BONE + k] / ph : 0.0;
                 lab = fr[0] + 2.0 * fr[1] + 3.0 * fr[2];
@@ -3626,7 +4112,7 @@ gm_check(State *S, unsigned char *gms, const unsigned char *keep, Pve *P,
 {
     size_t n = (size_t)S->dims[0] * S->dims[1] * S->dims[2], v;
     double rel, ml, est, d = P->m[2] - P->m[0];
-    int corrected = 0;
+    int corrected = 0, voted = 0;
 
     if (keep)
         for (v = 0; v < n; v++)
@@ -3639,6 +4125,30 @@ gm_check(State *S, unsigned char *gms, const unsigned char *keep, Pve *P,
         return;
     }
     est = P->m[0] + rel * d;
+    if (S->o.pve_gm_vote && P->hist_ok)
+    {
+        /* three estimates that fail in different images: the middle one */
+        double x[3], t;
+        int i, j;
+        x[0] = P->m[1];
+        x[1] = P->gm_hist;
+        x[2] = est;
+        for (i = 0; i < 2; i++)
+            for (j = i + 1; j < 3; j++)
+                if (x[j] < x[i])
+                {
+                    t = x[i];
+                    x[i] = x[j];
+                    x[j] = t;
+                }
+        if (x[1] != P->m[1])
+        {
+            P->m[1] = x[1];
+            voted = !pve_tables(P);
+            if (res && voted) res->pve_mean[1] = x[1];
+        }
+    }
+    if (res) res->pve_gm_hist = P->hist_ok ? P->gm_hist : 0.0;
     if (S->o.pve_gm_tol > 0 && fabs(est - P->m[1]) > S->o.pve_gm_tol * fabs(d))
     {
         P->m[1] = est;
@@ -3652,9 +4162,252 @@ gm_check(State *S, unsigned char *gms, const unsigned char *keep, Pve *P,
         if (corrected) res->pve_mean[1] = est;
     }
     if (S->o.verbose)
+    {
         printf("Grey matter: %.4g in the partial volume model, %.4g where it lies (%.0f ml)%s\n",
                res ? res->pve_gm_fit : P->m[1], est, ml,
                corrected ? " -- the model was replaced" : "");
+        if (S->o.pve_gm_vote)
+        {
+            if (P->hist_ok)
+                printf("Grey matter: %.4g by the histogram; the middle of the three is %.4g%s\n",
+                       P->gm_hist, P->m[1], voted ? " -- taken" : "");
+            else
+                printf("Grey matter: no estimate from the histogram\n");
+        }
+    }
+}
+
+/* ---- Markov random field inside the partial volume model ---------------- */
+
+#define PMRF_NIT 10      /* red-black sweeps */
+#define PMRF_NSR0 0.06   /* noise over contrast below which the weight is 0 */
+#define PMRF_NSR1 0.15   /* ... and from which it is full */
+
+typedef struct
+{
+    const State *S;
+    const Pve *P;
+    const float *y, *pt;
+    float *F;
+    double w, ax[3];
+    int parity;
+    float *label;
+    unsigned char *pve;
+    double *pvol;
+} pmrf_ctx;
+
+/* One colour of a sweep: the six cases of the model -- pure CSF, GM, WM and
+ * the three mixtures -- gain by the weighted sum of the fractions of their
+ * tissues over the six neighbours, a mixture in proportion to its expected
+ * fractions (pvm_seg_mrf of cat_pvm.c).  The neighbours of a voxel have the
+ * other colour, so nothing a thread writes is read in the same pass. */
+static void
+pmrf_range(void *p, int z0, int z1)
+{
+    pmrf_ctx *c = (pmrf_ctx *)p;
+    const int *d = c->S->dims;
+    size_t n = (size_t)d[0] * d[1] * d[2], nxy = (size_t)d[0] * d[1];
+    int x, y, z, k;
+
+    for (z = z0; z < z1; z++)
+        for (y = 0; y < d[1]; y++)
+            for (x = (c->parity + y + z) & 1; x < d[0]; x += 2)
+            {
+                size_t v = x + (size_t)d[0] * y + nxy * z;
+                double s[3] = {0.0, 0.0, 0.0}, pr[3], post[6], t1[3], t2[3], e[6], mx, sq = 0.0;
+                double fr[3], pb = 0.0;
+
+                if (!isfinite(c->y[v])) continue;
+                for (k = 0; k < 3; k++)
+                {
+                    const float *F = c->F + k * n;
+                    if (x > 0) s[k] += c->ax[0] * F[v - 1];
+                    if (x < d[0] - 1) s[k] += c->ax[0] * F[v + 1];
+                    if (y > 0) s[k] += c->ax[1] * F[v - d[0]];
+                    if (y < d[1] - 1) s[k] += c->ax[1] * F[v + d[0]];
+                    if (z > 0) s[k] += c->ax[2] * F[v - nxy];
+                    if (z < d[2] - 1) s[k] += c->ax[2] * F[v + nxy];
+                    pr[k] = c->pt[k * n + v];
+                    pb += F[v];
+                }
+                if (!pve_posterior(c->P, c->y[v], pr, post, t1, t2)) continue;
+                for (k = 0; k < 3; k++)
+                {
+                    e[k] = c->w * s[k];
+                    e[3 + k] = c->w * ((1.0 - t1[k]) * s[pve_pair[k][0]] + t1[k] * s[pve_pair[k][1]]);
+                }
+                mx = e[0];
+                for (k = 1; k < 6; k++)
+                    if (e[k] > mx) mx = e[k];
+                for (k = 0; k < 6; k++)
+                {
+                    post[k] *= exp(e[k] - mx);
+                    sq += post[k];
+                }
+                if (!(sq > 0)) continue;
+                for (k = 0; k < 3; k++) fr[k] = post[k] / sq;
+                for (k = 0; k < 3; k++)
+                {
+                    fr[pve_pair[k][0]] += post[3 + k] / sq * (1.0 - t1[k]);
+                    fr[pve_pair[k][1]] += post[3 + k] / sq * t1[k];
+                }
+                for (k = 0; k < 3; k++) c->F[k * n + v] = (float)(pb * fr[k]);
+            }
+}
+
+/* The label map, the fractions and their volumes from the fractions the
+ * sweeps left. */
+static void
+pmrf_write_range(void *p, int z0, int z1)
+{
+    pmrf_ctx *c = (pmrf_ctx *)p;
+    const int *d = c->S->dims;
+    size_t n = (size_t)d[0] * d[1] * d[2], nxy = (size_t)d[0] * d[1], i, v;
+    int z;
+
+    for (z = z0; z < z1; z++)
+    {
+        double sum[3] = {0.0, 0.0, 0.0};
+        for (i = 0; i < nxy; i++)
+        {
+            double f0, f1, f2;
+            v = i + nxy * z;
+            f0 = c->F[v];
+            f1 = c->F[n + v];
+            f2 = c->F[2 * n + v];
+            sum[0] += f0;
+            sum[1] += f1;
+            sum[2] += f2;
+            if (!isfinite(c->y[v])) continue;
+            if (c->label) c->label[v] = (float)(f0 + 2.0 * f1 + 3.0 * f2);
+            if (c->pve)
+            {
+                c->pve[C_CSF * n + v] = (unsigned char)floor(255.0 * f0 + 0.5);
+                c->pve[C_GM * n + v] = (unsigned char)floor(255.0 * f1 + 0.5);
+                c->pve[C_WM * n + v] = (unsigned char)floor(255.0 * f2 + 0.5);
+            }
+        }
+        c->pvol[(size_t)z * KB + C_CSF] = sum[0];
+        c->pvol[(size_t)z * KB + C_GM] = sum[1];
+        c->pvol[(size_t)z * KB + C_WM] = sum[2];
+    }
+}
+
+/* Noise SD of the image that is segmented over the smaller of the two tissue
+ * contrasts (mrfauto of cat_spm_preproc_write8.m): the robust SD of the
+ * residual to the mean of the six neighbours, over the voxels that the model
+ * calls a pure tissue and whose six neighbours are the same pure tissue.  The
+ * mean of six carries a sixth of the variance, hence sqrt(1 + 1/6).  Returns
+ * a negative value without enough such voxels. */
+static double
+pmrf_noise(const State *S, const Pve *P, const float *y, const float *pt, const float *F)
+{
+    const int *d = S->dims;
+    size_t n = (size_t)d[0] * d[1] * d[2], nxy = (size_t)d[0] * d[1], v, nr = 0, i;
+    unsigned char *lab = (unsigned char *)calloc(n, 1);
+    double *r = NULL, med, sig, con;
+    int x, yy, z, k;
+
+    if (!lab) return -1.0;
+    for (v = 0; v < n; v++)
+    {
+        double pr[3], post[6], t1[3], t2[3];
+        int kb = 0;
+        if (!isfinite(y[v]) || F[v] + F[n + v] + F[2 * n + v] <= 0.5) continue;
+        for (k = 0; k < 3; k++) pr[k] = pt[k * n + v];
+        if (!pve_posterior(P, y[v], pr, post, t1, t2)) continue;
+        for (k = 1; k < 6; k++)
+            if (post[k] > post[kb]) kb = k;
+        if (kb < 3) lab[v] = (unsigned char)(kb + 1);
+    }
+    for (v = 0; v < n; v++) nr += (lab[v] > 0);
+    r = (double *)malloc(sizeof(double) * (nr ? nr : 1));
+    if (!r)
+    {
+        free(lab);
+        return -1.0;
+    }
+    nr = 0;
+    for (z = 1; z < d[2] - 1; z++)
+        for (yy = 1; yy < d[1] - 1; yy++)
+            for (x = 1; x < d[0] - 1; x++)
+            {
+                unsigned char l;
+                v = x + (size_t)d[0] * yy + nxy * z;
+                l = lab[v];
+                if (!l || lab[v - 1] != l || lab[v + 1] != l || lab[v - d[0]] != l ||
+                    lab[v + d[0]] != l || lab[v - nxy] != l || lab[v + nxy] != l)
+                    continue;
+                r[nr++] = (double)y[v] - ((double)y[v - 1] + y[v + 1] + y[v - d[0]] + y[v + d[0]] +
+                                          y[v - nxy] + y[v + nxy]) / 6.0;
+            }
+    free(lab);
+    if (nr < 100 || nr > (size_t)INT_MAX)
+    {
+        free(r);
+        return -1.0;
+    }
+    med = get_median_double(r, (int)nr, 0);
+    for (i = 0; i < nr; i++) r[i] = fabs(r[i] - med);
+    sig = 1.4826 * get_median_double(r, (int)nr, 0) / sqrt(1.0 + 1.0 / 6.0);
+    free(r);
+    con = fabs(P->m[1] - P->m[0]);
+    if (fabs(P->m[2] - P->m[1]) < con) con = fabs(P->m[2] - P->m[1]);
+    return (con > 0) ? sig / con : -1.0;
+}
+
+/* The MRF of the partial volume model on the fractions of the final pass. */
+static void
+pve_mrf(State *S, write_ctx *wc, CAT_UnifiedSegResult *res)
+{
+    pmrf_ctx c;
+    double t0 = wall_time(), nsr, w, sa = 0.0;
+    int k, it;
+
+    nsr = pmrf_noise(S, wc->P, wc->my, wc->mpt, wc->mF);
+    if (S->o.pve_mrf > 0)
+        w = S->o.pve_mrf;
+    else
+    {
+        w = (nsr - PMRF_NSR0) / (PMRF_NSR1 - PMRF_NSR0);
+        if (!(w > 0)) w = 0.0;
+        if (w > 1) w = 1.0;
+        w *= -S->o.pve_mrf;
+    }
+    if (res)
+    {
+        res->pve_mrf_weight = w;
+        res->pve_mrf_nsr = (nsr > 0) ? nsr : 0.0;
+    }
+    if (w > 0)
+    {
+        memset(&c, 0, sizeof(c));
+        c.S = S;
+        c.P = wc->P;
+        c.y = wc->my;
+        c.pt = wc->mpt;
+        c.F = wc->mF;
+        c.w = w;
+        /* the neighbours of an axis count by 1 / (voxel size)^2 as in SPM,
+         * scaled to a mean of 1, so that the weight means the same at every
+         * resolution */
+        for (k = 0; k < 3; k++) sa += 1.0 / (S->vx[k] * S->vx[k]);
+        for (k = 0; k < 3; k++) c.ax[k] = 3.0 / (S->vx[k] * S->vx[k]) / sa;
+        c.label = wc->label;
+        c.pve = wc->pve;
+        c.pvol = wc->pvol;
+        for (it = 0; it < PMRF_NIT; it++)
+        {
+            c.parity = 1;
+            par_for(S->dims[2], S->nthreads, pmrf_range, &c);
+            c.parity = 0;
+            par_for(S->dims[2], S->nthreads, pmrf_range, &c);
+        }
+        par_for(S->dims[2], S->nthreads, pmrf_write_range, &c);
+    }
+    if (S->o.verbose)
+        printf("MRF of the partial volumes: noise / contrast %.3f, weight %.2f (%.1f s)\n", nsr, w,
+               wall_time() - t0);
 }
 
 /* The posteriors of every voxel, the label map, the fractions and the
@@ -3667,7 +4420,7 @@ write_segmentation(State *S, const float *iy, Pve *P, const HeadPve *H, unsigned
     write_ctx c;
     const Lattice *L = &S->L;
     size_t n = (size_t)S->dims[0] * S->dims[1] * S->dims[2];
-    unsigned char *own = NULL, *keep = NULL, *gms = NULL;
+    unsigned char *own = NULL, *keep = NULL, *gms = NULL, *mv = NULL;
     double voxvol;
     int g, k, z, ret = 0;
 
@@ -3742,10 +4495,19 @@ write_segmentation(State *S, const float *iy, Pve *P, const HeadPve *H, unsigned
         {
             double t0 = wall_time();
             keep = (unsigned char *)malloc(n);
-            if (!keep || (ret = clean_gwc(S, prob, S->o.cleanup, keep)))
+            if (!keep || (ret = clean_gwc(S, prob, (S->o.cleanup == 3) ? 1 : S->o.cleanup, keep)))
             {
                 if (!ret) ret = 2;
                 goto done;
+            }
+            if (S->o.cleanup >= 3)
+            {
+                mv = (unsigned char *)malloc(3 * n);
+                if (!mv || (ret = clean_brain(S, prob, keep, mv)))
+                {
+                    if (!ret) ret = 2;
+                    goto done;
+                }
             }
             if (S->o.verbose) printf("Cleanup: %.1f s\n", wall_time() - t0);
         }
@@ -3753,6 +4515,7 @@ write_segmentation(State *S, const float *iy, Pve *P, const HeadPve *H, unsigned
     }
     c.final = 1;
     c.keep = keep;
+    c.mv = mv;
     c.prob = prob;
     c.label = label;
     c.pve = pve;
@@ -3767,7 +4530,19 @@ write_segmentation(State *S, const float *iy, Pve *P, const HeadPve *H, unsigned
             goto done;
         }
     }
+    if (S->o.pve_mrf != 0 && P && P->ok && (label || pve))
+    {
+        c.my = (float *)malloc(sizeof(float) * n);
+        c.mpt = (float *)malloc(sizeof(float) * 3 * n);
+        c.mF = (float *)malloc(sizeof(float) * 3 * n);
+        if (!c.my || !c.mpt || !c.mF)
+        {
+            ret = 2;
+            goto done;
+        }
+    }
     par_for(S->dims[2], S->nthreads, write_range, &c);
+    if (c.my) pve_mrf(S, &c, res);
     if (c.hard)
     {
         c.head_pass = 1;
@@ -3797,8 +4572,12 @@ done:
     free(c.pvol);
     free(c.Q);
     free(c.hard);
+    free(c.my);
+    free(c.mpt);
+    free(c.mF);
     free(own);
     free(keep);
+    free(mv);
     free(gms);
     for (k = 0; k < 3; k++) free(c.Bf[k]);
     return ret;
@@ -4024,12 +4803,15 @@ static int
 affine_register(State *S, const double *init, double Aff[16], double *ll_out)
 {
     static const double zooms[3] = {1.0, 1.2, 1.4};
+    /* GM, WM, CSF, bone, soft tissue, air: n .. 1 over their sum, as CAT-SPM */
+    static const double cw_linear[KB] = {6.0 / 21, 5.0 / 21, 4.0 / 21, 3.0 / 21, 2.0 / 21, 1.0 / 21};
+    const double *cw = S->o.affine_weight ? cw_linear : NULL;
     AffLat A;
     double M[AFF_NSTART][16], ll[AFF_NSTART], cand[AFF_NREFINE][16], cs[3], ct[3], cm[3];
     double bestll = -HUGE_VAL;
     int ns = 0, nc = 0, i, k, zi, err = 0, ret, used[AFF_NSTART], use_com;
 
-    tpl_load(&S->tpl, 0, S->nthreads);
+    tpl_load(&S->tpl, S->o.tpl_affine, S->nthreads);
     if ((ret = afflat_build(&A, S->est, S->mask, S->dims, S->vx, AFF_SAMP_COARSE))) goto done;
     A.ff = fudge_factor(16.0, S->vx, A.sk);
     if ((ret = head_anchors(S, &A, cs, ct))) goto done;
@@ -4047,7 +4829,7 @@ affine_register(State *S, const double *init, double Aff[16], double *ll_out)
         }
     for (i = 0; i < ns; i++)
     {
-        ll[i] = maff8(&A, &S->tpl, S->mat, S->tmat, M[i], S->o.affreg, 80, S->nthreads, &err);
+        ll[i] = maff8(&A, &S->tpl, S->mat, S->tmat, M[i], S->o.affreg, 80, cw, S->nthreads, &err);
         if (err) ll[i] = -HUGE_VAL;
         used[i] = 0;
         if (S->o.verbose > 1) printf("  affine start %2d: %.4f bits\n", i + 1, ll[i]);
@@ -4083,9 +4865,9 @@ affine_register(State *S, const double *init, double Aff[16], double *ll_out)
     {
         double l;
         A.ff = fudge_factor(16.0, S->vx, A.sk);
-        l = maff8(&A, &S->tpl, S->mat, S->tmat, cand[k], S->o.affreg, 80, S->nthreads, &err);
+        l = maff8(&A, &S->tpl, S->mat, S->tmat, cand[k], S->o.affreg, 80, cw, S->nthreads, &err);
         A.ff = fudge_factor(0.0, S->vx, A.sk);
-        if (!err) l = maff8(&A, &S->tpl, S->mat, S->tmat, cand[k], S->o.affreg, 80, S->nthreads, &err);
+        if (!err) l = maff8(&A, &S->tpl, S->mat, S->tmat, cand[k], S->o.affreg, 80, cw, S->nthreads, &err);
         if (err == 2)
         {
             ret = 2;
@@ -4134,14 +4916,24 @@ CAT_UnifiedSegOptionsInit(CAT_UnifiedSegOpts *opts)
     opts->tol = 1e-4;
     opts->affreg = CAT_USEG_AFFREG_MNI;
     opts->affine_mode = CAT_USEG_AFFINE_ESTIMATE;
+    opts->affine_weight = 1;
+    opts->tpl_first = 0;
+    opts->tpl_affine = 1;
     opts->noise = 0.0;
     opts->noise_seed = 1;
+    opts->est_noise = 0.0;
+    opts->box = -1.0;
+    opts->ornlm = 0;
+    opts->ornlm_strength = 0.5;
+    opts->est_filtered = 0;
     opts->sanlm = 0;
     opts->sanlm_strength = 1.0;
     opts->sanlm_rician = 0;
     opts->mrf = 0.0;
     opts->pve = 1;
     opts->pve_gm_tol = 0.35;
+    opts->pve_mrf = 0.0;
+    opts->pve_gm_vote = 1;
     opts->pve_head = 0;
     opts->cleanup = 1;
     CAT_VolShootOptionsInit(&opts->shoot);
@@ -4202,6 +4994,31 @@ prepare_images(State *S, const float *src, float **clean_own, float **est_own,
         if (res) res->time_filter = wall_time() - t0;
         if (S->o.verbose) printf("SANLM filter: %.1f s\n", wall_time() - t0);
     }
+    else if (S->o.ornlm)
+    {
+        /* the ORNLM filter whose strength follows the noise of the image,
+           as the CAT-SPM segmentation of CAT12 runs it on its input */
+        CAT_OrnlmAdaptiveOptions oo;
+        CAT_OrnlmNoise on;
+        int rc;
+
+        *clean_own = (float *)malloc(sizeof(float) * n);
+        if (!*clean_own) return 2;
+        memcpy(*clean_own, src, sizeof(float) * n);
+        CAT_OrnlmAdaptiveOptionsInit(&oo);
+        oo.strength = S->o.ornlm_strength;
+        oo.nthreads = S->nthreads;
+        rc = CAT_OrnlmAdaptive(*clean_own, S->dims, S->vx, &oo, &on);
+        for (i = 0; i < n; i++)
+            if (!is_valid(src[i]) || !is_valid((*clean_own)[i])) (*clean_own)[i] = src[i];
+        S->clean = *clean_own;
+        if (S->o.est_filtered) S->est = *clean_own;
+        if (res) res->time_filter = wall_time() - t0;
+        if (S->o.verbose && rc == 0)
+            printf("ORNLM filter: NSR %.4f, h %.4f, weight %.3f, %.1f s\n", on.nsr, on.h, on.blend,
+                   wall_time() - t0);
+        if (S->o.verbose && rc) printf("ORNLM filter: noise not estimated, image not filtered\n");
+    }
     target = S->o.noise * range;
     if (target > sd) add = sqrt(target * target - sd * sd);
     if (add > 0)
@@ -4209,7 +5026,7 @@ prepare_images(State *S, const float *src, float **clean_own, float **est_own,
         noise_ctx c;
         *est_own = (float *)malloc(sizeof(float) * n);
         if (!*est_own) return 2;
-        c.in = src;
+        c.in = S->est;
         c.out = *est_own;
         c.d = S->dims;
         c.sd = add;
@@ -4294,6 +5111,7 @@ CAT_UnifiedSeg(const float *src, const int dims[3], const double mat[16],
     State S;
     Pve P;
     HeadPve H;
+    const float *tpls[CAT_SHOOT_NTEMPLATES];
     CAT_VolShootModel model;
     CAT_VolShootInfo info;
     float *clean_own = NULL, *est_own = NULL, *y_own = NULL, *iy_own = NULL;
@@ -4310,12 +5128,18 @@ CAT_UnifiedSeg(const float *src, const int dims[3], const double mat[16],
     else CAT_UnifiedSegOptionsInit(&S.o);
     for (k = 0; k < NLEV; k++)
         if (!templates[k]) return 1;
+    if (S.o.tpl_first < 0 || S.o.tpl_first >= NLEV || S.o.tpl_affine < 0 || S.o.tpl_affine >= NLEV)
+        return 1;
+    /* the coarsest levels can use a sharper template than their own */
+    for (k = 0; k < NLEV; k++) tpls[k] = templates[(k < S.o.tpl_first) ? S.o.tpl_first : k];
+    templates = tpls;
     for (k = 0; k < KB; k++)
         if (S.o.ngaus[k] < 1 || S.o.ngaus[k] > CAT_USEG_MAXGAUSS) return 1;
     if (!(S.o.samp > 0) || !(S.o.tol > 0) || !(S.o.biasreg >= 0) || S.o.noise < 0 || S.o.mrf < 0)
         return 1;
-    if (!(S.o.wp_reg >= 0) || S.o.cleanup < 0 || S.o.cleanup > 2) return 1;
-    if (S.o.pve_gm_tol != S.o.pve_gm_tol) return 1;
+    if (!(S.o.est_noise >= 0) || !(S.o.ornlm_strength >= 0) || S.o.box != S.o.box) return 1;
+    if (!(S.o.wp_reg >= 0) || S.o.cleanup < 0 || S.o.cleanup > 3) return 1;
+    if (S.o.pve_gm_tol != S.o.pve_gm_tol || S.o.pve_mrf != S.o.pve_mrf) return 1;
     if (S.o.bias_model != CAT_USEG_BIAS_DCT && S.o.bias_model != CAT_USEG_BIAS_SPLINE) return 1;
     if (S.o.affine_mode != CAT_USEG_AFFINE_ESTIMATE && !affine) return 1;
     for (k = 0; k < 3; k++)
@@ -4374,9 +5198,13 @@ CAT_UnifiedSeg(const float *src, const int dims[3], const double mat[16],
     {
         /* 5 mm in template voxels, for 0-based coordinates */
         double tvz = sqrt(tmat[2] * tmat[2] + tmat[6] * tmat[6] + tmat[10] * tmat[10]);
+        double box[3];
+        for (k = 0; k < 3; k++)
+            box[k] = S.o.box / sqrt(tmat[k] * tmat[k] + tmat[4 + k] * tmat[4 + k] +
+                                    tmat[8 + k] * tmat[8 + k]);
         if ((ret = lattice_build(&S.L, S.est, S.clean, mask, dims, S.vx, S.Tvox, 5.0 / tvz - 1.0,
-                                 S.o.samp, S.o.bias_model, S.o.biasfwhm, S.o.biasreg,
-                                 S.nthreads)))
+                                 tdims, (S.o.box >= 0) ? box : NULL, S.o.samp, S.o.bias_model,
+                                 S.o.biasfwhm, S.o.biasreg, S.nthreads)))
             goto done;
     }
     S.acc = (double *)malloc(sizeof(double) * ACC_N * S.L.d[2]);
@@ -4428,6 +5256,9 @@ CAT_UnifiedSeg(const float *src, const int dims[3], const double mat[16],
     if (res)
     {
         res->shoot = info;
+        res->est_noise_sd = S.noise_sd;
+        res->est_noise_ref = S.noise_ref;
+        res->est_noise_rician = S.noise_rician;
         res->n_gauss = S.G.K;
         for (k = 0; k < S.G.K; k++)
         {
@@ -4607,14 +5438,20 @@ CAT_UnifiedSegWriteJson(const char *file, const CAT_UnifiedSegResult *res,
     json_array(fp, res->bias_coef, nb);
     fprintf(fp, "},\n  \"intensity_range\": ");
     json_array(fp, res->intensity_range, 2);
-    fprintf(fp, ",\n  \"noise\": {\"estimated\": %.6g, \"added\": %.6g, \"target\": %g, \"seed\": %u},\n",
-            res->noise_estimated, res->noise_added, opts->noise, opts->noise_seed);
+    fprintf(fp, ",\n  \"noise\": {\"estimated\": %.6g, \"added\": %.6g, \"target\": %g, \"seed\": %u, "
+                "\"est_noise\": %g, \"est_noise_sd\": %.6g, \"est_noise_ref\": %.6g, "
+                "\"est_noise_type\": \"%s\"},\n",
+            res->noise_estimated, res->noise_added, opts->noise, opts->noise_seed, opts->est_noise,
+            res->est_noise_sd, res->est_noise_ref,
+            (res->est_noise_sd > 0) ? (res->est_noise_rician ? "rician" : "gaussian") : "none");
     fprintf(fp, "  \"pve\": {\"done\": %s, \"mean\": ", res->pve_done ? "true" : "false");
     json_array(fp, res->pve_mean, 3);
     fprintf(fp, ", \"sd\": %.9g, \"head\": %s, \"gm_fit\": %.9g, \"gm_spatial\": %.9g, "
-                "\"gm_volume_ml\": %.6g, \"gm_corrected\": %s},\n  \"volume_ml\": ",
+                "\"gm_volume_ml\": %.6g, \"gm_corrected\": %s, \"gm_hist\": %.9g, \"mrf_weight\": %.6g, "
+                "\"mrf_noise_contrast\": %.6g},\n  \"volume_ml\": ",
             res->pve_sd, res->pve_head_done ? "true" : "false", res->pve_gm_fit,
-            res->pve_gm_spatial, res->pve_gm_volume, res->pve_gm_corrected ? "true" : "false");
+            res->pve_gm_spatial, res->pve_gm_volume, res->pve_gm_corrected ? "true" : "false",
+            res->pve_gm_hist, res->pve_mrf_weight, res->pve_mrf_nsr);
     json_array(fp, res->volume, KB);
     fprintf(fp, ",\n  \"volume_pve_ml\": ");
     json_array(fp, res->pve_volume, KB);
@@ -4630,12 +5467,18 @@ CAT_UnifiedSegWriteJson(const char *file, const CAT_UnifiedSegResult *res,
     json_array(fp, v, KB);
     fprintf(fp, ", \"samp\": %g, \"tol\": %g, \"affreg\": \"%s\", \"sanlm\": %s, \"mrf\": %g, "
                 "\"cleanup\": %d, \"pve\": %s, \"pve_gm_tol\": %g, \"pve_head\": %s, "
-                "\"regstr\": %g, \"reg_scale\": %g, \"lowres\": %g},\n",
+                "\"regstr\": %g, \"reg_scale\": %g, \"lowres\": %g, ",
             opts->samp, opts->tol,
             affreg[(opts->affreg >= 0 && opts->affreg <= 4) ? opts->affreg : 0],
             opts->sanlm ? "true" : "false", opts->mrf, opts->cleanup, opts->pve ? "true" : "false",
             opts->pve_gm_tol, opts->pve_head ? "true" : "false", opts->shoot.regstr,
             opts->shoot.reg_scale, opts->shoot.lowres);
+    fprintf(fp, "\"affine_weight\": %s, \"tpl_first\": %d, \"tpl_affine\": %d, \"wp_reg\": %g, "
+                "\"box\": %g, \"ornlm\": %s, \"ornlm_strength\": %g, \"est_filtered\": %s, "
+                "\"biasfwhm\": %g, \"pve_mrf\": %g, \"pve_gm_vote\": %s},\n",
+            opts->affine_weight ? "true" : "false", opts->tpl_first, opts->tpl_affine, opts->wp_reg,
+            opts->box, opts->ornlm ? "true" : "false", opts->ornlm_strength,
+            opts->est_filtered ? "true" : "false", opts->biasfwhm, opts->pve_mrf, opts->pve_gm_vote ? "true" : "false");
     fprintf(fp, "  \"time_s\": {\"filter\": %.2f, \"affine\": %.2f, \"estimation\": %.2f, "
                 "\"segmentation\": %.2f, \"total\": %.2f}\n}\n",
             res->time_filter, res->time_affine, res->time_fit, res->time_write, res->time_total);

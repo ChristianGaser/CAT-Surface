@@ -78,6 +78,22 @@ typedef struct
                              a large value fixes them */
     int affreg;         /**< CAT_USEG_AFFREG_* (MNI) */
     int affine_mode;    /**< CAT_USEG_AFFINE_* (ESTIMATE) */
+    int affine_weight;  /**< 1: the affine registration weights every voxel
+                             by its class, 6 : 5 : 4 : 3 : 2 : 1 for GM, WM,
+                             CSF, bone, soft tissue and air (CAT-SPM's
+                             class-weighted affine), so that the brain decides
+                             and not the head, whose layers can be matched one
+                             too far out (default); 0: all voxels alike */
+    int tpl_first;      /**< template of the coarsest level of the shooting:
+                             the levels below this index use this template
+                             instead of their own (0: every level its own).
+                             Template 0 of a shooting series is very smooth */
+    int tpl_affine;     /**< template the affine registration uses, counted
+                             after tpl_first has been applied (1: template 0
+                             is so smooth that bone, soft tissue and
+                             background can each be matched to the layer
+                             outside their own, with a brain 10-15% too
+                             large) */
     double noise;       /**< > 0: Gaussian noise is added to the image the
                              affine registration and the parameters are
                              estimated from until its noise SD reaches this
@@ -87,6 +103,29 @@ typedef struct
                              computed from the image without it (the filtered
                              one with sanlm).  0: off (default) */
     unsigned int noise_seed; /**< seed of the added noise (1) */
+    double est_noise;   /**< > 0: noise with an SD of this share of the
+                             brightest brain tissue (white matter in T1) is
+                             added to the samples the parameters are estimated
+                             from, as CAT-SPM does with 0.04: Rician, or
+                             Gaussian if the image holds values below zero.
+                             All of it is added whatever noise the image has.
+                             It keeps the Gaussian of white matter from
+                             getting too narrow; the segmentation is computed
+                             from the image without it.  0: off */
+    double box;         /**< >= 0: the parameters are estimated from the
+                             voxels inside the box of the templates under the
+                             affine registration, widened by this many mm, so
+                             that neck, face and background outside it do not
+                             shape the mixture (CAT-SPM uses 0); < 0: from the
+                             whole image above the bottom of the templates */
+    int ornlm;          /**< 1: the segmentation is computed from the image
+                             denoised by the ORNLM filter whose strength
+                             follows the noise (CAT_OrnlmAdaptive()) */
+    double ornlm_strength; /**< strength of that filter (0.5) */
+    int est_filtered;   /**< 1: with ornlm, the affine registration and the
+                             parameters use the filtered image too (with
+                             est_noise on top, as CAT-SPM); 0: the image as it
+                             came */
     int sanlm;          /**< 1: the segmentation is computed from the image
                              denoised with the SANLM filter; the parameters
                              are still estimated from the image as it came,
@@ -123,6 +162,24 @@ typedef struct
                              only reported, < 0: not computed.  Without the
                              MRF and the cleanup it costs a pass over the
                              image */
+    int pve_gm_vote;    /**< 1: the intensity of pure grey matter is the middle
+                             of three estimates -- that of the partial volume
+                             model, the spatial one of pve_gm_tol, and one from
+                             the histogram of the brain alone -- which fail in
+                             different images; it needs the spatial estimate
+                             (pve_gm_tol >= 0) and is the default.  0: that of
+                             the model, unless pve_gm_tol replaces it */
+    double pve_mrf;     /**< Markov random field inside the partial volume
+                             model (mean field, 10 red-black sweeps over the
+                             six neighbours, as CAT-SPM's): a case of the
+                             model gains by the fractions of its tissues in
+                             the neighbours.  > 0: this weight; < 0: a weight
+                             that follows the noise, up to -pve_mrf -- the
+                             noise SD of the pure voxels (residual to the mean
+                             of their six neighbours) over the smaller of the
+                             two tissue contrasts, 0 below a ratio of 0.06 and
+                             full from 0.15; 0: off.  The class maps do not
+                             change */
     int pve_head;       /**< 1: partial volumes of bone, soft tissue and air
                              (mixtures of soft tissue with bone and with air)
                              for the fractions; 0: their posteriors (default).
@@ -166,6 +223,12 @@ typedef struct
                                  fraction of the intensity range */
     double noise_added;     /**< SD of the noise added for the estimation,
                                  same unit (0: none) */
+    double est_noise_sd;    /**< SD of the noise that est_noise added to the
+                                 samples of the estimation, in intensity units
+                                 (0: none) */
+    double est_noise_ref;   /**< intensity of the brightest brain tissue that
+                                 SD is a share of */
+    int est_noise_rician;   /**< 1: that noise was Rician, 0: Gaussian */
     int pve_done;       /**< partial volumes were estimated */
     int pve_head_done;  /**< partial volumes of the head were estimated */
     double pve_mean[3]; /**< intensity of pure CSF, GM and WM */
@@ -178,6 +241,13 @@ typedef struct
                                 needs 10 ml */
     int pve_gm_corrected;  /**< the two differed by more than opts->pve_gm_tol
                                 and pve_mean[1] is the spatial estimate */
+    double pve_gm_hist;    /**< the same from the histogram of the brain
+                                (opts->pve_gm_vote); 0 without an estimate */
+    double pve_mrf_weight; /**< weight of the Markov random field of the
+                                partial volume model that was used (0: none) */
+    double pve_mrf_nsr;    /**< noise SD of the pure voxels over the smaller
+                                tissue contrast, which sets that weight (0
+                                unless opts->pve_mrf is not 0) */
     double volume[CAT_USEG_NCLASSES]; /**< volume of every class in ml from
                                            the posteriors; voxels without data
                                            count with their prior */

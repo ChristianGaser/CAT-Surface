@@ -72,6 +72,16 @@ static ArgvInfo argTable[] = {
      "Rician noise model of the SANLM filter."},
     {"-noise", ARGV_FLOAT, (char *)1, (char *)&opts.noise,
      "Add Gaussian noise to the image the affine registration and the parameters\n\t\t\tare estimated from, until its noise SD reaches this fraction of the intensity\n\t\t\trange (e.g. 0.02).  The segmentation itself is computed without it."},
+    {"-est-noise", ARGV_FLOAT, (char *)1, (char *)&opts.est_noise,
+     "Noise added to the samples of the estimation, as a share of the white\n\t\t\tmatter intensity; Rician for a magnitude image (CAT-SPM: 0.04)."},
+    {"-box", ARGV_FLOAT, (char *)1, (char *)&opts.box,
+     "Estimate the parameters inside the box of the templates plus this margin\n\t\t\tin mm; negative: the whole image."},
+    {"-ornlm", ARGV_CONSTANT, (char *)1, (char *)&opts.ornlm,
+     "Segment the image denoised with the noise-adaptive ORNLM filter."},
+    {"-ornlm-strength", ARGV_FLOAT, (char *)1, (char *)&opts.ornlm_strength,
+     "Strength of the ORNLM filter."},
+    {"-est-filtered", ARGV_CONSTANT, (char *)1, (char *)&opts.est_filtered,
+     "With -ornlm: register and estimate from the filtered image too."},
     {"-noise-seed", ARGV_INT, (char *)1, (char *)&opts.noise_seed,
      "Seed of the added noise."},
     {"-ngaus", ARGV_INT, (char *)CAT_USEG_NCLASSES, (char *)opts.ngaus,
@@ -88,6 +98,12 @@ static ArgvInfo argTable[] = {
      "Holds the class weights near 1/6, as a multiple of the prior mass of a class;\n\t\t\t0: free as in SPM, large: fixed."},
     {"-tol", ARGV_FLOAT, (char *)1, (char *)&opts.tol,
      "Stopping criterion of the EM steps (log-likelihood change per voxel)."},
+    {"-tpl-first", ARGV_INT, (char *)1, (char *)&opts.tpl_first,
+     "Template of the coarsest shooting levels: levels below this index use it\n\t\t\tinstead of their own."},
+    {"-tpl-affine", ARGV_INT, (char *)1, (char *)&opts.tpl_affine,
+     "Template the affine registration uses."},
+    {"-affine-weight", ARGV_INT, (char *)1, (char *)&opts.affine_weight,
+     "1: weight the voxels of the affine registration by their class, brain\n\t\t\tfirst; 0: all alike."},
     {"-affreg", ARGV_STRING, (char *)1, (char *)&affreg_name,
      "Regularisation of the affine registration: mni, eastern, subj, rigid or none."},
     {"-affine", ARGV_STRING, (char *)1, (char *)&affine_file,
@@ -101,11 +117,15 @@ static ArgvInfo argTable[] = {
     {"-mrf", ARGV_FLOAT, (char *)1, (char *)&opts.mrf,
      "Strength of the Markov random field cleanup of the class maps (SPM: 1)."},
     {"-cleanup", ARGV_INT, (char *)1, (char *)&opts.cleanup,
-     "SPM's cleanup of the brain classes: 0 off, 1 light, 2 thorough.  Where its\n\t\t\tmask of grey and white matter does not reach, the label map and the\n\t\t\tfractions hold neither (dura and vessels in the CSF are not read as\n\t\t\tmixtures with grey matter)."},
+     "SPM's cleanup of the brain classes: 0 off, 1 light, 2 thorough, 3 light\n\t\t\tand CAT-SPM's cleanup of thin structures.  Where its\n\t\t\tmask of grey and white matter does not reach, the label map and the\n\t\t\tfractions hold neither (dura and vessels in the CSF are not read as\n\t\t\tmixtures with grey matter)."},
     {"-no-pve", ARGV_CONSTANT, (char *)1, (char *)&no_pve,
      "No partial volume model: the label is the posterior mean."},
     {"-pve-gm-tol", ARGV_FLOAT, (char *)1, (char *)&opts.pve_gm_tol,
      "The intensity of pure grey matter of the partial volume model is held against\n\t\t\tan estimate from where grey matter lies; if they differ by more than this\n\t\t\tshare of the way from CSF to white matter, the estimate replaces it.\n\t\t\t0: only report the estimate, negative: do not compute it."},
+    {"-pve-gm-vote", ARGV_INT, (char *)1, (char *)&opts.pve_gm_vote,
+     "1: the intensity of pure grey matter is the middle of three estimates\n\t\t\t(model, spatial, histogram of the brain); 0: the model's."},
+    {"-pve-mrf", ARGV_FLOAT, (char *)1, (char *)&opts.pve_mrf,
+     "Markov random field inside the partial volume model: > 0 its weight,\n\t\t\t< 0 a weight that follows the noise (up to that value), 0 off."},
     {"-pve-head", ARGV_CONSTANT, (char *)1, (char *)&opts.pve_head,
      "Partial volume model of the head as well: the fractions of bone, soft tissue\n\t\t\tand air from mixtures of soft tissue with bone and with air, instead of\n\t\t\ttheir posteriors."},
     {"-regstr", ARGV_FLOAT, (char *)1, (char *)&opts.shoot.regstr,
@@ -160,10 +180,21 @@ usage(const char *executable)
             "                     estimated from the image as it came)\n"
             "  -sanlm-strength <f>  strength of the filter [%g]\n"
             "  -rician            Rician noise model of the filter\n"
+            "  -ornlm             segment the image denoised by the ORNLM filter whose\n"
+            "                     strength follows the noise (not for unmasked R1 or\n"
+            "                     MP2RAGE images, whose background it takes for tissue)\n"
+            "  -ornlm-strength <f>  strength of that filter [%g]\n"
+            "  -est-filtered      with -ornlm: register and estimate from the filtered\n"
+            "                     image too\n"
             "  -noise <f>         register the image and estimate the parameters with\n"
             "                     noise added up to this fraction of its intensity\n"
             "                     range; the segmentation is computed without it [%g]\n"
+            "  -est-noise <f>     add noise of this share of the white matter intensity\n"
+            "                     to the samples of the estimation, Rician for a\n"
+            "                     magnitude image (CAT-SPM: 0.04) [%g]\n"
             "  -noise-seed <n>    seed of the added noise [%u]\n"
+            "  -box <mm>          estimate inside the box of the templates plus this\n"
+            "                     margin; negative: the whole image [%g]\n"
             "  -ngaus <6 values>  Gaussians per class [%d %d %d %d %d %d]\n"
             "  -samp <mm>         distance of the voxels used for estimation [%g]\n"
             "  -bias-model <name> spline or dct (SPM's basis) [%s]\n"
@@ -171,6 +202,12 @@ usage(const char *executable)
             "  -biasreg <f>       regularisation of the bias field [%g]\n"
             "  -wp-reg <f>        holds the class weights near 1/6; 0: free as SPM [%g]\n"
             "  -tol <f>           stopping criterion of the EM steps [%g]\n"
+            "  -tpl-affine <n>    template (0-4) of the affine registration; 0 is very\n"
+            "                     smooth and lets the layers of the head slip [%d]\n"
+            "  -affine-weight <n> 1: the affine registration weights the voxels by\n"
+            "                     their class, brain first; 0: all alike [%d]\n"
+            "  -tpl-first <n>     shooting levels below this index use this template\n"
+            "                     instead of their own [%d]\n"
             "  -affreg <name>     mni, eastern, subj, rigid or none [mni]\n"
             "  -affine <file>     4x4 image-to-template world matrix, a starting point\n"
             "  -affine-refine     refine that matrix only\n"
@@ -178,11 +215,18 @@ usage(const char *executable)
             "  -mask <file>       zero marks voxels without data\n"
             "  -mrf <f>           Markov random field cleanup of the class maps [%g]\n"
             "  -cleanup <n>       SPM's cleanup of the brain classes: 0 off, 1 light,\n"
-            "                     2 thorough [%d]\n"
+            "                     2 thorough, 3 light and CAT-SPM's cleanup of thin\n"
+            "                     structures [%d]\n"
             "  -no-pve            label map without the partial volume model\n"
             "  -pve-gm-tol <f>    replace the intensity of pure grey matter by a spatial\n"
             "                     estimate if they differ by more than this share of the\n"
             "                     way from CSF to white matter; 0: report only, <0: off [%g]\n"
+            "  -pve-gm-vote <n>   1: pure grey matter is the middle of three estimates\n"
+            "                     (model, spatial, histogram of the brain); 0: the\n"
+            "                     model's [%d]\n"
+            "  -pve-mrf <f>       Markov random field in the partial volume model: > 0\n"
+            "                     its weight, < 0 a weight from the noise up to that\n"
+            "                     value, 0 off [%g]\n"
             "  -pve-head          partial volume model of bone, soft tissue and air too\n"
             "  -regstr <v>        shooting: 1 all iterations, (0,1) early level switch [%g]\n"
             "  -reg-scale <f>     shooting: factor on the regularisation [%g]\n"
@@ -191,10 +235,11 @@ usage(const char *executable)
             "  -threads <n>       worker threads\n"
             "  -verbose           print stages and parameters\n"
             "  -debug             print every iteration\n\n",
-            executable, executable, d.sanlm_strength, d.noise, d.noise_seed, d.ngaus[0],
-            d.ngaus[1], d.ngaus[2], d.ngaus[3], d.ngaus[4], d.ngaus[5], d.samp,
-            (d.bias_model == CAT_USEG_BIAS_DCT) ? "dct" : "spline", d.biasfwhm,
-            d.biasreg, d.wp_reg, d.tol, d.mrf, d.cleanup, d.pve_gm_tol, d.shoot.regstr,
+            executable, executable, d.sanlm_strength, d.ornlm_strength, d.noise, d.est_noise,
+            d.noise_seed, d.box, d.ngaus[0], d.ngaus[1], d.ngaus[2], d.ngaus[3], d.ngaus[4],
+            d.ngaus[5], d.samp, (d.bias_model == CAT_USEG_BIAS_DCT) ? "dct" : "spline",
+            d.biasfwhm, d.biasreg, d.wp_reg, d.tol, d.tpl_affine, d.affine_weight, d.tpl_first,
+            d.mrf, d.cleanup, d.pve_gm_tol, d.pve_gm_vote, d.pve_mrf, d.shoot.regstr,
             d.shoot.reg_scale, d.shoot.lowres, d.shoot.nits);
 }
 
@@ -384,9 +429,9 @@ main(int argc, char *argv[])
     }
     if (verbose2) opts.verbose = 2;
     if (no_pve) opts.pve = 0;
-    if (opts.cleanup < 0 || opts.cleanup > 2)
+    if (opts.cleanup < 0 || opts.cleanup > 3)
     {
-        fprintf(stderr, "Error: -cleanup must be 0, 1 or 2.\n");
+        fprintf(stderr, "Error: -cleanup must be 0, 1, 2 or 3.\n");
         exit(EXIT_FAILURE);
     }
     if (affreg_name && (opts.affreg = parse_affreg(affreg_name)) < 0)
