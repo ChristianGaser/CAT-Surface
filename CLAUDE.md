@@ -1770,7 +1770,7 @@ Three entry points, and which one a caller uses is not a matter of taste:
 
 | function | estimator | used by |
 | --- | --- | --- |
-| `ornlm()` | classic, bit for bit what it was | `projection_based_thickness()`, `CAT_VolAmap -h-ornlm`, `CAT_VolOrnlm -classic` |
+| `ornlm()` | classic: the former code, frozen | `projection_based_thickness()`, `CAT_VolAmap -h-ornlm`, `CAT_VolOrnlm -classic` |
 | `CAT_Ornlm()` | CAT12's `ornlm_float.c` (08a4dda0, 4f8d0285) | `CAT_VolOrnlm -h`, `CAT_OrnlmAdaptive()` |
 | `CAT_OrnlmAdaptive()` (`Lib/CAT_OrnlmAdaptive.c`) | `cat_vol_ornlm.m`: strength from the noise of the image | `CAT_VolOrnlm` by default |
 
@@ -1785,14 +1785,20 @@ fractions of the image maximum, as h always was here; CAT12 has no such scaling.
 comparison ran in a scratch harness; `tests/test_ornlm.c` keeps the properties (threads,
 no new zeros, the sign, the Rician bias, NaN, single slices) and the classic values.
 
-**The classic estimator stays, and PBT must not leave it.** It is identical to the code before
-on the same inputs, and `CAT_VolThicknessPbt` writes the same GMT and PPM files for both
-hemispheres of the test subject, with and without `-sulcal-barrier`. It also got faster with
-the same bits, through the path for patches inside the volume: 1.13 -> 0.82 s on a hemisphere
-label map, 3.76 -> 2.31 s on a 0.75 mm T1 image. The new estimator is not
-a drop-in: at PBT's h = 0.005 the classic float weights underflow and filter little, while
-weights relative to the best patch always average a block with its best match, so
-`min(SEG, filtered)` changes in 40% of the voxels of the GM band.
+**The classic estimator stays, and PBT must not leave it.** At PBT's h = 0.005 the classic
+float weights underflow and filter little, while weights relative to the best patch always
+average a block with its best match: `min(SEG, filtered)` changes in 40% of the voxels of the
+GM band with the new estimator. `CAT_VolThicknessPbt` writes the same GMT and PPM files as
+before for both hemispheres of the test subject, with and without `-sulcal-barrier`.
+
+**It is the former code, not a mode of the new one, and has to stay that.** CAT12 runs both
+through the same functions with a flag. Done that way here, the result was the same bit for
+bit with clang and with GCC -O2, but under GCC -O3 on Linux aarch64 0.2% of the voxels moved
+by 1e-8: contraction to fused multiply-adds fell differently on the two forms of the same
+sum (`-ffp-contract=off` made them equal again). PBT turns such differences into tenths of a
+millimetre, so `ornlm_classic()` is the old source with integers changed only (see below).
+It is identical to the code before with clang -O3 on macOS arm64 and with GCC 11 -O2, -O3 and
+-O3 -march=native on Linux aarch64; on x86-64 only `make check` ran.
 
 The classic result also depends on its threading, which is why it is frozen rather than
 tidied: the volume is cut into 16 slabs and every slab starts its own grid of block slices,
@@ -1844,21 +1850,25 @@ vessels and fat among them, also when it does not filter); an image that gets a 
 not passed through the filter (MATLAB returns `(Y / field) * field`); no 4D data and no slice
 correction.
 
-What the three modes do to real T1 images (8 of the 20; residual noise as NSR in the noise
-mask, mean change in that mask in % of the tissue intensity, median out / in of the voxels at
-15-45% of the local tissue intensity, and non-zero voxels that become 0):
+What the modes do to real T1 images (8 of the 20; residual noise as NSR in the noise mask,
+mean change in that mask in % of the tissue intensity, median out / in of the voxels at 15-45%
+of the local tissue intensity, and non-zero voxels that become 0):
 
 | | residual NSR | change in white matter | dark tissue | new zeros |
 | --- | --- | --- | --- | --- |
 | input | 0.017-0.125 | | | |
 | old default (classic, h 0.05, sigma = h) | 0.005-0.024 | -1.7 to -27% | 0.00-0.85 | 24-86% |
-| `-h 0.05` (sigma = h) | 0.005-0.026 | -1.7 to -16% | 0.13-0.85 | 0 |
+| `-h 0.05 -sigma 0.05` | 0.005-0.026 | -1.7 to -16% | 0.13-0.85 | 0 |
+| `-h 0.05` | 0.004-0.024 | -0.8 to +0.0% | 1.02-1.11 | 0 |
 | **default now (strength 0.5)** | 0.016-0.049 | -0.7 to +0.0% | 0.95-1.00 | 0 |
 
 The old default was not usable on T1 images: with sigma = h = 5% of the image *maximum*, which
 is fat or a vessel, the Rician term removed everything below about 7% of it. The same sigma
-still darkens the image with the new estimator, so `-h` wants a `-sigma` unless h is near the
-noise SD.
+still darkens the image with the new estimator. **So `CAT_OrnlmOptionsInit()` sets sigma to 0
+and `-h` applies no Rician correction unless `-sigma` is given**; CAT12's kernel takes
+sigma = h when it gets none (`sigma < 0` here), which is right only where h is the noise SD,
+as in its own wrapper. `-h 0.05` alone is a strong filter: it takes 62 to 89% of the noise SD
+and lifts thin dark structures by 2 to 11%.
 
 Weaknesses of the scheme itself, all CAT12's and all measured:
 
