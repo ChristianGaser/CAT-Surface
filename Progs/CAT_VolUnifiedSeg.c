@@ -213,7 +213,7 @@ usage(const char *executable)
             "  -ngaus <6 values>  Gaussians per class [%d %d %d %d %d %d]\n"
             "  -samp <mm>         distance of the voxels used for estimation [%g]\n"
             "  -bias-model <name> spline or dct (SPM's basis) [%s]\n"
-            "  -biasfwhm <mm>     smoothness of the bias field; 0: none [%g]\n"
+            "  -biasfwhm <mm>     smoothness of the bias field (>= 2 samp); 0: none [%g]\n"
             "  -biasreg <f>       regularisation of the bias field [%g]\n"
             "  -wp-reg <f>        holds the class weights near 1/6; 0: free as SPM [%g]\n"
             "  -tol <f>           stopping criterion of the EM steps [%g]\n"

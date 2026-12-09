@@ -68,7 +68,8 @@ typedef struct
     int bias_model;     /**< CAT_USEG_BIAS_* (SPLINE) */
     double biasfwhm;    /**< smoothness of the bias field as a FWHM in mm (60);
                              a spline has knots 0.75 times this apart; <= 0:
-                             no bias correction */
+                             no bias correction; below 2 samp it is refused,
+                             since the lattice cannot resolve it */
     double biasreg;     /**< regularisation of the bias field (1e-3) */
     double tol;         /**< stopping criterion of the EM steps, as a
                              log-likelihood change per voxel (1e-4) */
@@ -284,8 +285,11 @@ typedef struct
     double ornlm_weight;    /**< weight the filtered image got (0..1) */
     int skullstripped;      /**< the image was segmented as skull-stripped */
     double head_coverage;   /**< share of the voxels where the templates have
-                                 bone or soft tissue that hold data, which
-                                 decides that (-1: not computed) */
+                                 bone or soft tissue that hold data under the
+                                 first affine registration, which decides
+                                 that (with skullstripped 1: under the
+                                 registration as a brain alone; -1: not
+                                 computed) */
     int pve_done;       /**< partial volumes were estimated */
     int pve_head_done;  /**< partial volumes of the head were estimated */
     double pve_mean[3]; /**< intensity of pure CSF, GM and WM */

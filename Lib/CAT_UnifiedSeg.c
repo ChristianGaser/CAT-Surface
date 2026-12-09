@@ -318,7 +318,8 @@ robust_range(const float *v, size_t n, const unsigned char *mask, double range[2
  * 2x2x2 block the detail (+ - - + - + + -)/sqrt(8) has the variance of the
  * noise and cancels every signal up to its mixed third derivative.  The SD
  * is the median absolute detail / 0.6745 over the blocks brighter than
- * thresh (tissue, not air, whose noise is Rayleigh distributed). */
+ * thresh (tissue, not air, whose noise is Rayleigh distributed); 0 with
+ * fewer than 100 blocks, -1 without memory. */
 static double
 estimate_noise(const float *v, const int d[3], const unsigned char *mask, double thresh)
 {
@@ -330,7 +331,7 @@ estimate_noise(const float *v, const int d[3], const unsigned char *mask, double
 
     if (nmax < 100) return 0.0;
     buf = (float *)malloc(sizeof(float) * nmax);
-    if (!buf) return 0.0;
+    if (!buf) return -1.0;
     for (z = 0; z + 1 < d[2]; z += 2)
         for (y = 0; y + 1 < d[1]; y += 2)
             for (x = 0; x + 1 < d[0]; x += 2)
@@ -1418,16 +1419,16 @@ lattice_basis(Lattice *L)
     {
         if (L->model == CAT_USEG_BIAS_DCT)
         {
+            /* clamped as a double: a tiny FWHM must not overflow the int */
+            double nb = ceil(L->vx[k] * L->dims[k] / L->biasfwhm * 2.0);
             sd[k] = L->vx[k] * L->dims[k] / L->biasfwhm;
-            L->nb[k] = (int)ceil(sd[k] * 2.0);
-            if (L->nb[k] < 1) L->nb[k] = 1;
-            if (L->nb[k] > L->d[k]) L->nb[k] = L->d[k];
+            L->nb[k] = (nb < 1.0) ? 1 : (nb > L->d[k]) ? L->d[k] : (int)nb;
         }
         else
         {
-            double len = L->vx[k] * (L->dims[k] - 1);
-            int ns = (int)ceil(len / (0.75 * L->biasfwhm));
-            if (ns < 1) ns = 1;
+            double len = L->vx[k] * (L->dims[k] - 1), q = ceil(len / (0.75 * L->biasfwhm));
+            /* no more knot intervals than lattice points */
+            int ns = (q < 1.0) ? 1 : (q > L->d[k]) ? L->d[k] : (int)q;
             L->nb[k] = ns + 3;
             h[k] = len / ns;
         }
@@ -2225,10 +2226,10 @@ head_only(double b[KB])
  * too little head in the field of view to tell).  The template of the affine
  * registration must be loaded. */
 static int
-detect_skullstripped(const State *S, double *cov, double *top)
+detect_skullstripped(const State *S, double *cov)
 {
     const int *d = S->dims;
-    size_t nxy = (size_t)d[0] * d[1], nhead = 0, ndata = 0, ntop = 0, dtop = 0;
+    size_t nxy = (size_t)d[0] * d[1], nhead = 0, ndata = 0;
     int st[3], x, y, z, r;
 
     for (r = 0; r < 3; r++)
@@ -2241,7 +2242,7 @@ detect_skullstripped(const State *S, double *cov, double *top)
             for (x = 0; x < d[0]; x += st[0])
             {
                 size_t v = x + (size_t)d[0] * y + nxy * z;
-                double t[3], a[KB], b[KB], wz;
+                double t[3], a[KB], b[KB];
                 for (r = 0; r < 3; r++)
                     t[r] = S->Tvox[r * 4] * x + S->Tvox[r * 4 + 1] * y + S->Tvox[r * 4 + 2] * z +
                            S->Tvox[r * 4 + 3];
@@ -2250,15 +2251,8 @@ detect_skullstripped(const State *S, double *cov, double *top)
                 if (!(b[C_BONE] + b[C_SOFT] > 0.5)) continue;
                 nhead++;
                 ndata += is_valid(S->clean[v]);
-                wz = S->tmat[8] * t[0] + S->tmat[9] * t[1] + S->tmat[10] * t[2] + S->tmat[11];
-                if (wz > 20.0)
-                {
-                    ntop++;
-                    dtop += is_valid(S->clean[v]);
-                }
             }
     *cov = (nhead >= SS_MIN) ? (double)ndata / (double)nhead : -1.0;
-    if (top) *top = (ntop >= SS_MIN) ? (double)dtop / (double)ntop : -1.0;
     return nhead >= SS_MIN && *cov < SS_COVERAGE;
 }
 
@@ -3888,8 +3882,8 @@ gms_range(void *p, int z0, int z1)
 
 /* The intensity of pure grey matter from the codes of the first pass, as a
  * share of the way from pure CSF to pure white matter, and the volume in ml
- * it is taken from.  Returns 0 without an estimate: less than GMS_MIN_ML,
- * or no memory.  The mode is that of the histogram smoothed with a Gaussian
+ * it is taken from.  Returns 1 with an estimate, 0 without one (less than
+ * GMS_MIN_ML), -1 without memory.  The mode is that of the histogram smoothed with a Gaussian
  * of two bins. */
 static int
 gm_spatial(const State *S, const unsigned char *gms, double *rel, double *ml)
@@ -3917,7 +3911,7 @@ gm_spatial(const State *S, const unsigned char *gms, double *rel, double *ml)
     {
         free(off);
         free(c.hist);
-        return 0;
+        return -1;
     }
     for (dz = -rad[2]; dz <= rad[2]; dz++)
         for (dy = -rad[1]; dy <= rad[1]; dy++)
@@ -4358,23 +4352,24 @@ mrf_cleanup(const State *S, const float *Q, unsigned char *P)
  * opts->pve_gm_tol of the way from pure CSF to pure white matter the model
  * is taken to have failed and gets the estimate; the intensities of CSF and
  * white matter and the variance stay.  Without an estimate nothing changes. */
-static void
+static int
 gm_check(State *S, unsigned char *gms, const unsigned char *keep, Pve *P,
          CAT_UnifiedSegResult *res)
 {
     size_t n = (size_t)S->dims[0] * S->dims[1] * S->dims[2], v;
     double rel, ml, est, mid, d = P->m[2] - P->m[0];
-    int corrected = 0, voted = 0;
+    int corrected = 0, voted = 0, got;
 
     if (keep)
         for (v = 0; v < n; v++)
             if (!(keep[v] & 4)) gms[v] = GMS_OUT;
-    if (!gm_spatial(S, gms, &rel, &ml))
+    if ((got = gm_spatial(S, gms, &rel, &ml)) < 0) return 2;
+    if (!got)
     {
         if (res) res->pve_gm_volume = ml;
         if (S->o.verbose)
             printf("Grey matter: no spatial estimate (%.1f ml of its inside)\n", ml);
-        return;
+        return 0;
     }
     est = P->m[0] + rel * d;
     if (S->o.pve_gm_vote && P->hist_ok)
@@ -4432,6 +4427,7 @@ gm_check(State *S, unsigned char *gms, const unsigned char *keep, Pve *P,
                 printf("Grey matter: no estimate from the histogram\n");
         }
     }
+    return 0;
 }
 
 /* ---- Markov random field inside the partial volume model ---------------- */
@@ -4613,8 +4609,9 @@ pmrf_noise(const State *S, const Pve *P, const float *y, const float *pt, const 
     return (con > 0) ? sig / con : -1.0;
 }
 
-/* The MRF of the partial volume model on the fractions of the final pass. */
-static void
+/* The MRF of the partial volume model on the fractions of the final pass;
+ * 2 without memory for the noise estimate. */
+static int
 pve_mrf(State *S, write_ctx *wc, CAT_UnifiedSegResult *res)
 {
     pmrf_ctx c;
@@ -4622,6 +4619,7 @@ pve_mrf(State *S, write_ctx *wc, CAT_UnifiedSegResult *res)
     int k, it;
 
     nsr = pmrf_noise(S, wc->P, wc->my, wc->mpt, wc->mF);
+    if (nsr < 0) return 2;
     if (S->o.pve_mrf > 0)
         w = S->o.pve_mrf;
     else
@@ -4665,6 +4663,7 @@ pve_mrf(State *S, write_ctx *wc, CAT_UnifiedSegResult *res)
     if (S->o.verbose)
         printf("MRF of the partial volumes: noise / contrast %.3f, weight %.2f (%.1f s)\n", nsr, w,
                wall_time() - t0);
+    return 0;
 }
 
 /* write_range() over all slices; 2 if a worker got no memory, whose slices
@@ -4781,7 +4780,7 @@ write_segmentation(State *S, const float *iy, Pve *P, const HeadPve *H, unsigned
             }
             if (S->o.verbose) printf("Cleanup: %.1f s\n", wall_time() - t0);
         }
-        if (gms) gm_check(S, gms, keep, P, res);
+        if (gms && (ret = gm_check(S, gms, keep, P, res))) goto done;
     }
     c.final = 1;
     c.keep = keep;
@@ -4812,7 +4811,7 @@ write_segmentation(State *S, const float *iy, Pve *P, const HeadPve *H, unsigned
         }
     }
     if ((ret = write_pass(S, &c))) goto done;
-    if (c.my) pve_mrf(S, &c, res);
+    if (c.my && (ret = pve_mrf(S, &c, res))) goto done;
     if (c.hard)
     {
         c.head_pass = 1;
@@ -4866,7 +4865,8 @@ done:
  * w > 0: the top is the 99.5% quantile of their height, so that a few bright
  * voxels above the head do not count.  The amount of neck and shoulders in
  * the field of view, which moves the centre of mass of the whole head by
- * centimetres, does not enter. */
+ * centimetres, does not enter.  1 with fewer than 10 points or no weight,
+ * 2 without memory. */
 static int
 slab_centroid(const float *xyz, const float *w, ptrdiff_t n, double slab, double c[3])
 {
@@ -4875,7 +4875,8 @@ slab_centroid(const float *xyz, const float *w, ptrdiff_t n, double slab, double
     ptrdiff_t i;
 
     c[0] = c[1] = c[2] = 0.0;
-    if (!zs || n < 10)
+    if (!zs) return 2;
+    if (n < 10)
     {
         free(zs);
         return 1;
@@ -4958,7 +4959,7 @@ head_anchors(const State *S, const AffLat *A, double cs[3], double ct[3])
     if (!ret) ret = slab_centroid(xyz, w, m, AFF_SLAB * 1.12, ct);
     free(xyz);
     free(w);
-    return ret ? 3 : 0;
+    return (ret == 2) ? 2 : ret ? 3 : 0;
 }
 
 /* CAT26's start (cat_vol_set_com.m): the centre of mass of the voxels
@@ -5090,7 +5091,9 @@ affine_register(State *S, const double *init, double Aff[16], double *ll_out, in
     if ((ret = afflat_build(&A, S->est, S->mask, S->dims, S->vx, AFF_SAMP_COARSE, empty))) goto done;
     A.ff = fudge_factor(16.0, S->vx, A.sk);
     if ((ret = head_anchors(S, &A, cs, ct))) goto done;
-    use_com = !com_anchor(S, &A, cm);
+    if ((ret = com_anchor(S, &A, cm)) == 2) goto done;
+    use_com = !ret;
+    ret = 0;
     if (init) memcpy(M[ns++], init, sizeof(double) * 16);
     if (!init || S->o.affine_mode == CAT_USEG_AFFINE_ESTIMATE)
         for (zi = 0; zi < 3; zi++)
@@ -5105,6 +5108,11 @@ affine_register(State *S, const double *init, double Aff[16], double *ll_out, in
     for (i = 0; i < ns; i++)
     {
         ll[i] = maff8(&A, &S->tpl, S->mat, S->tmat, M[i], S->o.affreg, 80, cw, S->nthreads, &err);
+        if (err == 2)
+        {
+            ret = 2;
+            goto done;
+        }
         if (err) ll[i] = -HUGE_VAL;
         used[i] = 0;
         if (S->o.verbose > 1) printf("  affine start %2d: %.4f bits\n", i + 1, ll[i]);
@@ -5258,6 +5266,7 @@ prepare_images(State *S, const float *src, float **clean_own, float **est_own,
     if ((ret = robust_range(src, n, S->mask, S->range))) return ret;
     range = S->range[1] - S->range[0];
     sd = estimate_noise(src, S->dims, S->mask, S->range[0] + 0.1 * range);
+    if (sd < 0) return 2;
     if (S->o.sanlm)
     {
         *clean_own = (float *)malloc(sizeof(float) * n);
@@ -5429,6 +5438,8 @@ CAT_UnifiedSeg(const float *src, const int dims[3], const double mat[16],
         return 1;
     if (!(S.o.ornlm_strength >= 0) || !(S.o.wp_reg >= 0) || S.o.cleanup < 0 || S.o.cleanup > 3)
         return 1;
+    /* a bias field finer than the lattice it is estimated on fits the image */
+    if (S.o.biasfwhm > 0 && S.o.biasfwhm < 2.0 * S.o.samp) return 1;
     /* a sign may be a switch, but every value is a number: the tool's
      * option parser takes "inf" and "nan" */
     {
@@ -5440,6 +5451,20 @@ CAT_UnifiedSeg(const float *src, const int dims[3], const double mat[16],
             if (!isfinite(val[k])) return 1;
     }
     if (S.o.skullstripped < -1 || S.o.skullstripped > 1) return 1;
+    if (S.o.affreg < CAT_USEG_AFFREG_NONE || S.o.affreg > CAT_USEG_AFFREG_RIGID) return 1;
+    if (S.o.affine_mode < CAT_USEG_AFFINE_ESTIMATE || S.o.affine_mode > CAT_USEG_AFFINE_FIXED)
+        return 1;
+    /* the voxel-to-world matrices: finite, and no axis of length zero */
+    for (k = 0; k < 16; k++)
+        if (!isfinite(mat[k]) || !isfinite(tmat[k]) || (affine && !isfinite(affine[k]))) return 1;
+    for (k = 0; k < 3; k++)
+        if (!(mat[k] * mat[k] + mat[4 + k] * mat[4 + k] + mat[8 + k] * mat[8 + k] > 0) ||
+            !(tmat[k] * tmat[k] + tmat[4 + k] * tmat[4 + k] + tmat[8 + k] * tmat[8 + k] > 0))
+            return 1;
+    {
+        double im[16];
+        if (m4_inv(mat, im)) return 1;
+    }
     if (S.o.shoot_classes < 0 || S.o.shoot_classes > KB) return 1;
     if (S.o.bias_model != CAT_USEG_BIAS_DCT && S.o.bias_model != CAT_USEG_BIAS_SPLINE) return 1;
     if (S.o.affine_mode != CAT_USEG_AFFINE_ESTIMATE && !affine) return 1;
@@ -5488,7 +5513,7 @@ CAT_UnifiedSeg(const float *src, const int dims[3], const double mat[16],
         if (S.o.skullstripped < 0)
         {
             tpl_load(&S.tpl, S.o.tpl_affine, S.nthreads);
-            S.ss = detect_skullstripped(&S, &S.head_cov, NULL);
+            S.ss = detect_skullstripped(&S, &S.head_cov);
         }
     }
     else
@@ -5503,10 +5528,8 @@ CAT_UnifiedSeg(const float *src, const int dims[3], const double mat[16],
         }
         if (S.o.skullstripped < 0)
         {
-            double top = -1.0;
             tpl_load(&S.tpl, S.o.tpl_affine, S.nthreads);
-            S.ss = detect_skullstripped(&S, &S.head_cov, &top);
-            if (getenv("USEG_SSDIAG")) printf("SSDIAG first: cov %.3f top %.3f\n", S.head_cov, top);
+            S.ss = detect_skullstripped(&S, &S.head_cov);
         }
         /* The first registration decides, and it alone: a head holds data
          * in most of the voxels where the templates have bone or soft
@@ -5524,15 +5547,14 @@ CAT_UnifiedSeg(const float *src, const int dims[3], const double mat[16],
          * stripped image leaves it. */
         if (S.o.skullstripped > 0 || S.ss)
         {
-            double A1[16], T0[16], l1 = 0.0, cov = -1.0, top = -1.0;
+            double A1[16], T0[16], l1 = 0.0, cov = -1.0;
             int is;
             memcpy(T0, S.Tvox, sizeof(T0));
             if ((ret = affine_register(&S, affine, A1, &l1, 1))) goto done;
             m4_mul(itmat, A1, S.Tvox);
             m4_mul(S.Tvox, mat, S.Tvox);
             tpl_load(&S.tpl, S.o.tpl_affine, S.nthreads);
-            is = detect_skullstripped(&S, &cov, &top);
-            if (getenv("USEG_SSDIAG")) printf("SSDIAG second: cov %.3f top %.3f\n", cov, top);
+            is = detect_skullstripped(&S, &cov);
             if (is || S.o.skullstripped > 0)
             {
                 if (S.o.skullstripped > 0) S.head_cov = cov; /* the only one there is */
