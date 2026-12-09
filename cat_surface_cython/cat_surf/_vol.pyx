@@ -2036,6 +2036,7 @@ def vol_unified_seg_defaults():
         "affine_weight": bool(o.affine_weight),
         "tpl_first": o.tpl_first,
         "tpl_affine": o.tpl_affine,
+        "shoot_classes": o.shoot_classes,
         "noise": o.noise,
         "noise_seed": o.noise_seed,
         "est_noise": o.est_noise,
@@ -2063,7 +2064,8 @@ def vol_unified_seg_defaults():
 
 def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
                     affine_mode=None, affreg=None, affine_weight=None,
-                    tpl_first=None, tpl_affine=None, ngaus=None, samp=None,
+                    tpl_first=None, tpl_affine=None, shoot_classes=None,
+                    ngaus=None, samp=None,
                     bias_model=None, biasfwhm=None, biasreg=None, wp_reg=None,
                     tol=None, noise=None, noise_seed=None, est_noise=None,
                     box=None, ornlm=None, ornlm_strength=None,
@@ -2140,6 +2142,16 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         their own, and the affine registration uses template ``tpl_affine``
         of the resulting series.  Template 0 of a shooting series is very
         smooth.
+    shoot_classes : int, optional
+        Classes the last level of the shooting, that of the sharpest
+        template, matches each by itself; the others count as one class
+        there, so that their boundaries with each other exert no force.
+        0 (default), or 5 and 6: all six, as on the levels before; 2: grey
+        and white matter against everything else, as ``vol_shoot`` matches
+        its two tissue maps; 3: CSF as well, with the head as one class.
+        Merged classes are not held in place, the regulariser moves their
+        boundaries back: with 2 an image with its skull loses outer CSF to
+        bone and air (3-6% of the intracranial volume).
     est_noise : float, optional
         Noise added to the samples the parameters are estimated from, with an
         SD of this share of the white matter intensity; Rician for a
@@ -2165,11 +2177,15 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         A skull-stripped image is segmented with the brain classes alone
         where it holds data and with none outside the brain; voxels without
         data that the brain encloses, or that ``mask`` took out, keep their
-        prior.  -1 (default) decides from the image: one that holds less
-        than 4 l of data is registered a second time with the voxels without
-        data as an intensity of their own, and is stripped if fewer than half
-        of the voxels where the templates then have bone or soft tissue hold
-        data (``params["head_coverage"]``).  0: never, 1: always.
+        prior.  -1 (default) decides from the image: it is stripped if
+        fewer than half of the voxels where the registered templates have
+        bone or soft tissue hold data (``params["head_coverage"]``), and not
+        if more than 90% do.  An image that is stripped, or one in between
+        that holds no more than 2.6 l of data, is registered a second time
+        as a brain alone -- the voxels without data as an intensity of their
+        own.  If fewer than half of those voxels hold data under that
+        registration too, it is kept, and an image in between then counts as
+        stripped.  0: never, 1: always.
     sanlm, sanlm_strength, sanlm_rician : optional
         Segment the image denoised with the SANLM filter (its strength, and
         the Rician noise model).  The parameters are still estimated from the
@@ -2179,17 +2195,16 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
     mrf : float, optional
         Strength of the Markov random field cleanup of the class maps.
     cleanup : {0, 1, 2, 3}, optional
-        3 is the light cleanup followed by CAT-SPM's brain-specific one, which
-        moves thin grey and white matter to CSF, thin brain and what lies
-        apart from its main body (eye balls) to bone, and thin bone inside
-        the brain to CSF.
         SPM's cleanup of the brain classes (``clean_gwc``), after the MRF:
         grey and white matter, then CSF, that conditional dilation from white
         matter does not reach are removed.  The partial volume model follows
         it: where its mask of grey and white matter does not reach, ``label``
         and ``fractions`` hold neither, so that dura and vessels in the CSF
         are not read as mixtures with grey matter.  0 off (and no such
-        limit), 1 light, 2 thorough.
+        limit), 1 light, 2 thorough, 3 (default) the light cleanup followed
+        by CAT-SPM's brain-specific one, which moves thin grey and white
+        matter to CSF, thin brain and what lies apart from its main body
+        (eye balls) to bone, and thin bone inside the brain to CSF.
     pve : bool, optional
         Estimate partial volumes of CSF, GM and WM for the label map.
     pve_gm_tol : float, optional
@@ -2199,8 +2214,12 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         0.75 mm, and at least a voxel, from everything as dark as CSF and as
         bright as white matter.  If the two differ by more than this share
         of the way from pure CSF to pure white matter, the estimate replaces
-        the value of the model.  0 only reports the estimate
-        (``params["pve_gm_spatial"]``), a negative value does not compute it.
+        the value of the model (``params["pve_gm_corrected"]``).  With 0
+        this test never replaces it, but ``pve_gm_vote`` still takes the
+        middle of its three estimates: only with ``pve_gm_vote=False`` as
+        well is the estimate reported (``params["pve_gm_spatial"]``) and
+        nothing else.  A negative value does not compute it, and there is
+        no vote then.
     pve_gm_vote : bool, optional
         The intensity of pure grey matter is the middle of three estimates:
         that of the partial volume model, the spatial one of ``pve_gm_tol``
@@ -2208,7 +2227,9 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         (``params["pve_gm_hist"]``, 0 where it finds none).  They fail in
         different images: the model finds grey matter too dark in atrophy,
         the histogram fails where CSF dominates, the spatial estimate runs
-        bright on motion scans and R1 maps.  Needs ``pve_gm_tol >= 0``.
+        bright on motion scans and R1 maps.  Needs ``pve_gm_tol >= 0``;
+        ``params["pve_gm_voted"]`` says whether it replaced the value of
+        the model.
     pve_mrf : float, optional
         Markov random field inside the partial volume model (mean field, 10
         red-black sweeps over the six neighbours).  A positive value is its
@@ -2304,6 +2325,8 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         opts.tpl_first = int(tpl_first)
     if tpl_affine is not None:
         opts.tpl_affine = int(tpl_affine)
+    if shoot_classes is not None:
+        opts.shoot_classes = int(shoot_classes)
     if noise is not None:
         opts.noise = float(noise)
     if noise_seed is not None:
@@ -2390,7 +2413,13 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         raise ValueError("affine_mode 'refine' and 'fixed' need an affine matrix")
     msk = None
     if mask is not None:
-        msk = np.asfortranarray(np.asarray(mask) != 0, dtype=np.uint8)
+        # as the binary: a mask value that is not finite marks no data
+        msk = np.asarray(mask)
+        if msk.dtype.kind == "f":
+            msk = (msk != 0) & np.isfinite(msk)
+        else:
+            msk = msk != 0
+        msk = np.asfortranarray(msk, dtype=np.uint8)
         if msk.shape != img.shape:
             raise ValueError("mask must be on the grid of src")
         mask_ptr = <const unsigned char *>cnp.PyArray_DATA(msk)
@@ -2472,6 +2501,7 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         "pve_gm_spatial": res.pve_gm_spatial,
         "pve_gm_volume_ml": res.pve_gm_volume,
         "pve_gm_corrected": bool(res.pve_gm_corrected),
+        "pve_gm_voted": bool(res.pve_gm_voted),
         "pve_gm_hist": res.pve_gm_hist,
         "pve_mrf_weight": res.pve_mrf_weight,
         "pve_mrf_noise_contrast": res.pve_mrf_nsr,

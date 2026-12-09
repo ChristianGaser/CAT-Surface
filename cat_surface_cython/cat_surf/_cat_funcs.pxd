@@ -898,14 +898,15 @@ cdef extern from "CAT_UnifiedSeg.h":
         int affine_weight
         int tpl_first
         int tpl_affine
+        int shoot_classes
         double noise
         unsigned int noise_seed
         double est_noise
         double box
         int ornlm
         double ornlm_strength
-        int est_filtered
         int skullstripped
+        int est_filtered
         int sanlm
         double sanlm_strength
         int sanlm_rician
@@ -952,6 +953,7 @@ cdef extern from "CAT_UnifiedSeg.h":
         double pve_gm_spatial
         double pve_gm_volume
         int pve_gm_corrected
+        int pve_gm_voted
         double pve_gm_hist
         double pve_mrf_weight
         double pve_mrf_nsr

@@ -552,6 +552,11 @@ def vol_ornlm(input_file, output_file=None, strength=None, noise=None,
         vol = vol[:, :, None]
     if vol.ndim != 3:
         raise ValueError("CAT_VolOrnlm filters one volume")
+    # as the binary: a negative h or sigma counts as not given
+    if h is not None and h < 0:
+        h = None
+    if sigma is not None and sigma < 0:
+        sigma = None
     fixed = (h is not None or classic or absolute or sigma is not None
              or sigma_map is not None or nan_value is not None)
     info = None
@@ -1040,6 +1045,7 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
                     biasfwhm=None, biasreg=None, wp_reg=None, tol=None,
                     affreg=None, affine=None, affine_mode=None, mask_file=None,
                     affine_weight=None, tpl_first=None, tpl_affine=None,
+                    shoot_classes=None,
                     est_noise=None, box=None, ornlm=None, ornlm_strength=None,
                     est_filtered=None, skullstripped=None,
                     mrf=None, cleanup=None, pve=None, pve_gm_tol=None,
@@ -1070,20 +1076,21 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
         (JSON).  At least one must be given, as for the binary.
     sanlm, sanlm_strength, rician, noise, noise_seed, ngaus, samp, bias_model,
     biasfwhm, biasreg, wp_reg, tol, affreg, affine, affine_mode, mask_file,
-    affine_weight, tpl_first, tpl_affine, est_noise, box, ornlm,
-    ornlm_strength, est_filtered, skullstripped, mrf, cleanup, pve, pve_gm_tol,
-    pve_gm_vote,
-    pve_mrf, pve_head, regstr, reg_scale, lowres, nits, n_threads, verbose
+    affine_weight, tpl_first, tpl_affine, shoot_classes, est_noise, box,
+    ornlm, ornlm_strength, est_filtered, skullstripped, mrf, cleanup, pve,
+    pve_gm_tol, pve_gm_vote, pve_mrf, pve_head, regstr, reg_scale, lowres,
+    nits, n_threads, verbose
         ``-sanlm``, ``-sanlm-strength``, ``-rician``, ``-noise``,
         ``-noise-seed``, ``-ngaus``, ``-samp``, ``-bias-model``, ``-biasfwhm``,
         ``-biasreg``, ``-wp-reg``, ``-tol``, ``-affreg``, ``-affine`` (a 4x4
         matrix or a text file with it; ``affine_mode`` ``"refine"`` and
         ``"fixed"`` are ``-affine-refine`` and ``-affine-fixed``), ``-mask``,
-        ``-affine-weight``, ``-tpl-first``, ``-tpl-affine``, ``-est-noise``,
-        ``-box``, ``-no-ornlm`` (``ornlm=False``; the filter is on by
-        default), ``-ornlm-strength``, ``-est-filtered``
-        (``est_filtered=True``), ``-skullstripped``,
-        ``-mrf``, ``-cleanup``, ``-no-pve`` (``pve=False``), ``-pve-gm-tol``,
+        ``-affine-weight``, ``-tpl-first``, ``-tpl-affine``,
+        ``-shoot-classes``, ``-est-noise``, ``-box``, ``-no-ornlm``
+        (``ornlm=False``; the filter is on by default), ``-ornlm-strength``,
+        ``-no-est-filtered`` (``est_filtered=False``; estimating from the
+        filtered image is the default), ``-skullstripped``, ``-mrf``,
+        ``-cleanup``, ``-no-pve`` (``pve=False``), ``-pve-gm-tol``,
         ``-pve-gm-vote``, ``-pve-mrf``,
         ``-pve-head`` (``pve_head=True``), ``-regstr``, ``-reg-scale``,
         ``-lowres``, ``-nits``, ``-threads`` and ``-verbose`` (2: ``-debug``).
@@ -1121,7 +1128,8 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
     templates = [t.get_fdata(dtype=np.float32) for t in template_imgs]
     mask = None
     if mask_file is not None:
-        mask = nib.load(mask_file).get_fdata(dtype=np.float32) != 0
+        mask = nib.load(mask_file).get_fdata(dtype=np.float32)
+        mask = (mask != 0) & np.isfinite(mask)
     if isinstance(affine, (str, os.PathLike)):
         affine = np.loadtxt(affine)
 
@@ -1131,7 +1139,7 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
         samp=samp, bias_model=bias_model, biasfwhm=biasfwhm, biasreg=biasreg,
         wp_reg=wp_reg, tol=tol, noise=noise, noise_seed=noise_seed,
         affine_weight=affine_weight, tpl_first=tpl_first, tpl_affine=tpl_affine,
-        est_noise=est_noise, box=box, ornlm=ornlm, ornlm_strength=ornlm_strength,
+        shoot_classes=shoot_classes, est_noise=est_noise, box=box, ornlm=ornlm, ornlm_strength=ornlm_strength,
         est_filtered=est_filtered, skullstripped=skullstripped,
         sanlm=sanlm, sanlm_strength=sanlm_strength, sanlm_rician=rician,
         mrf=mrf, cleanup=cleanup, pve=pve, pve_gm_tol=pve_gm_tol,

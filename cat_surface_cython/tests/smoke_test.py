@@ -1082,8 +1082,9 @@ def test_vol_unified_seg():
     check("the defaults are those of the library",
           d["ngaus"] == [1, 1, 2, 3, 4, 2] and d["bias_model"] == "spline" and
           d["affreg"] == "mni" and d["noise"] == 0.0 and d["pve"] is True and
-          d["sanlm"] is False and d["cleanup"] == 1 and d["pve_head"] is False and
-          d["pve_gm_tol"] == 0.35)
+          d["sanlm"] is False and d["cleanup"] == 3 and d["pve_head"] is False and
+          d["pve_gm_tol"] == 0.35 and d["shoot_classes"] == 0,
+          str({k: d.get(k) for k in ("cleanup", "shoot_classes")}))
     check("the affine registration is class-weighted on template 1, the grey "
           "matter level is voted, the image is denoised for the estimation "
           "and the segmentation, skull-stripping is detected, and the rest is "
@@ -1194,13 +1195,25 @@ def test_vol_unified_seg():
               res["params"]["pve_gm_spatial"]) <= res["params"]["pve_mean"][1] <=
           max(res["params"]["pve_gm_fit"], res["params"]["pve_gm_hist"],
               res["params"]["pve_gm_spatial"]))
-    res_f = cat_surf.vol_unified_seg(image, templates, mat, mat, ornlm=False,
+    # the cleanup level and the classes of the last shooting level act
+    res_1 = cat_surf.vol_unified_seg(image, templates, mat, mat, cleanup=1,
                                      prob=False, corrected=False, **kw)
-    check("the ORNLM filter runs by default and can be switched off",
-          res["params"]["ornlm"]["weight"] >= 0.0 and
-          res_f["params"]["ornlm"]["weight"] == 0.0 and
-          res_f["label"].shape == shape and np.isfinite(res_f["label"]).all(),
-          str(res["params"]["ornlm"]))
+    res_3 = cat_surf.vol_unified_seg(image, templates, mat, mat, cleanup=3,
+                                     prob=False, corrected=False, **kw)
+    check("cleanup level 3 is the default and differs from level 1",
+          np.array_equal(res_3["label"], res["label"]) and
+          not np.array_equal(res_1["label"], res["label"]))
+    res_m = cat_surf.vol_unified_seg(image, templates, mat, mat,
+                                     shoot_classes=2, prob=False,
+                                     corrected=False, **kw)
+    res_n = cat_surf.vol_unified_seg(image, templates, mat, mat,
+                                     shoot_classes=6, prob=False,
+                                     corrected=False, **kw)
+    check("the last shooting level matches every class by default, and "
+          "grey and white matter alone when asked to",
+          np.array_equal(res_n["label"], res["label"]) and
+          not np.array_equal(res_m["label"], res["label"]) and
+          np.isfinite(res_m["label"]).all())
     check("the phantom with its head is not taken for skull-stripped",
           res["params"]["skullstripped"] is False and
           res["params"]["head_coverage"] > 0.9,
@@ -1217,12 +1230,52 @@ def test_vol_unified_seg():
           (ps[..., :3].sum(-1)[inside] > 127).mean() > 0.99 and
           ps[..., :3].sum(-1)[(~inside) & (truth > 2)].max() == 0,
           f"coverage {res_s['params']['head_coverage']:.2f}")
+    # The filter finds no noise to estimate on the coarse phantom with its
+    # head and leaves it alone; on its brain alone it filters, so the
+    # options of the denoising are checked there.
+    kws = dict(kw, samp=float(abs(mat[0, 0])), prob=False, corrected=False)
+    pn = res_s["params"]
+    check("the ORNLM filter runs by default where it finds noise, and the "
+          "noise of the estimation follows it",
+          res["params"]["ornlm"]["weight"] == 0.0 and
+          res["params"]["est_noise_sd"] == 0.0 and
+          0.0 < pn["ornlm"]["weight"] <= 1.0 and pn["est_noise_sd"] > 0,
+          f"{pn['ornlm']}, noise {pn['est_noise_sd']:.2f}")
+    res_f = cat_surf.vol_unified_seg(stripped, templates, mat, mat,
+                                     ornlm=False, **kws)
+    check("without the filter there is neither",
+          res_f["params"]["ornlm"]["weight"] == 0.0 and
+          res_f["params"]["est_noise_sd"] == 0.0 and
+          not np.array_equal(res_f["label"], res_s["label"]) and
+          np.isfinite(res_f["label"]).all())
+    res_e = cat_surf.vol_unified_seg(stripped, templates, mat, mat,
+                                     est_filtered=False, **kws)
+    check("the parameters can come from the image as it came",
+          res_e["params"]["ornlm"]["weight"] == pn["ornlm"]["weight"] and
+          res_e["params"]["est_noise_sd"] == 0.0 and
+          not np.array_equal(res_e["label"], res_s["label"]))
+    res_h = cat_surf.vol_unified_seg(stripped, templates, mat, mat,
+                                     ornlm_strength=1.0, **kws)
+    check("the strength of the filter is passed on",
+          res_h["params"]["ornlm"]["weight"] > pn["ornlm"]["weight"] and
+          abs(res_h["params"]["ornlm"]["h"] - 2.0 * pn["ornlm"]["h"]) <
+          1e-6 * pn["ornlm"]["h"])
+    res_k = cat_surf.vol_unified_seg(stripped, templates, mat, mat,
+                                     skullstripped=0, **kws)
+    res_j = cat_surf.vol_unified_seg(stripped, templates, mat, mat,
+                                     skullstripped=1, **kws)
+    check("the skull-strip mode can be given instead of detected",
+          res_k["params"]["skullstripped"] is False and
+          res_j["params"]["skullstripped"] is True and
+          np.array_equal(res_j["label"], res_s["label"]) and
+          not np.array_equal(res_k["label"], res_s["label"]))
 
     for bad, why in ((dict(ngaus=[1, 1, 1]), "three Gaussian counts"),
                      (dict(tpl_affine=7), "an affine template beyond the series"),
                      (dict(skullstripped=2), "an unknown skull-strip mode"),
                      (dict(bias_model="poly"), "an unknown bias model"),
                      (dict(cleanup=4), "cleanup level 4"),
+                     (dict(shoot_classes=7), "seven classes for the shooting"),
                      (dict(affine_mode="fixed"), "a fixed matrix that is missing")):
         try:
             cat_surf.vol_unified_seg(image, templates, mat, mat, **dict(kw, **bad))
