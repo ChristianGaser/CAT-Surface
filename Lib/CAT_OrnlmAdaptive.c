@@ -38,6 +38,11 @@
 #define ORNLM_APPROX_MINSIZE 16 /* and its smallest size in voxels */
 #define ORNLM_HIST_BINS 64      /* bins of the log-intensity histogram */
 #define ORNLM_EPS 2.220446049250313e-16
+/* Fewest voxels of homogeneous tissue a noise estimate is taken from.
+ * cat_vol_ornlm.m takes any number; with 2 to 10 voxels (small or heavily
+ * masked volumes) the estimate was off by a factor of up to 100 and still
+ * set the strength of the filter. */
+#define ORNLM_MIN_NOISE_VOXELS 30
 
 /* k-th smallest value (0-based) by Hoare selection.  Reorders a so that no
    value before k is larger and none after it is smaller.  No NaN allowed. */
@@ -898,8 +903,9 @@ ornlm_field(const float *Y, const int dims[3], const double vx[3], float *Yw,
  * \param Y    (in)  image, zeros are missing values
  * \param Ym   (in)  image / local intensity field
  * \param dims (in)  dimensions
- * \param nvox (out) voxels the noise was estimated from
- * \return noise SD in the units of Y, NaN without such tissue
+ * \param nvox (out) voxels of that tissue
+ * \return noise SD in the units of Y, NaN with fewer than
+ *         ORNLM_MIN_NOISE_VOXELS voxels of such tissue
  */
 static double
 ornlm_noise_sd(const float *Y, const float *Ym, const int dims[3], int *nvox)
@@ -940,7 +946,7 @@ ornlm_noise_sd(const float *Y, const float *Ym, const int dims[3], int *nvox)
         if (Yh[i])
             Yg[nh++] = Y[i] - Ys[i];
     }
-    if (nh > 0)
+    if (nh >= ORNLM_MIN_NOISE_VOXELS)
     {
         med = ornlm_prctile(Yg, nh, 50.0);
         for (i = 0; i < nh; i++)
@@ -999,8 +1005,10 @@ void CAT_OrnlmAdaptiveOptionsInit(CAT_OrnlmAdaptiveOptions *opt)
  *
  * Zeros and non-finite values are missing values and come back unchanged; a
  * voxel the filter turns into 0 gets zero_step instead, so that a mask of
- * exact zeros neither grows nor shrinks.  Without homogeneous tissue the
- * noise cannot be estimated and the image is returned as it came.
+ * exact zeros neither grows nor shrinks.  Without homogeneous tissue
+ * (fewer than ORNLM_MIN_NOISE_VOXELS voxels of it) the noise cannot be
+ * estimated and the image is returned as it came.  The Rician correction is
+ * always on, so values below zero in filtered tissue can come out positive.
  *
  * The output is limited to the 0.01 and 99.99 percentiles of the input
  * (CAT_OrnlmAdaptiveOptions::clip), also when nothing is filtered.
@@ -1016,7 +1024,11 @@ void CAT_OrnlmAdaptiveOptionsInit(CAT_OrnlmAdaptiveOptions *opt)
  *                           CAT_OrnlmAdaptiveOptionsInit()
  * \param noise     (out)    what was estimated and used, or NULL
  * \return 0 on success, 1 for invalid arguments, 2 if the noise could not be
- *         estimated (the image is unchanged)
+ *         estimated (the image is unchanged): fewer than 30 voxels of
+ *         homogeneous tissue, as in an empty or constant image or a label map
+ *         of integers.  A label map with partial volumes is not such a case:
+ *         its white matter gives a tiny estimate, 0 is returned, nothing is
+ *         filtered, and the percentile limit cuts its largest values
  */
 int CAT_OrnlmAdaptive(float *ima, const int *dims, const double *voxelsize,
                       const CAT_OrnlmAdaptiveOptions *options, CAT_OrnlmNoise *noise)

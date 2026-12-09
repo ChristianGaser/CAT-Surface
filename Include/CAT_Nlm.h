@@ -56,6 +56,12 @@ void CAT_OrnlmOptionsInit(CAT_OrnlmOptions *opt);
  * filter the identity.  Values below zero inside a filtered block come out
  * positive: the correction is one for magnitude data.
  *
+ * With a patch radius of 0 or 1 a NaN or Inf voxel stays what it is and does
+ * not reach its neighbours.  With a larger one it does, as in CAT12: blocks
+ * are preselected by their 3x3x3 mean and variance, which do not see the
+ * outer ring of a larger patch, and a block with a non-finite voxel there
+ * comes out NaN (0 with a sigma).  A sigma map has to be finite as well.
+ *
  * \param ima     (in/out) image volume, filtered in place
  * \param dims    (in)     volume dimensions {cols, rows, slices}; one slice
  *                         is filtered as an image
@@ -81,9 +87,11 @@ typedef struct
                            use instead of the estimate, e.g. that of the
                            original image if this one was filtered before;
                            <= 0 (default): estimated */
-    double nsr_floor; /**< noise (NSR) the result keeps: the change is applied
-                           with the weight min(1, 2 strength (1 - nsr_floor /
-                           NSR)) (default 0.015) */
+    double nsr_floor; /**< noise (NSR) the result keeps: the change, raised
+                           to the power 1.05 in the units of the normalised
+                           image as cat_vol_ornlm.m does, is applied with the
+                           weight min(1, 2 strength (1 - nsr_floor / NSR))
+                           (default 0.015) */
     double zero_step; /**< value of a voxel the filter turns into 0; <= 0
                            (default): the float spacing at the maximum.  For
                            integer data pass the scaling slope */
@@ -135,6 +143,9 @@ void CAT_OrnlmAdaptiveOptionsInit(CAT_OrnlmAdaptiveOptions *opt);
  * Zeros and non-finite values are missing values and come back unchanged.
  * The output is limited to the 0.01 and 99.99 percentiles of the input, also
  * when the weight is 0 and nothing is filtered (clip = 0 switches that off).
+ * The Rician correction is always on, so values below zero in filtered
+ * tissue can come out positive (2.8% of them at strength 0.5 on a phantom
+ * with Gaussian noise).
  * The estimate needs homogeneous tissue that is brighter than the background:
  * where the background is noise at the level of the tissue (MP2RAGE uniform
  * images, quantitative maps that are not masked) it measures the background.
@@ -145,7 +156,11 @@ void CAT_OrnlmAdaptiveOptionsInit(CAT_OrnlmAdaptiveOptions *opt);
  * \param options   (in)     options, NULL for the defaults
  * \param noise     (out)    what was estimated and used, or NULL
  * \return 0 on success, 1 for invalid arguments, 2 if the noise could not be
- *         estimated (the image is unchanged)
+ *         estimated (the image is unchanged): fewer than 30 voxels of
+ *         homogeneous tissue, as in an empty or constant image or a label map
+ *         of integers.  A label map with partial volumes is not such a case:
+ *         its white matter gives a tiny estimate, 0 is returned, nothing is
+ *         filtered, and the percentile limit cuts its largest values
  */
 int CAT_OrnlmAdaptive(float *ima, const int *dims, const double *voxelsize,
                       const CAT_OrnlmAdaptiveOptions *options, CAT_OrnlmNoise *noise);
@@ -154,7 +169,9 @@ int CAT_OrnlmAdaptive(float *ima, const int *dims, const double *voxelsize,
  * \brief Classic optimized blockwise non-local means filter for 3D images.
  *
  * CAT_Ornlm() with CAT_OrnlmOptions::classic: the estimator from before the
- * Rician rework, bit for bit, for the callers that were tuned with it.  Its
+ * Rician rework, bit for bit for h > 0 (h <= 0 or NaN returns the input,
+ * where the former code filtered with h^2), for the callers that were tuned
+ * with it.  Its
  * float weights underflow at an h far below the patch distances, and its
  * estimate sqrt(max(0, m2 - 2 sigma^2)) sets low intensities and NaN to 0.
  *

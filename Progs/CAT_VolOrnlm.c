@@ -9,6 +9,7 @@
 #include <float.h>
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 #if !defined(_WIN32) && !defined(_WIN64)
 #include <libgen.h>
 #endif
@@ -21,7 +22,7 @@
 /* h of -classic without -h: what the program used before */
 #define H_DEFAULT 0.05
 
-double strength = 0.5;
+double strength = 0.5;   /* replaced by the library defaults in main() */
 double noise = 0.0;
 double nsr_floor = 0.015;
 double clip = 0.01;
@@ -59,7 +60,7 @@ static ArgvInfo argTable[] = {
          "With -h: h, sigma and the sigma map are in the intensity units of the image."},
 
     {"-nan", ARGV_STRING, (char *) 1, (char *) &nan_string,
-         "With -h: value for voxels that are NaN in the input (a number or nan)."},
+         "With -h: value for voxels that are NaN when the filter sees them (a number or nan); the NaN of a file are read as 0."},
 
     {"-classic", ARGV_CONSTANT, (char *) 1, (char *) &classic,
          "The estimator of earlier versions with a fixed h (default 0.05)."},
@@ -82,8 +83,9 @@ Usage: %s [options] <input.nii> [<output_denoised.nii>]\n\
     By default the strength follows the noise of the image, as in the CAT-SPM\n\
     segmentation of CAT12: the image is normalised by the local intensity of its\n\
     homogeneous tissues, the noise SD is estimated in the dominant one (white\n\
-    matter), and the filter runs with h = 2 * strength * NSR. Zeros and non-finite\n\
-    values are treated as missing and stay as they are.\n\
+    matter), and the filter runs with h = 2 * strength * NSR. Zeros are treated as\n\
+    missing and stay zero. NaN and Inf of a file are read as 0 (the NIfTI reader\n\
+    replaces them), so they come back as 0 in every mode.\n\
 \n\
 Options:\n\
     -strength <float>        Filter strength (default: 0.5, i.e. h = noise SD;\n\
@@ -107,8 +109,8 @@ Options:\n\
     -sigma-map <file>        Noise SD per voxel instead of one value.\n\
     -absolute                h, sigma and the sigma map are in intensity units of the\n\
                              image instead of fractions of its maximum.\n\
-    -nan <float>             Value for voxels that are NaN in the input (default:\n\
-                             they stay NaN, or become 0 with -classic).\n\
+    -nan <float>             Value for voxels that are NaN when the filter sees them.\n\
+                             Without effect on a file: its NaN are read as 0.\n\
     -classic                 The estimator of earlier versions: its weights underflow\n\
                              at small h and low intensities become 0. Its h defaults\n\
                              to 0.05 and its sigma to h, which is what the program\n\
@@ -130,9 +132,17 @@ int main(int argc, char *argv[])
     float *input, *sigma_map = NULL;
     double voxelsize[3], nan_value = 0.0;
     nifti_image *nii_ptr, *map_ptr;
+    CAT_OrnlmAdaptiveOptions defaults;
     int fixed, rc;
 
-    if (ParseArgv(&argc, argv, argTable, 0) ||(argc < 2)) {
+    /* the defaults of the adaptive filter are the library's */
+    CAT_OrnlmAdaptiveOptionsInit(&defaults);
+    strength = defaults.strength;
+    nsr_floor = defaults.nsr_floor;
+    clip = defaults.clip;
+
+    /* an input and at most one output: a third name is a mistake */
+    if (ParseArgv(&argc, argv, argTable, 0) || (argc < 2) || (argc > 3)) {
         usage(argv[0]);
         (void) fprintf(stderr, "     %s -help\n\n", argv[0]);
          exit(EXIT_FAILURE);
@@ -147,14 +157,52 @@ int main(int argc, char *argv[])
          exit(EXIT_FAILURE);
     }
 
+    /* ParseArgv() takes nan and inf for a number, and the library would
+       read most of them as "not given" */
+    if (!isfinite(strength) || strength < 0.0) {
+        fprintf(stderr, "-strength must be a number >= 0.\n");
+        return(EXIT_FAILURE);
+    }
+    if (!isfinite(noise) || noise < 0.0) {
+        fprintf(stderr, "-noise must be a noise-to-signal ratio > 0 (0: estimate it).\n");
+        return(EXIT_FAILURE);
+    }
+    if (!isfinite(nsr_floor) || nsr_floor < 0.0) {
+        fprintf(stderr, "-nsr-floor must be a number >= 0.\n");
+        return(EXIT_FAILURE);
+    }
+    if (!isfinite(clip) || clip < 0.0 || clip >= 50.0) {
+        fprintf(stderr, "-clip must be a percentile from 0 (no limit) to below 50.\n");
+        return(EXIT_FAILURE);
+    }
+    if (!isfinite(h_ornlm) || h_ornlm == 0.0) {
+        fprintf(stderr, "-h must be a number > 0.\n");
+        return(EXIT_FAILURE);
+    }
+    if (!isfinite(sigma_ornlm)) {
+        fprintf(stderr, "-sigma must be a number.\n");
+        return(EXIT_FAILURE);
+    }
+
     infile  = argv[1];
 
     /* if not defined use original name as basename for output */
+    if (strlen(infile) > sizeof(outfile) - 16 || (argc == 3 && strlen(argv[2]) >= sizeof(outfile))) {
+        fprintf(stderr, "File name too long.\n");
+        return(EXIT_FAILURE);
+    }
     if(argc == 3)
         (void) sprintf(outfile, "%s", argv[2]);
     else {
         #if !defined(_WIN32) && !defined(_WIN64)
-            (void) sprintf(outfile, "%s/ornlm_%s", dirname(infile), basename(infile));
+            /* dirname() and basename() may change the string they are given
+               (glibc's dirname() cuts it at the last slash), and infile is
+               still to be read */
+            char dir[1024], base[1024];
+
+            (void) strcpy(dir, infile);
+            (void) strcpy(base, infile);
+            (void) sprintf(outfile, "%s/ornlm_%s", dirname(dir), basename(base));
         #else
             usage(argv[0]);
             return( 1 );

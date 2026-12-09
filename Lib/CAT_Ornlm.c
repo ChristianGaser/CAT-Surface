@@ -1211,6 +1211,12 @@ void CAT_OrnlmOptionsInit(CAT_OrnlmOptions *opt)
  * sigma, see CAT_OrnlmOptions.  The result does not depend on the number of
  * threads.
  *
+ * With f <= 1 a NaN or Inf voxel stays what it is and does not reach its
+ * neighbours.  With f >= 2 it does, as in CAT12: the preselection of the
+ * blocks tests their 3x3x3 mean and variance only, so a block with a
+ * non-finite voxel in the outer ring of its patch comes out NaN (0 with a
+ * sigma).  A sigma map has to be finite as well.
+ *
  * With CAT_OrnlmOptions::classic the former code runs instead (ornlm_classic());
  * ornlm() calls it and returns what it always did.  It takes no sigma map.
  *
@@ -1400,8 +1406,9 @@ int CAT_Ornlm(float *ima, const int *dims, int v, int f, float h,
  * exp(-d / h^2), which underflow to 0 and filter almost nothing at an h far
  * below the patch distances, and the estimate sqrt(max(0, m2 - 2 sigma^2)),
  * which sets low intensities and NaN to 0 and loses the sign.  The image is
- * scaled to a maximum of 1 for filtering.  The result is the same bit for bit
- * as before the estimator was reworked.
+ * scaled to a maximum of 1 for filtering.  For h > 0 the result is the same
+ * bit for bit as before the estimator was reworked; h <= 0 or NaN returns
+ * the input, where the former code filtered with h^2.
  *
  * \param ima   (in/out) input image volume, filtered in-place
  * \param v     (in)  search window half-size
