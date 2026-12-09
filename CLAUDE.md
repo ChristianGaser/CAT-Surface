@@ -1813,7 +1813,7 @@ Measured and not done:
 `clean_gwc` of `spm_preproc_write8.m`, after the MRF: a mask grown from white matter by two
 erosions and conditional dilations through GM+WM, then through CSF, each step thresholding,
 multiplying with the posteriors and smoothing with a 3x3x3 kernel; GM/WM outside the first mask
-and CSF outside the second are removed. Level 1 (the default, as in SPM) dilates through > 0.15,
+and CSF outside the second are removed. Level 1 (as in SPM) dilates through > 0.15,
 level 2 through > 0.2. With SPM's step counts the masks equal those of `clean_gwc` in MATLAB
 voxel for voxel (IXI and HR075); the class maps differ by rounding, and where every brain class
 was removed SPM can leave a voxel with no class at all -- those become soft tissue here (+1e-4, as
@@ -1860,6 +1860,27 @@ Measured and not done: growing a second mask on from SPM's through the GM+WM fra
 so that cortex the posteriors miss stays within reach. On HR075 it leaked through the CSF into the
 rim and kept half of it (13.7 ml beyond 1.1 mm).
 
+**Level 3 is the default** (since 2026-12-09, on request): a light `clean_gwc` followed by
+CAT-SPM's `cleanup_brain`, which moves three shares between classes: thin GM/WM outside the
+large component of certain brain (meninges, vessels, bridges into the skull) to CSF, brain that
+a 2.9 mm opening removes or that lies apart from the main body (eye balls) to bone, and thin bone
+inside the brain to CSF. On the six HR075 truth phantoms
+against level 1 (mean; better in 6 of 6):
+
+| | label RMSE | ... inside the brain | Dice CSF / GM / WM | CSF ml (truth 363) |
+| --- | --- | --- | --- | --- |
+| level 1 | 0.2556 | 0.2097 | 0.873 / 0.935 / 0.948 | 336 |
+| level 3 | 0.2452 | 0.2105 | 0.883 / 0.936 / 0.948 | 330 |
+
+The gain lies outside the brain: inside it level 3 is slightly worse and takes CSF further from
+the truth. On the problem images it changed nothing (0.000). An audit found three errors in it,
+fixed before these numbers: it moved bone to CSF outside a skull-stripped brain, where there is
+no brain (`test_skullstripped` failed); bone that became CSF was given the pure tissue nearest in
+intensity instead of pure CSF; and with `mrf`, `pve_head` and level 3 the head pass applied the
+cleanup a second time. `clean_brain()` is **not a faithful port** of CAT's: it dilates with
+6-neighbour steps where CAT uses a Euclidean distance (`'dd'`), opens with libCAT's `dist_open`
+where CAT uses `'do'`, and holds the shares in 8 bits; no reference test against MATLAB exists.
+
 ### Partial volumes of the head (`pve_head`, off by default)
 
 The fractions output holds all six classes: the brain posterior times the brain fractions, and the
@@ -1904,7 +1925,8 @@ outline of the data. The cleanup still runs and can take an island out of the br
 the affine registration have bone or soft tissue, does the image hold data? On 40 images the six
 stripped ones (four Rusak phantoms, INDI, ADNI_067) hold data in 7-24% of these voxels and the
 other 34 in 91-100%, among them heads on a background of zeros (OASIS1: 96%, Wayne: 98%) and
-defaced ones. Below 50% the image is stripped, above 90% it is not (`params["head_coverage"]`).
+defaced ones. Below 50% the image is stripped (`params["head_coverage"]`), and that is decided
+on the first registration alone.
 
 **A brain alone is registered a second time**, because nothing in the first registration tells
 its size. On the stripped test phantoms it ends at a zoom of 1.29 (unweighted) and 1.43
@@ -1919,13 +1941,38 @@ class weights the voxels without data, which fix the size, count least (1.27 whe
 right). With all three the zoom is 1.09 and the Dice 0.97 / 0.96 / 0.99. **That registration
 must not decide by itself**: it puts whatever holds data on the brain, so a head on a background
 of zeros comes out as "stripped" under it (OASIS1: coverage 0.19, the whole head as brain, TIV
-3346 ml). It is therefore run only for an image the first registration already calls stripped,
-or one whose coverage lies between 50% and 90% and that holds no more than 2.6 l of data (the
-stripped ones hold 1.4-2.2 l, heads from 3.35 l up), and it is kept only if its own coverage is
-below 50%. On the six real stripped images both registrations give the same segmentation
-(phantom 06: CSF 0.966 / 0.965). The affine search also failed outright on a small brain alone:
-it samples every 8 mm and needs 1000 voxels with data; it now samples twice as densely until it
-has them.
+3346 ml). It is therefore run only for an image the first registration already calls stripped
+(or with `skullstripped` 1), and it is kept only if its own coverage is below 50%.
+
+**It used to be asked for images in between as well**, those with a coverage of 50-90% and no
+more than 2.6 l of data, and that misfired on heads whose face and neck had been cut away. Nine
+control images, each as a brain masked by CAT's brain mask as it is and dilated by 2 and 5 mm,
+and as a head on zeros, with the face cut away, with nothing left 10 mm below and 10 mm above the
+bottom of the brain, and the last with voxels 7% too small (63 images, fast affine settings):
+
+| | first registration | brain alone, forced |
+| --- | --- | --- |
+| brains alone (27) | coverage 0.02-0.39 | 0.03-0.08 |
+| heads on zeros (36) | 0.54-1.00 | 0.13-0.21 where it misfired |
+
+The old rule called 13 of the 24 cropped heads stripped, with a brain of 2.0-2.6 l; the second
+registration cannot say no to them, and no stricter threshold on it would: the cropped heads of
+the test phantom reach 0.05-0.10 under it, where the stripped phantom has 0.06-0.08. Deciding on
+the first registration classifies all 63 correctly, and the eight defaced and cropped OASIS1
+heads of an audit as well (coverage 0.63-0.86; four of them came out stripped before, with a TIV
+of 2244-2561 ml instead of 938-1311 ml). `test_cropped_head` keeps one such head. The margin is
+the weakness: the brains dilated by 5 mm reach 0.39, the cropped heads go down to 0.54, and a
+stripped image whose first registration slips by as much as the unweighted one did on the test
+phantoms (coverage 37-69%) is segmented as a head, and the segmentation fails as described
+above. Of the stripped brains measured only synthetic ones slip that far: the sphere of the
+binding's smoke test reaches 0.62 under the default registration, so the smoke test gives the
+mode and checks the detection on a fixed affine. Neither case can be told from the other with
+what was measured -- the second registration accepts both -- so the rule follows the real
+images: none of 33 stripped brains slipped, while 17 of 32 cropped or defaced heads were
+misdetected, among them heads of child size. On the six real stripped images both registrations
+give the same segmentation (phantom 06: CSF 0.966 / 0.965). The affine search also failed
+outright on a small brain alone: it samples every 8 mm and needs 1000 voxels with data; it now
+samples twice as densely until it has them.
 
 Previous default -> now (the four phantoms against their truth, INDI against expert labels,
 ADNI_067 against CAT's `p0`):
@@ -1976,17 +2023,52 @@ is worse than without it (Aarhus: GM+WM 0.925 -> 0.919; 0.913 with the filter an
 `-no-ornlm` is the setting for R1 and MP2RAGE images. The filter adds 1.6 s at 1 mm (IXI: 17.5
 -> 18.9 s) and 4.5 s at 0.75 mm (HR075: 16.6 -> 21.1 s), six threads.
 
+### Merged classes on the last shooting level (`shoot_classes`, off by default)
+
+`shoot_classes` 2 lets the last level of the shooting, the one on the sharpest template, match
+grey and white matter each by itself and everything else as one class -- what `CAT_VolShoot`
+matches with its two tissue maps; 3 adds CSF, with the head as one class. The boundaries between
+merged classes then exert no force. 0 (the default) keeps all six classes, as on the levels
+before. Scored with T1Prep's Mindboggle-101 protocol (20 subjects, DKT31 labels carried through
+the `y` of `CAT_VolUnifiedSeg`, `-cleanup 1`; subject bootstrap):
+
+| shooting | LOO | pairs | iterations | TIV / CSF (ml) |
+| --- | --- | --- | --- | --- |
+| all six classes, `regstr` 0.5 (the default) | 0.7275 | 0.6058 | 22 | 1445 / 307 |
+| GM, WM against the rest (2) | 0.7392 | 0.6221 | 26 | 1390 / 282 |
+| GM, WM, CSF against the head (3) | 0.7395 | 0.6220 | 26 | 1451 / 316 |
+| all six, `regstr` 0.75 | 0.7277 | 0.6064 | | |
+| all six, `regstr` 0.9 | 0.7357 | 0.6168 | | |
+| all six, `regstr` 1 | 0.7459 | 0.6313 | 56 | 1445 / 316 |
+| GM, WM, CSF against the head, `regstr` 1 | 0.7469 | 0.6325 | 57 | 1451 / 320 |
+
+Merging gains +0.012 LOO at the default schedule (3 against 0: [+0.011, +0.013], 20 of 20
+subjects), but **almost all of that is the early level switch**, not the classes. CAT's switch
+(`ll1th = 0.0010 + 0.10 (1 - regstr)`) leaves a level once the matching term improves by less
+than the threshold, and the term of six classes reaches it sooner (22 iterations against 26).
+With every scheduled iteration (`regstr` 1) all six classes gain +0.018 [+0.016, +0.021], and
+merging then adds only +0.001 [+0.000, +0.002]. The level-switch threshold is a step, not a
+slope: 0.75 changes nothing (+0.0003), 0.9 gives +0.008, 1 gives +0.018.
+
+Merging costs the segmentation. On the six HR075 truth phantoms the label RMSE is 0.256 with
+all classes, 0.260 with 3 (worse on 6 of 6) and 0.277 with 2, which takes the CSF from 336 ml to
+295 ml (truth 363). Through T1Prep's two-pass path, 3 was worse on the phantom (0.196 against
+0.183), IXI (0.254 against 0.245) and ADNI_005 (0.227 against 0.215). So it stays an option: the
+lever for the deformation is `regstr`, at roughly twice the shooting time (iterations 22 -> 56),
+and that has not been changed either. T1Prep does not use this `y`; it shoots its own GM and WM
+maps with `CAT_VolShoot`.
+
 ### CAT-SPM's strategies, measured here and not adopted
 
 Each on top of template 1 for the affine registration (problem images: 0.835) or of the default
 without the vote (0.843 with class weights, `wp_reg` 0.1: 0.851), so the differences count, not
-the levels. All are options and off. (The ORNLM filter and the noise of the estimation were in
+the levels. All are options and off but `cleanup` 3, the default since. (The ORNLM filter and the noise of the estimation were in
 this table, measured one at a time; together they are the default, see above.)
 
 | option | problem images | what moved |
 | --- | --- | --- |
 | `box` 0 (estimation inside the template box) | +0.002 | HBN-RU +0.036, NIH +0.012; the three PIN images -0.005 to -0.008 |
-| `cleanup` 3 (`cleanup_brain` after `clean_gwc`) | 0.000 | |
+| `cleanup` 3 (`cleanup_brain` after `clean_gwc`) | 0.000 | the default now, for the truth phantoms; see *Cleanup* |
 | `mrf` 1 | 0.000 | the label map comes from the partial volume model, which the MRF of the class maps does not reach |
 | `pve_mrf` -1 (MRF inside the partial volume model, weight from the noise) | +0.001 without, -0.001 with `ornlm` | |
 
