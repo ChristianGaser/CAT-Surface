@@ -2116,8 +2116,8 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         Basis functions of the bias field: cubic B-splines, or SPM's
         discrete cosine transform.
     biasfwhm, biasreg : float, optional
-        Smoothness (FWHM in mm; 0: no bias correction) and regularisation of
-        the bias field.
+        Smoothness (FWHM in mm; 0: no bias correction; a value below twice
+        ``samp`` is refused) and regularisation of the bias field.
     wp_reg : float, optional
         Holds the class weights near 1/6, as a multiple of the prior mass of
         a class.  0 estimates them freely as SPM does; large values fix them.
@@ -2179,13 +2179,15 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         data that the brain encloses, or that ``mask`` took out, keep their
         prior.  -1 (default) decides from the image: it is stripped if
         fewer than half of the voxels where the registered templates have
-        bone or soft tissue hold data (``params["head_coverage"]``), and not
-        if more than 90% do.  An image that is stripped, or one in between
-        that holds no more than 2.6 l of data, is registered a second time
-        as a brain alone -- the voxels without data as an intensity of their
-        own.  If fewer than half of those voxels hold data under that
-        registration too, it is kept, and an image in between then counts as
-        stripped.  0: never, 1: always.
+        bone or soft tissue hold data (``params["head_coverage"]``, from
+        the first affine registration).  A stripped image is then registered
+        a second time as a brain alone -- the voxels without data as an
+        intensity of their own -- and that registration is kept if fewer
+        than half of those voxels hold data under it too.  It does not
+        decide whether the image is stripped: it would put a head on a
+        background of zeros, cropped below the cerebellum, on the brain.
+        0: never, 1: always (``head_coverage`` is then that of the second
+        registration).
     sanlm, sanlm_strength, sanlm_rician : optional
         Segment the image denoised with the SANLM filter (its strength, and
         the Rician noise model).  The parameters are still estimated from the

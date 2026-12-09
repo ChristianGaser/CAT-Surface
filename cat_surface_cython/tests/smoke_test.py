@@ -1148,6 +1148,7 @@ def test_vol_unified_seg():
     pt = res_t["params"]
     check("pure grey matter is estimated from where it lies too, and agrees",
           pt["pve_gm_volume_ml"] >= 10 and not pt["pve_gm_corrected"] and
+          not pt["pve_gm_voted"] and pt["pve_gm_hist"] == 0.0 and
           pt["pve_gm_fit"] == pt["pve_mean"][1] and
           abs(pt["pve_gm_spatial"] - pt["pve_gm_fit"]) <
           0.1 * (pt["pve_mean"][2] - pt["pve_mean"][0]),
@@ -1219,17 +1220,28 @@ def test_vol_unified_seg():
           res["params"]["head_coverage"] > 0.9,
           f"coverage {res['params']['head_coverage']:.2f}")
     stripped = np.where(truth <= 2, image, 0).astype(np.float32)
+    # Nothing in this sphere of a brain tells its size, so the registration
+    # blows it up over the head of the templates (coverage 0.62) and the
+    # detection, which decides on that registration, cannot see it: the mode
+    # is given here, and the detection checked where the affine is fixed.
     res_s = cat_surf.vol_unified_seg(stripped, templates, mat, mat, prob=True,
-                                     corrected=False,
+                                     corrected=False, skullstripped=1,
                                      **dict(kw, samp=float(abs(mat[0, 0]))))
     ps = res_s["prob"].astype(int)
     inside = stripped != 0
-    check("a skull-stripped phantom is recognised: brain where it holds data, "
-          "none outside",
+    check("a skull-stripped phantom is segmented as one: brain where it holds "
+          "data, none outside",
           res_s["params"]["skullstripped"] is True and
           (ps[..., :3].sum(-1)[inside] > 127).mean() > 0.99 and
-          ps[..., :3].sum(-1)[(~inside) & (truth > 2)].max() == 0,
-          f"coverage {res_s['params']['head_coverage']:.2f}")
+          ps[..., :3].sum(-1)[(~inside) & (truth > 2)].max() == 0)
+    res_d = cat_surf.vol_unified_seg(stripped, templates, mat, mat,
+                                     affine=np.eye(4), affine_mode="fixed",
+                                     prob=False, corrected=False,
+                                     **dict(kw, samp=float(abs(mat[0, 0]))))
+    check("registered where it belongs, it is recognised",
+          res_d["params"]["skullstripped"] is True and
+          0.0 <= res_d["params"]["head_coverage"] < 0.5,
+          f"coverage {res_d['params']['head_coverage']:.2f}")
     # The filter finds no noise to estimate on the coarse phantom with its
     # head and leaves it alone; on its brain alone it filters, so the
     # options of the denoising are checked there.
@@ -1264,7 +1276,7 @@ def test_vol_unified_seg():
                                      skullstripped=0, **kws)
     res_j = cat_surf.vol_unified_seg(stripped, templates, mat, mat,
                                      skullstripped=1, **kws)
-    check("the skull-strip mode can be given instead of detected",
+    check("the skull-strip mode can be switched off",
           res_k["params"]["skullstripped"] is False and
           res_j["params"]["skullstripped"] is True and
           np.array_equal(res_j["label"], res_s["label"]) and
@@ -1275,6 +1287,7 @@ def test_vol_unified_seg():
                      (dict(skullstripped=2), "an unknown skull-strip mode"),
                      (dict(bias_model="poly"), "an unknown bias model"),
                      (dict(cleanup=4), "cleanup level 4"),
+                     (dict(biasfwhm=1.0), "a bias field finer than the sampling"),
                      (dict(shoot_classes=7), "seven classes for the shooting"),
                      (dict(affine_mode="fixed"), "a fixed matrix that is missing")):
         try:
