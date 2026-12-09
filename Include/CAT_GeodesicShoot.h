@@ -176,6 +176,20 @@ typedef struct
  * q_k = w_k mu_k(x) f_k(y(x)) / sum_j w_j mu_j(x) f_j(y(x)), and the
  * Gauss-Newton step is that of the multinomial matching with q in place of
  * the pulled tissue maps: an EM step for the deformation.
+ *
+ * With \p merge_from the last classes are matched as one from the level
+ * \p merge_level on: the prior and the posterior of that class are the sums
+ * of theirs, and the derivative of its log template is the prior-weighted
+ * mean of theirs.  The matching term keeps its value, but the boundaries of
+ * the merged classes with each other no longer exert a force.  With GM and
+ * WM as the first two classes and merge_from 2 that is what CAT_VolShoot()
+ * matches: two tissue maps and their background.
+ *
+ * Merging on a later level does not freeze what the levels before aligned.
+ * Where only merged classes meet there is no data term left, so the
+ * regulariser alone acts there and the deformation relaxes towards the
+ * smooth continuation of the part that is still matched (a boundary of two
+ * merged classes moved back by 1.6 voxels in tests/test_volshoot.c).
  */
 typedef struct
 {
@@ -184,6 +198,11 @@ typedef struct
     void *ctx;  /**< handed to update() */
     /** \return 0, or non-zero to stop the registration with that code */
     int (*update)(void *ctx, const CAT_VolShootLevel *lv, float *f, double *logw);
+    int merge_from;  /**< > 0: the classes from this index on are matched as
+                          one class on the levels from merge_level on; 0, or
+                          fewer than two classes from it on: every class by
+                          itself on every level */
+    int merge_level; /**< first level, 0-based, with the merged classes */
 } CAT_VolShootModel;
 
 /**

@@ -1088,6 +1088,7 @@ typedef struct
     const float *dt;
     float *b, *A;
     double *ll_slice;
+    int merge;            /* > 0: the classes from this one on count as one */
 } model_ctx;
 
 /* The Gauss-Newton system of a data model (CAT_VolShootModel).  At template
@@ -1097,7 +1098,13 @@ typedef struct
  * dt (q - mu), that of the multinomial term with q for the tissue maps, and
  * the Hessian is the multinomial one, dt (diag(mu) - mu mu'), which bounds
  * the Hessian of -log s from above: a step of the EM algorithm.  It is
- * accumulated as dt (sum mu_k D_k D_k' - m m'), m = sum mu_k D_k. */
+ * accumulated as dt (sum mu_k D_k D_k' - m m'), m = sum mu_k D_k.
+ *
+ * With merged classes (CAT_VolShootModel.merge_from) the classes from
+ * c->merge on are one class o of that multinomial: mu_o and q_o are the sums
+ * over them and D_o = sum mu_k D_k / mu_o, the derivative of
+ * log sum exp(log template + log weights).  s, and with it the matching
+ * term, is the same; what goes is the force between the merged classes. */
 static void
 model_range(void *p, int z0, int z1)
 {
@@ -1105,6 +1112,7 @@ model_range(void *p, int z0, int z1)
     const TplDeriv *T = c->T;
     size_t n = T->n, nxy = (size_t)T->d[0] * T->d[1];
     int z, k, ng = T->ng;
+    int nk = (c->merge > 0 && c->merge < ng - 1) ? c->merge : ng;
 
     for (z = z0; z < z1; z++)
     {
@@ -1144,7 +1152,7 @@ model_range(void *p, int z0, int z1)
                 for (k = 0; k < ng; k++) q[k] /= s;
                 ll -= dti * log(s);
             }
-            for (k = 0; k < ng; k++)
+            for (k = 0; k < nk; k++)
             {
                 const float *Dk = T->D + 3 * k * n;
                 double d0 = Dk[i], d1 = Dk[n + i], d2 = Dk[2 * n + i];
@@ -1161,6 +1169,37 @@ model_range(void *p, int z0, int z1)
                 a01 += mu[k] * d0 * d1;
                 a02 += mu[k] * d0 * d2;
                 a12 += mu[k] * d1 * d2;
+            }
+            if (nk < ng)
+            {
+                /* the merged classes as one */
+                double mo = 0.0, qo = 0.0, e0 = 0.0, e1 = 0.0, e2 = 0.0;
+                for (k = nk; k < ng; k++)
+                {
+                    const float *Dk = T->D + 3 * k * n;
+                    mo += mu[k];
+                    qo += q[k];
+                    e0 += mu[k] * Dk[i];
+                    e1 += mu[k] * Dk[n + i];
+                    e2 += mu[k] * Dk[2 * n + i];
+                }
+                if (mo > 0)
+                {
+                    double d0 = e0 / mo, d1 = e1 / mo, d2 = e2 / mo;
+                    double w = qo - mo;
+                    b0 += w * d0;
+                    b1 += w * d1;
+                    b2 += w * d2;
+                    m0 += e0;
+                    m1 += e1;
+                    m2 += e2;
+                    a00 += e0 * d0;
+                    a11 += e1 * d1;
+                    a22 += e2 * d2;
+                    a01 += e0 * d1;
+                    a02 += e0 * d2;
+                    a12 += e1 * d2;
+                }
             }
             c->b[i] = (float)(dti * b0);
             c->b[n + i] = (float)(dti * b1);
@@ -1416,7 +1455,8 @@ static int
 shoot_update(Shoot *S, const TplDeriv *T, const float *f, float *u,
              const float *y, const float *dt, const double prm[8],
              double scale, double *ll1, double *ll2, float *work,
-             Intensity *I, const CAT_VolShootIntensity *ich, const double *logw)
+             Intensity *I, const CAT_VolShootIntensity *ich, const double *logw,
+             int merge)
 {
     size_t n = T->n, i;
     float *f1 = work;                 /* ng*n */
@@ -1451,6 +1491,7 @@ shoot_update(Shoot *S, const TplDeriv *T, const float *f, float *u,
         mc.b = b;
         mc.A = A;
         mc.ll_slice = lls;
+        mc.merge = merge;
         parallel_for(T->d[2], S->nthreads, model_range, &mc);
     }
     else
@@ -2415,7 +2456,8 @@ shoot_run(const float *const cls[], int n_cls, const int dims[3],
         llo[0] = ll[0];
         llo[1] = ll[1];
         ret = shoot_update(&S, &T, f, u, y, dt, prm, scale, &ll[0], &ll[1], work, &I, ich,
-                           model ? logw : NULL);
+                           model ? logw : NULL,
+                           (model && ti >= model->merge_level) ? model->merge_from : 0);
         if (ret) goto done;
         ret = shoot3d(&S, L[ti].rd, u, prm, int_N, y, J);
         if (ret) goto done;
