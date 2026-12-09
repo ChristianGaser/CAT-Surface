@@ -1182,6 +1182,37 @@ test_invalid(void)
     MU_ASSERT("a fixed affine matrix must be given",
               CAT_UnifiedSeg(img, dims, M, t, tdims, Mt, NULL, NULL, &o, prob, NULL, NULL, NULL, NULL,
                              NULL, NULL, NULL, NULL) == 1);
+    o.affine_mode = 7;
+    MU_ASSERT("an unknown affine mode is refused",
+              CAT_UnifiedSeg(img, dims, M, t, tdims, Mt, NULL, NULL, &o, prob, NULL, NULL, NULL, NULL,
+                             NULL, NULL, NULL, NULL) == 1);
+    phantom_options(&o);
+    o.biasfwhm = 1e-9;
+    MU_ASSERT("a bias field finer than the sampling is refused",
+              CAT_UnifiedSeg(img, dims, M, t, tdims, Mt, NULL, NULL, &o, prob, NULL, NULL, NULL, NULL,
+                             NULL, NULL, NULL, NULL) == 1);
+    phantom_options(&o);
+    o.affreg = 99;
+    MU_ASSERT("an unknown regularisation of the affine is refused",
+              CAT_UnifiedSeg(img, dims, M, t, tdims, Mt, NULL, NULL, &o, prob, NULL, NULL, NULL, NULL,
+                             NULL, NULL, NULL, NULL) == 1);
+    phantom_options(&o);
+    M[5] = 0.0; /* the second axis has no length */
+    MU_ASSERT("an image matrix without an axis is refused",
+              CAT_UnifiedSeg(img, dims, M, t, tdims, Mt, NULL, NULL, &o, prob, NULL, NULL, NULL, NULL,
+                             NULL, NULL, NULL, NULL) == 1);
+    M[5] = M[0];
+    M[4] = M[0];
+    M[0] = 0.0; /* axes of length, but the same direction twice */
+    MU_ASSERT("a singular image matrix is refused",
+              CAT_UnifiedSeg(img, dims, M, t, tdims, Mt, NULL, NULL, &o, prob, NULL, NULL, NULL, NULL,
+                             NULL, NULL, NULL, NULL) == 1);
+    grid_matrix(IX, IY, IZ, IVOX, M);
+    M[3] = NAN;
+    MU_ASSERT("an image matrix that is no number is refused",
+              CAT_UnifiedSeg(img, dims, M, t, tdims, Mt, NULL, NULL, &o, prob, NULL, NULL, NULL, NULL,
+                             NULL, NULL, NULL, NULL) == 1);
+    grid_matrix(IX, IY, IZ, IVOX, M);
 
     free(img);
     free(prob);
@@ -1573,6 +1604,56 @@ test_shoot_classes(void)
     free_templates(tpl);
 }
 
+/* A head on a background of zeros, cut off just below the brain, holds data
+ * in fewer of the voxels where the templates have bone or soft tissue than a
+ * whole head, but in far more than a brain alone.  It is not stripped.  The
+ * registration as a brain alone must not be asked: it puts whatever holds data
+ * on the brain, and under it this head looks as empty as a stripped image --
+ * the misfire of the rule that asked it for every image in between. */
+static void
+test_cropped_head(void)
+{
+    float **tpl = make_templates();
+    float *img = (float *)malloc(sizeof(float) * NI);
+    float *head = (float *)malloc(sizeof(float) * NI);
+    unsigned char *p0 = (unsigned char *)malloc(NCLS * NI);
+    unsigned char *truth = (unsigned char *)malloc(NI);
+    CAT_UnifiedSegOpts o;
+    CAT_UnifiedSegResult r0, r1;
+    size_t v, nxy = (size_t)IX * IY;
+    int kmin = IZ, ret0, ret1;
+
+    make_image(img, truth, 2.0, 1);
+    for (v = 0; v < NI; v++)
+        if (truth[v] <= 2 && (int)(v / nxy) < kmin) kmin = (int)(v / nxy);
+    /* no air, and nothing below 4 voxels (14 mm) above the bottom of the brain */
+    for (v = 0; v < NI; v++)
+        head[v] = (truth[v] == 5 || (int)(v / nxy) < kmin + 4) ? 0.0f : img[v];
+
+    phantom_options(&o);
+    o.samp = IVOX;
+    ret0 = run(head, tpl, &o, p0, NULL, NULL, &r0);
+    o.skullstripped = 1;
+    ret1 = run(head, tpl, &o, p0, NULL, NULL, &r1);
+    MU_ASSERT("the cropped head is segmented", ret0 == 0 && ret1 == 0);
+    if (!ret0 && !ret1)
+    {
+        MU_ASSERT("it lies between a head and a brain alone",
+                  r0.head_coverage > 0.5 && r0.head_coverage < 0.9);
+        MU_ASSERT("the registration as a brain alone would take it for one", r1.head_coverage < 0.5);
+        MU_ASSERT("it is not taken for skull-stripped", r0.skullstripped == 0);
+        MU_ASSERT("and registered as a head", fabs(affine_zoom(r0.affine) - 1.1) < 0.06);
+    }
+    CAT_UnifiedSegResultFree(&r0);
+    CAT_UnifiedSegResultFree(&r1);
+
+    free(img);
+    free(head);
+    free(p0);
+    free(truth);
+    free_templates(tpl);
+}
+
 /* A skull-stripped image is recognised, and segmented with the brain classes
  * alone where it holds data and with none outside; voxels without data that
  * the brain encloses keep their prior.  An image with its head is not taken
@@ -1769,6 +1850,7 @@ int main(void)
     MU_RUN_TEST(test_pve_mrf);
     MU_RUN_TEST(test_gm_vote);
     MU_RUN_TEST(test_skullstripped);
+    MU_RUN_TEST(test_cropped_head);
     MU_RUN_TEST(test_shoot_classes);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
