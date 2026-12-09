@@ -653,6 +653,41 @@ static void test_adaptive_without_tissue(void)
     free(ref);
 }
 
+/* A noise estimate needs enough voxels of homogeneous tissue.  A cube of 9
+ * voxels leaves 19 of them after the erosions, from which cat_vol_ornlm.m
+ * would still set the strength of the filter; 12 voxels leave 208. */
+static void test_adaptive_few_voxels(void)
+{
+    const int d[3] = {40, 40, 40};
+    const int n = d[0] * d[1] * d[2];
+    int size;
+
+    for (size = 9; size <= 12; size += 3)
+    {
+        float *img = (float *)calloc((size_t)n, sizeof(float));
+        float *ref;
+        CAT_OrnlmNoise est;
+        int lo = 20 - size / 2, x, y, z, rc;
+
+        rng_state = 7u;
+        for (z = lo; z < lo + size; z++)
+            for (y = lo; y < lo + size; y++)
+                for (x = lo; x < lo + size; x++)
+                    img[(z * d[1] + y) * d[0] + x] = (float)(100.0 + 4.0 * nrand());
+        ref = copy_of(img, n);
+        rc = CAT_OrnlmAdaptive(img, d, NULL, NULL, &est);
+        if (size == 9)
+            MU_ASSERT("a handful of tissue voxels is no noise estimate, and the image is left alone",
+                      rc == 2 && est.nvox > 0 && est.nvox < 30 && isnan(est.nsr) &&
+                      memcmp(img, ref, sizeof(float) * (size_t)n) == 0);
+        else
+            MU_ASSERT("a few hundred are, within a quarter of the true noise",
+                      rc == 0 && est.nvox > 100 && fabs(est.nsr / 0.04 - 1.0) < 0.25 && est.blend > 0.0);
+        free(img);
+        free(ref);
+    }
+}
+
 int main(void)
 {
     MU_RUN_TEST(test_classic_reference);
@@ -669,6 +704,7 @@ int main(void)
     MU_RUN_TEST(test_adaptive);
     MU_RUN_TEST(test_adaptive_clip);
     MU_RUN_TEST(test_adaptive_without_tissue);
+    MU_RUN_TEST(test_adaptive_few_voxels);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
 }

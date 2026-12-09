@@ -504,6 +504,183 @@ test_label(void)
 }
 
 /* Invalid input is refused, not crashed on. */
+/* ------------------------------------------------------------------ */
+/* A data model with merged classes (CAT_VolShootModel.merge_from)     */
+/* ------------------------------------------------------------------ */
+
+#define NC4 4
+
+/** \brief GM, WM and two classes around the brain that meet at the radius rout (mm). */
+static void
+phantom4(double x, double y, double z, double rout, double p[NC4])
+{
+    double r = 25.0 * sqrt((x * x) / (25.0 * 25.0) + (y * y) / (31.0 * 31.0) + (z * z) / (25.0 * 25.0));
+    double g, w, rest, po = inside(r - rout, 0.8);
+
+    phantom(x, y, z, 0.0, &g, &w);
+    rest = 1.0 - g - w;
+    if (rest < 0.0) rest = 0.0;
+    p[0] = g;
+    p[1] = w;
+    p[2] = rest * po;
+    p[3] = rest * (1.0 - po);
+}
+
+typedef struct
+{
+    double amp;  /* displacement of the subject, mm */
+    double rout; /* where its two outer classes meet, mm */
+} Subject4;
+
+/** \brief CAT_VolShootModel.update: the class maps of a Subject4 as likelihoods. */
+static int
+subject4_update(void *ctx, const CAT_VolShootLevel *lv, float *f, double *logw)
+{
+    const Subject4 *s = (const Subject4 *)ctx;
+    const double *T = lv->to_input;
+    size_t n = (size_t)lv->dims[0] * lv->dims[1] * lv->dims[2];
+    double M[16];
+    int i, j, k, c;
+
+    grid_matrix(M);
+    for (k = 0; k < lv->dims[2]; k++)
+        for (j = 0; j < lv->dims[1]; j++)
+            for (i = 0; i < lv->dims[0]; i++)
+            {
+                size_t v = i + (size_t)lv->dims[0] * (j + (size_t)lv->dims[1] * k);
+                /* registration voxel (1-based) -> input voxel (0-based) -> mm */
+                double vx = T[0] * (i + 1) + T[1] * (j + 1) + T[2] * (k + 1) + T[3] - 1.0;
+                double vy = T[4] * (i + 1) + T[5] * (j + 1) + T[6] * (k + 1) + T[7] - 1.0;
+                double vz = T[8] * (i + 1) + T[9] * (j + 1) + T[10] * (k + 1) + T[11] - 1.0;
+                double x = M[0] * vx + M[3], y = M[5] * vy + M[7], z = M[10] * vz + M[11];
+                double d[3], p[NC4], sum = 0.0;
+                displacement(x, y, z, s->amp, d);
+                phantom4(x - d[0], y - d[1], z - d[2], s->rout, p);
+                for (c = 0; c < NC4; c++) sum += p[c];
+                for (c = 0; c < NC4; c++) f[c * n + v] = (float)(p[c] / sum);
+            }
+    for (c = 0; c < NC4; c++) logw[c] = 0.0;
+    return 0;
+}
+
+/** \brief Shooting of a Subject4 to four-class templates, with merged classes. */
+static int
+run4(Subject4 *s, float **tpl, int merge_from, int merge_level, float *y)
+{
+    const float *t[CAT_SHOOT_NTEMPLATES];
+    CAT_VolShootModel model;
+    CAT_VolShootOpts o;
+    double M[16];
+    int dims[3] = {NX, NY, NZ}, l;
+
+    for (l = 0; l < CAT_SHOOT_NTEMPLATES; l++) t[l] = tpl[l];
+    grid_matrix(M);
+    CAT_VolShootOptionsInit(&o);
+    o.regstr = 1.0; /* the same iterations for every subject */
+    o.nits = 20;
+    o.n_threads = 2;
+    model.n_cls = NC4;
+    model.ctx = s;
+    model.update = subject4_update;
+    model.merge_from = merge_from;
+    model.merge_level = merge_level;
+    return CAT_VolShootFit(&model, dims, M, NULL, t, dims, M, 0.0, &o, y, NULL, NULL, NULL);
+}
+
+/** \brief Largest difference between two deformations, in voxels. */
+static double
+field_distance(const float *a, const float *b)
+{
+    double m = 0.0;
+    size_t v;
+
+    for (v = 0; v < 3 * NV; v++)
+    {
+        double d = fabs((double)a[v] - (double)b[v]);
+        if (d > m) m = d;
+    }
+    return m;
+}
+
+/* Merged classes are matched as one: a boundary between two of them moves
+ * the deformation when every class is matched by itself, and exerts no force
+ * when they are merged, while the classes that are not merged are registered
+ * as before.  Merging a single class changes nothing. */
+static void
+test_model_merge(void)
+{
+    float **tpl = (float **)malloc(sizeof(float *) * CAT_SHOOT_NTEMPLATES);
+    float *y0 = (float *)malloc(sizeof(float) * 3 * NV), *y1 = (float *)malloc(sizeof(float) * 3 * NV);
+    float *gm = (float *)malloc(sizeof(float) * NV), *wm = (float *)malloc(sizeof(float) * NV);
+    Subject4 same = {0.0, 27.0}, ring = {0.0, 30.0}, moved = {3.0, 27.0};
+    double M[16], apart, merged, before, all, two;
+    int l, c, i, j, k, r0, r1;
+
+    grid_matrix(M);
+    for (l = 0; l < CAT_SHOOT_NTEMPLATES; l++)
+    {
+        tpl[l] = (float *)malloc(sizeof(float) * NC4 * NV);
+        for (k = 0; k < NZ; k++)
+            for (j = 0; j < NY; j++)
+                for (i = 0; i < NX; i++)
+                {
+                    size_t v = i + (size_t)NX * (j + (size_t)NY * k);
+                    double p[NC4];
+                    phantom4(M[0] * i + M[3], M[5] * j + M[7], M[10] * k + M[11], 27.0, p);
+                    for (c = 0; c < NC4; c++) tpl[l][c * NV + v] = (float)p[c];
+                }
+        if (l < CAT_SHOOT_NTEMPLATES - 1)
+            for (c = 0; c < NC4; c++) box_smooth(tpl[l] + c * NV, CAT_SHOOT_NTEMPLATES - 1 - l);
+    }
+
+    /* a subject whose outer classes meet 3 mm further out */
+    r0 = run4(&same, tpl, 0, 0, y0);
+    r1 = run4(&ring, tpl, 0, 0, y1);
+    MU_ASSERT("merge: shooting with a data model succeeds", r0 == 0 && r1 == 0);
+    apart = field_distance(y0, y1);
+    r0 = run4(&same, tpl, 2, 0, y0);
+    r1 = run4(&ring, tpl, 2, 0, y1);
+    MU_ASSERT("merge: shooting with merged classes succeeds", r0 == 0 && r1 == 0);
+    MU_ASSERT("merge: finite field", all_finite(y0, 3 * NV) && all_finite(y1, 3 * NV));
+    merged = field_distance(y0, y1);
+    if (!(apart > 0.5) || !(merged < 0.1 * apart))
+        printf("  merge: boundary of the outer classes moves the field by %.3f voxels, merged by %.3f\n",
+               apart, merged);
+    MU_ASSERT("merge: each class by itself follows the boundary of the outer classes", apart > 0.5);
+    MU_ASSERT("merge: merged, that boundary exerts no force", merged < 0.1 * apart);
+
+    /* from the last level on only: in between */
+    r1 = run4(&ring, tpl, 2, CAT_SHOOT_NTEMPLATES - 1, y1);
+    r0 = run4(&ring, tpl, 0, 0, y0);
+    MU_ASSERT("merge: shooting with a merged last level succeeds", r0 == 0 && r1 == 0);
+    MU_ASSERT("merge: the last level alone changes the field", field_distance(y0, y1) > 0.0);
+
+    /* the brain is registered with merged outer classes as without */
+    make_maps(gm, wm, 3.0, 0.0);
+    before = mismatch(gm, wm, tpl[4], NULL);
+    r0 = run4(&moved, tpl, 0, 0, y0);
+    r1 = run4(&moved, tpl, 2, 0, y1);
+    MU_ASSERT("merge: shooting of a deformed subject succeeds", r0 == 0 && r1 == 0);
+    all = mismatch(gm, wm, tpl[4], y0);
+    two = mismatch(gm, wm, tpl[4], y1);
+    if (!(two < 0.3 * before) || !(two < 1.5 * all))
+        printf("  merge: mismatch %.5f -> %.5f (every class), %.5f (merged)\n", before, all, two);
+    MU_ASSERT("merge: grey and white matter are registered with merged outer classes",
+              two < 0.3 * before && two < 1.5 * all);
+
+    /* a single class to merge is no merge */
+    r1 = run4(&moved, tpl, NC4 - 1, 0, y1);
+    MU_ASSERT("merge: one class from the index on changes nothing",
+              r1 == 0 && memcmp(y0, y1, sizeof(float) * 3 * NV) == 0);
+
+    for (l = 0; l < CAT_SHOOT_NTEMPLATES; l++) free(tpl[l]);
+    free(tpl);
+    free(y0);
+    free(y1);
+    free(gm);
+    free(wm);
+}
+
 static void
 test_invalid(void)
 {
@@ -578,6 +755,7 @@ int main(void)
     MU_RUN_TEST(test_recovers_deformation);
     MU_RUN_TEST(test_hydro);
     MU_RUN_TEST(test_label);
+    MU_RUN_TEST(test_model_merge);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
 }

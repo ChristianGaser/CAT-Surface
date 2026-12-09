@@ -1517,6 +1517,62 @@ test_gm_vote(void)
     free_templates(tpl);
 }
 
+/* The last level of the shooting can match the first classes each by itself
+ * and the others as one (shoot_classes).  The phantom is segmented either
+ * way, the option acts, fewer than two classes to merge is no merge, and a
+ * number of classes that does not exist is refused. */
+static void
+test_shoot_classes(void)
+{
+    float **tpl = make_templates();
+    float *img = (float *)malloc(sizeof(float) * NI);
+    unsigned char *p0 = (unsigned char *)malloc(NCLS * NI);
+    unsigned char *p1 = (unsigned char *)malloc(NCLS * NI);
+    unsigned char *truth = (unsigned char *)malloc(NI);
+    CAT_UnifiedSegOpts o;
+    CAT_UnifiedSegResult res;
+    int ret, n;
+
+    make_image(img, truth, 2.0, 1);
+    phantom_options(&o);
+    MU_ASSERT("every class is matched on the last level by default", o.shoot_classes == 0);
+    o.shoot_classes = 0;
+    ret = run(img, tpl, &o, p0, NULL, NULL, &res);
+    MU_ASSERT("every class by itself on the last level runs", ret == 0);
+    CAT_UnifiedSegResultFree(&res);
+    for (n = 2; n <= NCLS; n++)
+    {
+        phantom_options(&o);
+        o.shoot_classes = n;
+        ret = run(img, tpl, &o, p1, NULL, NULL, &res);
+        MU_ASSERT("merged classes on the last level run", ret == 0);
+        if (!ret && n < NCLS - 1)
+        {
+            MU_ASSERT("merging classes on the last level changes the result",
+                      memcmp(p0, p1, NCLS * NI) != 0);
+            MU_ASSERT("grey matter is recovered with merged classes", dice(p1, truth, 0) > 0.94);
+            MU_ASSERT("white matter is recovered with merged classes", dice(p1, truth, 1) > 0.96);
+        }
+        if (!ret && n >= NCLS - 1)
+            MU_ASSERT("fewer than two classes to merge is no merge",
+                      memcmp(p0, p1, NCLS * NI) == 0);
+        CAT_UnifiedSegResultFree(&res);
+    }
+    phantom_options(&o);
+    o.shoot_classes = -1;
+    MU_ASSERT("a negative number of classes is refused",
+              run(img, tpl, &o, p1, NULL, NULL, &res) == 1);
+    o.shoot_classes = NCLS + 1;
+    MU_ASSERT("more classes than there are is refused",
+              run(img, tpl, &o, p1, NULL, NULL, &res) == 1);
+
+    free(img);
+    free(p0);
+    free(p1);
+    free(truth);
+    free_templates(tpl);
+}
+
 /* A skull-stripped image is recognised, and segmented with the brain classes
  * alone where it holds data and with none outside; voxels without data that
  * the brain encloses keep their prior.  An image with its head is not taken
@@ -1645,6 +1701,7 @@ test_cleanup_brain(void)
     tpl = make_templates();
     make_image(img, truth, 2.0, 1);
     phantom_options(&o);
+    MU_ASSERT("cleanup level 3 is the default", o.cleanup == 3);
     o.cleanup = 1;
     ret1 = run(img, tpl, &o, p1, NULL, NULL, &r1);
     o.cleanup = 3;
@@ -1712,6 +1769,7 @@ int main(void)
     MU_RUN_TEST(test_pve_mrf);
     MU_RUN_TEST(test_gm_vote);
     MU_RUN_TEST(test_skullstripped);
+    MU_RUN_TEST(test_shoot_classes);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
 }
