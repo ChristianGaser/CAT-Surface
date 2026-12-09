@@ -94,6 +94,21 @@ typedef struct
                              background can each be matched to the layer
                              outside their own, with a brain 10-15% too
                              large) */
+    int shoot_classes;  /**< classes the last level of the shooting, that of
+                             the sharpest template, matches each by itself;
+                             the others count as one class there, so that
+                             their boundaries with each other exert no force.
+                             0 (default), or 5 and more: all six, as on the
+                             levels before; 2: grey and white matter against
+                             everything else, which is what CAT_VolShoot()
+                             matches with its two tissue maps; 3: CSF as
+                             well, with the head as one class.  Merged
+                             classes are not held in place: the regulariser
+                             moves their boundaries back towards the smooth
+                             continuation of what is still matched.  With 2
+                             an image with its skull loses outer CSF to bone
+                             and air (3-6% of the intracranial volume); a
+                             skull-stripped one does not */
     double noise;       /**< > 0: Gaussian noise is added to the image the
                              affine registration and the parameters are
                              estimated from until its noise SD reaches this
@@ -168,9 +183,15 @@ typedef struct
                              reach holds neither in the label map and the
                              fractions, so that dura and vessels in the CSF
                              are not read as mixtures with grey matter.
-                             0: off (and no such limit), 1: light (default),
-                             2: thorough.  The steps are counted in mm, not
-                             voxels */
+                             0: off (and no such limit), 1: light, 2:
+                             thorough, 3 (default): light, followed by the
+                             brain-specific cleanup of the CAT-SPM
+                             segmentation (cleanup_brain), which moves thin
+                             structures between the classes instead of
+                             discarding them: meninges and vessels to CSF,
+                             brain apart from the main body to bone, thin
+                             bone inside the brain to CSF.  The steps are
+                             counted in mm, not voxels */
     int pve;            /**< 1: estimate partial volumes of CSF, GM and WM for
                              the label map (default); 0: the label is the
                              posterior mean CSF + 2 GM + 3 WM */
@@ -183,9 +204,12 @@ typedef struct
                              matter.  If the two differ by more than this
                              share of the way from pure CSF to pure white
                              matter, the model failed and the estimate
-                             replaces its value (0.35).  0: the estimate is
-                             only reported, < 0: not computed.  Without the
-                             MRF and the cleanup it costs a pass over the
+                             replaces its value (0.35).  0: this test never
+                             replaces it -- pve_gm_vote still takes the middle
+                             of its three estimates, so only with pve_gm_vote
+                             0 as well is the estimate reported and nothing
+                             else; < 0: not computed, and no vote.  Without
+                             the MRF and the cleanup it costs a pass over the
                              image */
     int pve_gm_vote;    /**< 1: the intensity of pure grey matter is the middle
                              of three estimates -- that of the partial volume
@@ -274,8 +298,12 @@ typedef struct
                                 needs 10 ml */
     int pve_gm_corrected;  /**< the two differed by more than opts->pve_gm_tol
                                 and pve_mean[1] is the spatial estimate */
+    int pve_gm_voted;      /**< opts->pve_gm_vote replaced the value of the
+                                model by the middle of the three estimates
+                                (before the test of pve_gm_tol) */
     double pve_gm_hist;    /**< the same from the histogram of the brain
-                                (opts->pve_gm_vote); 0 without an estimate */
+                                (opts->pve_gm_vote); 0 without an estimate,
+                                and where the vote did not run */
     double pve_mrf_weight; /**< weight of the Markov random field of the
                                 partial volume model that was used (0: none) */
     double pve_mrf_nsr;    /**< noise SD of the pure voxels over the smaller
@@ -315,29 +343,38 @@ void CAT_UnifiedSegResultFree(CAT_UnifiedSegResult *res);
  * Classifies every voxel into the six classes of a shooting template series
  * (GM, WM, CSF, bone, soft tissue, air) with the model of SPM's unified
  * segmentation: every class is a mixture of Gaussians of the bias-corrected
- * intensity, the bias field is the exponential of a few DCT basis functions,
- * and the prior of a class is its template, deformed onto the image and
- * scaled by a class weight.  The steps:
+ * intensity, the bias field is the exponential of smooth basis functions
+ * (cubic B-splines by default, or SPM's DCT), and the prior of a class is its
+ * template, deformed onto the image and scaled by a class weight.  The steps:
  *
- * 1. Optionally the SANLM filter, and optionally added noise for the image
- *    everything is estimated from (opts->noise).
- * 2. Affine registration of that image, with its added noise, to the first
- *    template by maximising the mutual information of intensity and class
- *    (spm_maff8.m), from several starting points.
+ * 1. The image is denoised (the noise-adaptive ORNLM filter by default, or
+ *    the SANLM filter, or not at all), and the image everything is estimated
+ *    from is chosen: the filtered one by default (opts->est_filtered), with
+ *    noise added to its samples (opts->est_noise), or the image as it came,
+ *    optionally with added noise (opts->noise).
+ * 2. Affine registration of that image to a template of the series
+ *    (opts->tpl_affine) by maximising the mutual information of intensity
+ *    and class (spm_maff8.m), from several starting points, with the voxels
+ *    weighted by their class (opts->affine_weight).  A skull-stripped image
+ *    is recognised here (opts->skullstripped) and registered once more as a
+ *    brain alone.
  * 3. On voxels opts->samp apart, the Gaussians, the class weights and the
  *    bias field are estimated by EM and Gauss-Newton as in cat_spm_preproc8.m.
  *    They alternate with the deformation: geodesic shooting on a grid refined
  *    from opts->shoot.lowres to the template resolution, through the template
  *    series, where every Gauss-Newton step is an EM step that matches the
- *    templates to the current class posteriors (CAT_VolShootFit()).
+ *    templates to the current class posteriors (CAT_VolShootFit()).  The
+ *    last level can match fewer classes each by itself
+ *    (opts->shoot_classes).
  * 4. The class posteriors of every voxel from the final parameters
- *    (cat_spm_preproc_write8.m), optionally with its MRF and its cleanup of
- *    the brain classes, a label map with partial volumes, and the fractions
- *    of all six classes.
+ *    (cat_spm_preproc_write8.m), optionally with its MRF and with a cleanup
+ *    of the brain classes, a label map with partial volumes, and the
+ *    fractions of all six classes.
  *
  * Voxels that are zero or not finite carry no data: they take no part in
- * the estimation and get their prior as posterior, so skull-stripped and
- * defaced images can be segmented.
+ * the estimation and get their prior as posterior, so defaced images can be
+ * segmented; in a skull-stripped image those outside the brain get the prior
+ * of bone, soft tissue and air alone.
  *
  * Voxel-to-world matrices are 4x4, row-major, NIfTI convention (0-based
  * voxels to mm).  Volumes are stored x fastest.

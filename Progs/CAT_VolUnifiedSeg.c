@@ -108,6 +108,8 @@ static ArgvInfo argTable[] = {
      "Template of the coarsest shooting levels: levels below this index use it\n\t\t\tinstead of their own."},
     {"-tpl-affine", ARGV_INT, (char *)1, (char *)&opts.tpl_affine,
      "Template the affine registration uses."},
+    {"-shoot-classes", ARGV_INT, (char *)1, (char *)&opts.shoot_classes,
+     "Classes the last shooting level matches each by itself, the others as one:\n\t\t\t0 all six, 2 grey and white matter, 3 CSF as well."},
     {"-affine-weight", ARGV_INT, (char *)1, (char *)&opts.affine_weight,
      "1: weight the voxels of the affine registration by their class, brain\n\t\t\tfirst; 0: all alike."},
     {"-affreg", ARGV_STRING, (char *)1, (char *)&affreg_name,
@@ -221,6 +223,10 @@ usage(const char *executable)
             "                     their class, brain first; 0: all alike [%d]\n"
             "  -tpl-first <n>     shooting levels below this index use this template\n"
             "                     instead of their own [%d]\n"
+            "  -shoot-classes <n> classes the last shooting level matches each by\n"
+            "                     itself, the others as one: 0 all six, 2 grey and\n"
+            "                     white matter (as CAT_VolShoot; an image with its\n"
+            "                     skull then loses outer CSF), 3 CSF as well [%d]\n"
             "  -affreg <name>     mni, eastern, subj, rigid or none [mni]\n"
             "  -affine <file>     4x4 image-to-template world matrix, a starting point\n"
             "  -affine-refine     refine that matrix only\n"
@@ -233,7 +239,9 @@ usage(const char *executable)
             "  -no-pve            label map without the partial volume model\n"
             "  -pve-gm-tol <f>    replace the intensity of pure grey matter by a spatial\n"
             "                     estimate if they differ by more than this share of the\n"
-            "                     way from CSF to white matter; 0: report only, <0: off [%g]\n"
+            "                     way from CSF to white matter; 0: never by this test\n"
+            "                     (with -pve-gm-vote 0: report only), <0: off, and no\n"
+            "                     vote [%g]\n"
             "  -pve-gm-vote <n>   1: pure grey matter is the middle of three estimates\n"
             "                     (model, spatial, histogram of the brain); 0: the\n"
             "                     model's [%d]\n"
@@ -253,7 +261,7 @@ usage(const char *executable)
             d.noise_seed, d.box, d.ngaus[0], d.ngaus[1], d.ngaus[2], d.ngaus[3], d.ngaus[4],
             d.ngaus[5], d.samp, (d.bias_model == CAT_USEG_BIAS_DCT) ? "dct" : "spline",
             d.biasfwhm, d.biasreg, d.wp_reg, d.tol, d.tpl_affine, d.affine_weight, d.tpl_first,
-            d.mrf, d.cleanup, d.pve_gm_tol, d.pve_gm_vote, d.pve_mrf, d.shoot.regstr,
+            d.shoot_classes, d.mrf, d.cleanup, d.pve_gm_tol, d.pve_gm_vote, d.pve_mrf, d.shoot.regstr,
             d.shoot.reg_scale, d.shoot.lowres, d.shoot.nits);
 }
 
@@ -446,6 +454,11 @@ main(int argc, char *argv[])
     if (opts.cleanup < 0 || opts.cleanup > 3)
     {
         fprintf(stderr, "Error: -cleanup must be 0, 1, 2 or 3.\n");
+        exit(EXIT_FAILURE);
+    }
+    if (opts.shoot_classes < 0 || opts.shoot_classes > 6)
+    {
+        fprintf(stderr, "Error: -shoot-classes must be 0 to 6.\n");
         exit(EXIT_FAILURE);
     }
     if (affreg_name && (opts.affreg = parse_affreg(affreg_name)) < 0)

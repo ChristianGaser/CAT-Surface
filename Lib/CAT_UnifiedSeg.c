@@ -2181,8 +2181,6 @@ estimate(State *S, int n_inner, int split)
 #define SS_STEP 3.0      /* mm between the voxels the detection looks at */
 #define SS_COVERAGE 0.5  /* below this share of the head with data: stripped */
 #define SS_MIN 200       /* voxels of head the detection needs */
-#define SS_HEAD 0.9      /* above this share: a head */
-#define SS_BRAIN 2.6     /* litres of data a brain alone holds at most */
 
 /* The priors of a voxel with data in a skull-stripped image: the brain
  * classes alone, in their proportions (alike if the templates have none of
@@ -2219,16 +2217,18 @@ head_only(double b[KB])
 }
 
 /* Whether the image is skull-stripped: where the templates under the affine
- * registration have bone or soft tissue, does the image hold data?  Of 40
- * images the six stripped ones hold data in 7-24% of these voxels and the
- * other 34 in 91-100%, among them images whose background is zero and
- * defaced ones.  cov gets that share (-1 with too little head in the field
- * of view to tell).  The template of the affine registration must be loaded. */
+ * registration have bone or soft tissue, does the image hold data?  Brains
+ * alone hold data in 2-39% of these voxels (six real ones, and nine brains
+ * masked with their brain mask as it is and dilated by 2 and 5 mm); heads in
+ * 84-100%, also on a background of zeros, and in 54-82% with the face cut
+ * away and nothing left below the cerebellum.  cov gets that share (-1 with
+ * too little head in the field of view to tell).  The template of the affine
+ * registration must be loaded. */
 static int
-detect_skullstripped(const State *S, double *cov)
+detect_skullstripped(const State *S, double *cov, double *top)
 {
     const int *d = S->dims;
-    size_t nxy = (size_t)d[0] * d[1], nhead = 0, ndata = 0;
+    size_t nxy = (size_t)d[0] * d[1], nhead = 0, ndata = 0, ntop = 0, dtop = 0;
     int st[3], x, y, z, r;
 
     for (r = 0; r < 3; r++)
@@ -2241,7 +2241,7 @@ detect_skullstripped(const State *S, double *cov)
             for (x = 0; x < d[0]; x += st[0])
             {
                 size_t v = x + (size_t)d[0] * y + nxy * z;
-                double t[3], a[KB], b[KB];
+                double t[3], a[KB], b[KB], wz;
                 for (r = 0; r < 3; r++)
                     t[r] = S->Tvox[r * 4] * x + S->Tvox[r * 4 + 1] * y + S->Tvox[r * 4 + 2] * z +
                            S->Tvox[r * 4 + 3];
@@ -2250,8 +2250,15 @@ detect_skullstripped(const State *S, double *cov)
                 if (!(b[C_BONE] + b[C_SOFT] > 0.5)) continue;
                 nhead++;
                 ndata += is_valid(S->clean[v]);
+                wz = S->tmat[8] * t[0] + S->tmat[9] * t[1] + S->tmat[10] * t[2] + S->tmat[11];
+                if (wz > 20.0)
+                {
+                    ntop++;
+                    dtop += is_valid(S->clean[v]);
+                }
             }
     *cov = (nhead >= SS_MIN) ? (double)ndata / (double)nhead : -1.0;
+    if (top) *top = (ntop >= SS_MIN) ? (double)dtop / (double)ntop : -1.0;
     return nhead >= SS_MIN && *cov < SS_COVERAGE;
 }
 
@@ -3083,7 +3090,9 @@ pve_setup(State *S, Pve *P)
     if (!(P->v > 1e-4 * dmin * dmin)) P->v = 1e-4 * dmin * dmin;
     if ((ret = pve_tables(P))) return ret;
     P->ok = 1;
-    if (S->o.pve_gm_vote) P->hist_ok = pve_gm_histogram(S, P, &P->gm_hist);
+    /* the vote needs the spatial estimate, which pve_gm_tol < 0 skips */
+    if (S->o.pve_gm_vote && S->o.pve_gm_tol >= 0)
+        P->hist_ok = pve_gm_histogram(S, P, &P->gm_hist);
     return 0;
 }
 
@@ -3262,6 +3271,7 @@ typedef struct
     double th;              /* threshold of b / 255 */
     unsigned char *chg;     /* per slice of the box: the product changed */
     unsigned char *chgb;    /* per slice of the box: the smoothed mask changed */
+    unsigned char *fail;    /* per slice of the box: a worker got no memory */
     double k[3];            /* the separable kernel */
 } clean_ctx;
 
@@ -3311,7 +3321,12 @@ clean_smooth_range(void *p, int z0, int z1)
     double *buf;
     int have[3] = {-1000, -1000, -1000};
 
-    if (!sl) return;
+    if (!sl)
+    {
+        /* its slices stay as they are: clean_steps() reports it */
+        if (z0 < z1) c->fail[z0] = 1;
+        return;
+    }
     buf = sl + 3 * bxy;
     for (z = z0; z < z1; z++)
     {
@@ -3382,25 +3397,32 @@ clean_smooth_range(void *p, int z0, int z1)
     free(sl);
 }
 
-/* Steps of clean_gwc from the current b; returns whether it stopped early. */
-static void
+/* Steps of clean_gwc from the current b; returns 0, or 2 if a worker got
+ * no memory. */
+static int
 clean_steps(clean_ctx *c, int nsteps, int nfirst, double th_first, double th, int nthreads)
 {
     int j, z;
 
     for (j = 0; j < nsteps; j++)
     {
-        int chg = 0;
+        int chg = 0, bad = 0;
         c->th = (j < nfirst) ? th_first : th;
         /* a new threshold or a new loop: every slice */
         if (j == 0 || j == nfirst)
             for (z = 0; z < c->bd[2]; z++) c->chgb[z] = 1;
         par_for(c->bd[2], nthreads, clean_threshold_range, c);
         par_for(c->bd[2], nthreads, clean_smooth_range, c);
-        for (z = 0; z < c->bd[2]; z++) chg |= c->chg[z];
+        for (z = 0; z < c->bd[2]; z++)
+        {
+            chg |= c->chg[z];
+            bad |= c->fail[z];
+        }
+        if (bad) return 2;
         /* the same product under the same threshold: a fixed point */
         if (!chg && j > nfirst) break;
     }
+    return 0;
 }
 
 /* SPM's cleanup of the brain classes for posteriors P (KB volumes times
@@ -3429,7 +3451,7 @@ clean_gwc(const State *S, const unsigned char *P, int level, unsigned char *keep
     clean_ctx c;
     const int *d = S->dims;
     size_t n = (size_t)d[0] * d[1] * d[2], nxy = (size_t)d[0] * d[1], nb, i;
-    int lo[3] = {d[0], d[1], d[2]}, hi[3] = {-1, -1, -1}, x, y, z, k, nero, nit;
+    int lo[3] = {d[0], d[1], d[2]}, hi[3] = {-1, -1, -1}, x, y, z, k, nero, nit, ret = 0;
     double sm, vx = cbrt(S->vx[0] * S->vx[1] * S->vx[2]), th1 = (level >= 2) ? 0.2 : 0.15;
 
     memset(keep, 4 | 8, n); /* nothing to remove outside the box */
@@ -3462,13 +3484,11 @@ clean_gwc(const State *S, const unsigned char *P, int level, unsigned char *keep
     c.b = (unsigned char *)malloc(nb);
     c.chg = (unsigned char *)calloc((size_t)c.bd[2], 1);
     c.chgb = (unsigned char *)calloc((size_t)c.bd[2], 1);
-    if (!c.a || !c.b || !c.chg || !c.chgb)
+    c.fail = (unsigned char *)calloc((size_t)c.bd[2], 1);
+    if (!c.a || !c.b || !c.chg || !c.chgb || !c.fail)
     {
-        free(c.a);
-        free(c.b);
-        free(c.chg);
-        free(c.chgb);
-        return 2;
+        ret = 2;
+        goto done;
     }
     /* [0.75 1 0.75] scaled so that the 3x3x3 kernel sums to one */
     sm = pow(15.625, 1.0 / 3.0);
@@ -3486,7 +3506,7 @@ clean_gwc(const State *S, const unsigned char *P, int level, unsigned char *keep
                 c.b[x + (size_t)c.bd[0] * (y + (size_t)c.bd[1] * z)] =
                     P[C_WM * n + (x + lo[0]) + (size_t)d[0] * (y + lo[1]) + nxy * (z + lo[2])];
     c.ncls = 2;
-    clean_steps(&c, nit, nero, 0.6, th1, S->nthreads);
+    if ((ret = clean_steps(&c, nit, nero, 0.6, th1, S->nthreads))) goto done;
     for (z = 0; z < c.bd[2]; z++)
         for (y = 0; y < c.bd[1]; y++)
             for (x = 0; x < c.bd[0]; x++)
@@ -3504,7 +3524,7 @@ clean_gwc(const State *S, const unsigned char *P, int level, unsigned char *keep
     /* and CSF, from that mask */
     c.ncls = 3;
     for (i = 0; i < nb; i++) c.a[i] = 0;
-    clean_steps(&c, nit, 0, th1, th1, S->nthreads);
+    if ((ret = clean_steps(&c, nit, 0, th1, th1, S->nthreads))) goto done;
     for (z = 0; z < c.bd[2]; z++)
         for (y = 0; y < c.bd[1]; y++)
             for (x = 0; x < c.bd[0]; x++)
@@ -3517,11 +3537,13 @@ clean_gwc(const State *S, const unsigned char *P, int level, unsigned char *keep
                 if ((reach ? gwc : 0.0) > CLEAN_TH_FINAL) keep[v] |= 2;
                 if (reach) keep[v] |= 8;
             }
+done:
     free(c.a);
     free(c.b);
     free(c.chg);
     free(c.chgb);
-    return 0;
+    free(c.fail);
+    return ret;
 }
 
 /* ======================================================================== */
@@ -3972,6 +3994,7 @@ typedef struct
     float *corrected, *bias;
     double *vol;          /* per slice: KB sums of the posteriors */
     double *pvol;         /* per slice: KB sums of the fractions */
+    unsigned char *fail;  /* per slice: 1 where a worker got no memory */
     double cg[MAXK], hg[MAXK], lwp[KB];
 } write_ctx;
 
@@ -4006,7 +4029,12 @@ write_range(void *p, int z0, int z1)
     if (L->nbt)
     {
         t1 = (double *)malloc(sizeof(double) * ((size_t)nb0 * nb1 + (size_t)d[0] * nb1));
-        if (!t1) return;
+        if (!t1)
+        {
+            /* its slices stay unwritten: write_pass() reports it */
+            if (z0 < z1) c->fail[z0] = 1;
+            return;
+        }
         tmp = t1 + (size_t)nb0 * nb1;
     }
     for (z = z0; z < z1; z++)
@@ -4116,7 +4144,9 @@ write_range(void *p, int z0, int z1)
                     if (c->gms) c->gms[v] = gms_code(c->gms_c, c->gms_d, ok, cr, q, pr);
                     continue;
                 }
-                if (c->keep)
+                /* after the MRF the head pass reads the posteriors the final
+                 * pass wrote, which the cleanup has been applied to */
+                if (c->keep && !(c->head_pass && c->from_prob))
                 {
                     /* the posteriors lose what the cleanup removed; the priors
                      * of the partial volume model only what its masks did not
@@ -4130,13 +4160,16 @@ write_range(void *p, int z0, int z1)
                     for (k = 0; k < KB; k++) sq += q[k];
                     for (k = 0; k < KB; k++) q[k] /= sq;
                 }
-                if (c->mv)
+                if (c->mv && !(c->head_pass && c->from_prob))
                 {
                     /* the brain cleanup moves shares between the classes:
                      * thin GM and WM to CSF, thin brain to bone, and thin
                      * bone inside the brain to CSF */
                     double f1 = c->mv[v] / 255.0, f2 = c->mv[n + v] / 255.0;
                     double f3 = c->mv[2 * n + v] / 255.0, mq;
+                    /* outside a skull-stripped brain there is no brain that
+                     * bone could be a part of */
+                    if (S->ss && !is_valid(fv) && S->outside[v]) f3 = 0.0;
                     mq = (q[C_GM] + q[C_WM]) * f1;
                     q[C_GM] *= 1.0 - f1;
                     q[C_WM] *= 1.0 - f1;
@@ -4149,8 +4182,17 @@ write_range(void *p, int z0, int z1)
                     mq = q[C_BONE] * f3;
                     q[C_BONE] -= mq;
                     q[C_CSF] += mq;
-                    /* what became CSF is no mixture with grey matter */
-                    if (f1 > 0.5) pr[C_GM] = pr[C_WM] = 0.0;
+                    /* what became CSF is no mixture with grey matter: the
+                     * label and the fractions follow the shares by a switch
+                     * at one half.  Bone that became CSF has no prior of a
+                     * brain class where the masks of the cleanup did not
+                     * reach, and would get the pure tissue nearest to its
+                     * intensity */
+                    if (f1 > 0.5 || 2.0 * mq > q[C_GM] + q[C_WM] + q[C_CSF])
+                    {
+                        pr[C_GM] = pr[C_WM] = 0.0;
+                        if (!(pr[C_CSF] > 0)) pr[C_CSF] = 1.0;
+                    }
                 }
                 if (c->head_pass)
                 {
@@ -4321,7 +4363,7 @@ gm_check(State *S, unsigned char *gms, const unsigned char *keep, Pve *P,
          CAT_UnifiedSegResult *res)
 {
     size_t n = (size_t)S->dims[0] * S->dims[1] * S->dims[2], v;
-    double rel, ml, est, d = P->m[2] - P->m[0];
+    double rel, ml, est, mid, d = P->m[2] - P->m[0];
     int corrected = 0, voted = 0;
 
     if (keep)
@@ -4358,7 +4400,12 @@ gm_check(State *S, unsigned char *gms, const unsigned char *keep, Pve *P,
             if (res && voted) res->pve_mean[1] = x[1];
         }
     }
-    if (res) res->pve_gm_hist = P->hist_ok ? P->gm_hist : 0.0;
+    mid = P->m[1];
+    if (res)
+    {
+        res->pve_gm_hist = P->hist_ok ? P->gm_hist : 0.0;
+        res->pve_gm_voted = voted;
+    }
     if (S->o.pve_gm_tol > 0 && fabs(est - P->m[1]) > S->o.pve_gm_tol * fabs(d))
     {
         P->m[1] = est;
@@ -4380,7 +4427,7 @@ gm_check(State *S, unsigned char *gms, const unsigned char *keep, Pve *P,
         {
             if (P->hist_ok)
                 printf("Grey matter: %.4g by the histogram; the middle of the three is %.4g%s\n",
-                       P->gm_hist, P->m[1], voted ? " -- taken" : "");
+                       P->gm_hist, mid, voted ? " -- taken" : "");
             else
                 printf("Grey matter: no estimate from the histogram\n");
         }
@@ -4620,6 +4667,18 @@ pve_mrf(State *S, write_ctx *wc, CAT_UnifiedSegResult *res)
                wall_time() - t0);
 }
 
+/* write_range() over all slices; 2 if a worker got no memory, whose slices
+ * are then unwritten. */
+static int
+write_pass(State *S, write_ctx *c)
+{
+    int z, bad = 0;
+
+    par_for(S->dims[2], S->nthreads, write_range, c);
+    for (z = 0; z < S->dims[2]; z++) bad |= c->fail[z];
+    return bad ? 2 : 0;
+}
+
 /* The posteriors of every voxel, the label map, the fractions and the
  * corrected image: the MRF of cat_spm_preproc_write8.m, then its cleanup. */
 static int
@@ -4641,7 +4700,8 @@ write_segmentation(State *S, const float *iy, Pve *P, const HeadPve *H, unsigned
     c.H = H;
     c.vol = (double *)calloc((size_t)S->dims[2] * KB, sizeof(double));
     c.pvol = (double *)calloc((size_t)S->dims[2] * KB, sizeof(double));
-    if (!c.vol || !c.pvol)
+    c.fail = (unsigned char *)calloc((size_t)S->dims[2], 1);
+    if (!c.vol || !c.pvol || !c.fail)
     {
         ret = 2;
         goto done;
@@ -4692,7 +4752,7 @@ write_segmentation(State *S, const float *iy, Pve *P, const HeadPve *H, unsigned
             c.gms_c = P->m[0];
             c.gms_d = P->m[2] - P->m[0];
         }
-        par_for(S->dims[2], S->nthreads, write_range, &c);
+        if ((ret = write_pass(S, &c))) goto done;
         c.gms = NULL;
         if (c.Q)
         {
@@ -4751,12 +4811,12 @@ write_segmentation(State *S, const float *iy, Pve *P, const HeadPve *H, unsigned
             goto done;
         }
     }
-    par_for(S->dims[2], S->nthreads, write_range, &c);
+    if ((ret = write_pass(S, &c))) goto done;
     if (c.my) pve_mrf(S, &c, res);
     if (c.hard)
     {
         c.head_pass = 1;
-        par_for(S->dims[2], S->nthreads, write_range, &c);
+        if ((ret = write_pass(S, &c))) goto done;
     }
 
     if (res)
@@ -4780,6 +4840,7 @@ write_segmentation(State *S, const float *iy, Pve *P, const HeadPve *H, unsigned
 done:
     free(c.vol);
     free(c.pvol);
+    free(c.fail);
     free(c.Q);
     free(c.hard);
     free(c.my);
@@ -5133,6 +5194,7 @@ CAT_UnifiedSegOptionsInit(CAT_UnifiedSegOpts *opts)
     opts->affine_weight = 1;
     opts->tpl_first = 0;
     opts->tpl_affine = 1;
+    opts->shoot_classes = 0;
     opts->noise = 0.0;
     opts->noise_seed = 1;
     opts->est_noise = -1.0;
@@ -5150,7 +5212,7 @@ CAT_UnifiedSegOptionsInit(CAT_UnifiedSegOpts *opts)
     opts->pve_mrf = 0.0;
     opts->pve_gm_vote = 1;
     opts->pve_head = 0;
-    opts->cleanup = 1;
+    opts->cleanup = 3;
     CAT_VolShootOptionsInit(&opts->shoot);
     opts->shoot.regstr = 0.5;
     opts->n_threads = 0;
@@ -5314,8 +5376,8 @@ print_model(const State *S)
  * \param prob      (out) optional (NULL), CAT_USEG_NCLASSES volumes:
  *                        posteriors times 255
  * \param label     (out) optional (NULL): label map with partial volumes
- * \param pve       (out) optional (NULL), 3 volumes: fractions of GM, WM and
- *                        CSF times 255
+ * \param pve       (out) optional (NULL), CAT_USEG_NCLASSES volumes: the
+ *                        fraction of every class times 255
  * \param corrected (out) optional (NULL): bias-corrected image
  * \param bias      (out) optional (NULL): bias field
  * \param y         (out) optional (NULL), tdims x 3: deformation
@@ -5362,12 +5424,23 @@ CAT_UnifiedSeg(const float *src, const int dims[3], const double mat[16],
     templates = tpls;
     for (k = 0; k < KB; k++)
         if (S.o.ngaus[k] < 1 || S.o.ngaus[k] > CAT_USEG_MAXGAUSS) return 1;
-    if (!(S.o.samp > 0) || !(S.o.tol > 0) || !(S.o.biasreg >= 0) || S.o.noise < 0 || S.o.mrf < 0)
+    if (!(S.o.samp > 0) || !(S.o.tol > 0) || !(S.o.biasreg >= 0) || !(S.o.noise >= 0) ||
+        !(S.o.mrf >= 0))
         return 1;
-    if (S.o.est_noise != S.o.est_noise || !(S.o.ornlm_strength >= 0) || S.o.box != S.o.box) return 1;
-    if (!(S.o.wp_reg >= 0) || S.o.cleanup < 0 || S.o.cleanup > 3) return 1;
-    if (S.o.pve_gm_tol != S.o.pve_gm_tol || S.o.pve_mrf != S.o.pve_mrf) return 1;
+    if (!(S.o.ornlm_strength >= 0) || !(S.o.wp_reg >= 0) || S.o.cleanup < 0 || S.o.cleanup > 3)
+        return 1;
+    /* a sign may be a switch, but every value is a number: the tool's
+     * option parser takes "inf" and "nan" */
+    {
+        const double val[] = {S.o.samp, S.o.tol, S.o.biasreg, S.o.biasfwhm, S.o.noise, S.o.mrf,
+                              S.o.est_noise, S.o.ornlm_strength, S.o.sanlm_strength, S.o.box,
+                              S.o.wp_reg, S.o.pve_gm_tol, S.o.pve_mrf, S.o.shoot.regstr,
+                              S.o.shoot.reg_scale, S.o.shoot.lowres};
+        for (k = 0; k < (int)(sizeof(val) / sizeof(val[0])); k++)
+            if (!isfinite(val[k])) return 1;
+    }
     if (S.o.skullstripped < -1 || S.o.skullstripped > 1) return 1;
+    if (S.o.shoot_classes < 0 || S.o.shoot_classes > KB) return 1;
     if (S.o.bias_model != CAT_USEG_BIAS_DCT && S.o.bias_model != CAT_USEG_BIAS_SPLINE) return 1;
     if (S.o.affine_mode != CAT_USEG_AFFINE_ESTIMATE && !affine) return 1;
     for (k = 0; k < 3; k++)
@@ -5415,13 +5488,12 @@ CAT_UnifiedSeg(const float *src, const int dims[3], const double mat[16],
         if (S.o.skullstripped < 0)
         {
             tpl_load(&S.tpl, S.o.tpl_affine, S.nthreads);
-            S.ss = detect_skullstripped(&S, &S.head_cov);
+            S.ss = detect_skullstripped(&S, &S.head_cov, NULL);
         }
     }
     else
     {
-        double ll = 0.0, vdata = 0.0;
-        size_t i;
+        double ll = 0.0;
         if (S.o.verbose) printf("Affine registration\n");
         if (S.o.skullstripped <= 0)
         {
@@ -5431,39 +5503,39 @@ CAT_UnifiedSeg(const float *src, const int dims[3], const double mat[16],
         }
         if (S.o.skullstripped < 0)
         {
+            double top = -1.0;
             tpl_load(&S.tpl, S.o.tpl_affine, S.nthreads);
-            (void)detect_skullstripped(&S, &S.head_cov);
-            for (i = 0; i < n; i++) vdata += is_valid(S.clean[i]);
-            vdata *= S.vx[0] * S.vx[1] * S.vx[2] * 1e-6;
+            S.ss = detect_skullstripped(&S, &S.head_cov, &top);
+            if (getenv("USEG_SSDIAG")) printf("SSDIAG first: cov %.3f top %.3f\n", S.head_cov, top);
         }
-        /* A head holds data nearly everywhere the templates have bone or
-         * soft tissue (91-100% in 34 images, also with a background of
-         * zeros); a brain alone that is registered well in few of these
-         * voxels (7-24% in six).  In between the registration has slipped --
-         * a brain alone blown up over the head of the templates -- and
-         * cannot be asked.  So a brain alone is registered once more with
-         * what tells its size: the voxels without data as an intensity of
-         * their own, bone, soft tissue and air as one class, all voxels
-         * alike.  That registration is kept for a stripped image.  It cannot
-         * decide by itself, though: it puts whatever holds data on the
-         * brain, a head on a background of zeros included, so in between it
-         * is only asked for an image no larger than a brain. */
-        if (S.o.skullstripped > 0 ||
-            (S.o.skullstripped < 0 && S.head_cov >= 0 &&
-             (S.head_cov < SS_COVERAGE || (S.head_cov <= SS_HEAD && vdata < SS_BRAIN))))
+        /* The first registration decides, and it alone: a head holds data
+         * in most of the voxels where the templates have bone or soft
+         * tissue, a brain alone in few of them.  But nothing in that
+         * registration tells the size of a brain alone, so a stripped image
+         * is registered once more with what does: the voxels without data
+         * as an intensity of their own, bone, soft tissue and air as one
+         * class, all voxels alike.  That registration must not be asked
+         * whether the image is stripped -- it puts whatever holds data on
+         * the brain, so a head on a background of zeros with its face and
+         * neck cut away comes out of it as a brain alone, with a brain of
+         * 2.0-2.6 l (13 of 24 such heads, when it was asked for every image
+         * with a coverage of 50-90% and less than 2.6 l of data).  It is
+         * kept if the head of the templates is as empty under it as a
+         * stripped image leaves it. */
+        if (S.o.skullstripped > 0 || S.ss)
         {
-            double A1[16], T0[16], l1 = 0.0, cov = -1.0;
-            int is, sure = (S.o.skullstripped > 0 || S.head_cov < SS_COVERAGE);
+            double A1[16], T0[16], l1 = 0.0, cov = -1.0, top = -1.0;
+            int is;
             memcpy(T0, S.Tvox, sizeof(T0));
             if ((ret = affine_register(&S, affine, A1, &l1, 1))) goto done;
             m4_mul(itmat, A1, S.Tvox);
             m4_mul(S.Tvox, mat, S.Tvox);
             tpl_load(&S.tpl, S.o.tpl_affine, S.nthreads);
-            is = detect_skullstripped(&S, &cov);
-            S.ss = (sure || is);
+            is = detect_skullstripped(&S, &cov, &top);
+            if (getenv("USEG_SSDIAG")) printf("SSDIAG second: cov %.3f top %.3f\n", cov, top);
             if (is || S.o.skullstripped > 0)
             {
-                S.head_cov = cov;
+                if (S.o.skullstripped > 0) S.head_cov = cov; /* the only one there is */
                 memcpy(Aff, A1, sizeof(A1));
                 ll = l1;
                 again = 1;
@@ -5518,6 +5590,16 @@ CAT_UnifiedSeg(const float *src, const int dims[3], const double mat[16],
     model.n_cls = KB;
     model.ctx = &S;
     model.update = model_update;
+    /* The last level, that of the sharpest template, can match the first
+     * classes each by itself and the others as one (shoot_classes).  That
+     * does not hold the merged classes where the levels before put them:
+     * without a force between them the regulariser moves them back, which
+     * is why every class is matched by default (see CAT_UnifiedSegOpts). */
+    model.merge_from = S.o.shoot_classes;
+    model.merge_level = NLEV - 1;
+    if (S.o.verbose && model.merge_from > 0 && model.merge_from < KB - 1)
+        printf("Shooting: the last level matches the first %d classes and the others as one\n",
+               model.merge_from);
     ret = CAT_VolShootFit(&model, dims, mat, Aff, templates, tdims, tmat, 0.0, &S.o.shoot,
                           y, iy, jac, &info);
     if (ret) goto done;
@@ -5663,6 +5745,17 @@ json_array(FILE *fp, const double *v, int n)
     fputc(']', fp);
 }
 
+/* "key": value with the printf format fmt, or null where JSON has no number
+ * (NaN, infinity), followed by sep. */
+static void
+json_num(FILE *fp, const char *key, const char *fmt, double x, const char *sep)
+{
+    fprintf(fp, "\"%s\": ", key);
+    if (isfinite(x)) fprintf(fp, fmt, x);
+    else fprintf(fp, "null");
+    fprintf(fp, "%s", sep);
+}
+
 /**
  * \brief Write the parameters of a segmentation as JSON.
  *
@@ -5714,7 +5807,8 @@ CAT_UnifiedSegWriteJson(const char *file, const CAT_UnifiedSegResult *res,
         json_array(fp, res->affine + 4 * i, 4);
         fprintf(fp, "%s\n", (i < 3) ? "," : "");
     }
-    fprintf(fp, "  ],\n  \"affine_mutual_information\": %.6g,\n", res->affine_ll);
+    fprintf(fp, "  ],\n  ");
+    json_num(fp, "affine_mutual_information", "%.6g", res->affine_ll, ",\n");
     for (k = 0; k < res->n_gauss; k++) v[k] = res->lkp[k] + 1;
     fprintf(fp, "  \"lkp\": ");
     json_array(fp, v, res->n_gauss);
@@ -5726,63 +5820,91 @@ CAT_UnifiedSegWriteJson(const char *file, const CAT_UnifiedSegResult *res,
     json_array(fp, res->vr, res->n_gauss);
     fprintf(fp, ",\n  \"wp\": ");
     json_array(fp, res->wp, KB);
-    fprintf(fp, ",\n  \"ll\": %.9g,\n  \"n_samples\": %d,\n", res->ll, res->n_samples);
+    fprintf(fp, ",\n  ");
+    json_num(fp, "ll", "%.9g", res->ll, ",\n");
+    fprintf(fp, "  \"n_samples\": %d,\n", res->n_samples);
     nb = res->bias_coef ? res->bias_dims[0] * res->bias_dims[1] * res->bias_dims[2] : 0;
-    fprintf(fp, "  \"bias\": {\"model\": \"%s\", \"fwhm\": %g, \"reg\": %g, "
-                "\"dims\": [%d, %d, %d], \"coef\": ",
-            (res->bias_model == CAT_USEG_BIAS_DCT) ? "dct" : "spline", opts->biasfwhm,
-            opts->biasreg, nb ? res->bias_dims[0] : 0, nb ? res->bias_dims[1] : 0,
-            nb ? res->bias_dims[2] : 0);
+    fprintf(fp, "  \"bias\": {\"model\": \"%s\", ",
+            (res->bias_model == CAT_USEG_BIAS_DCT) ? "dct" : "spline");
+    json_num(fp, "fwhm", "%g", opts->biasfwhm, ", ");
+    json_num(fp, "reg", "%g", opts->biasreg, ", ");
+    fprintf(fp, "\"dims\": [%d, %d, %d], \"coef\": ", nb ? res->bias_dims[0] : 0,
+            nb ? res->bias_dims[1] : 0, nb ? res->bias_dims[2] : 0);
     json_array(fp, res->bias_coef, nb);
     fprintf(fp, "},\n  \"intensity_range\": ");
     json_array(fp, res->intensity_range, 2);
-    fprintf(fp, ",\n  \"noise\": {\"estimated\": %.6g, \"added\": %.6g, \"target\": %g, \"seed\": %u, "
-                "\"est_noise\": %g, \"est_noise_sd\": %.6g, \"est_noise_ref\": %.6g, "
-                "\"est_noise_type\": \"%s\"},\n",
-            res->noise_estimated, res->noise_added, opts->noise, opts->noise_seed, opts->est_noise,
-            res->est_noise_sd, res->est_noise_ref,
+    fprintf(fp, ",\n  \"noise\": {");
+    json_num(fp, "estimated", "%.6g", res->noise_estimated, ", ");
+    json_num(fp, "added", "%.6g", res->noise_added, ", ");
+    json_num(fp, "target", "%g", opts->noise, ", ");
+    fprintf(fp, "\"seed\": %u, ", opts->noise_seed);
+    json_num(fp, "est_noise", "%g", opts->est_noise, ", ");
+    json_num(fp, "est_noise_sd", "%.6g", res->est_noise_sd, ", ");
+    json_num(fp, "est_noise_ref", "%.6g", res->est_noise_ref, ", ");
+    fprintf(fp, "\"est_noise_type\": \"%s\"},\n  \"ornlm\": {",
             (res->est_noise_sd > 0) ? (res->est_noise_rician ? "rician" : "gaussian") : "none");
-    fprintf(fp, "  \"ornlm\": {\"noise_to_signal\": %.6g, \"h\": %.6g, \"weight\": %.6g},\n"
-                "  \"skullstripped\": %s,\n  \"head_coverage\": %.6g,\n",
-            res->ornlm_nsr, res->ornlm_h, res->ornlm_weight, res->skullstripped ? "true" : "false",
-            res->head_coverage);
+    json_num(fp, "noise_to_signal", "%.6g", res->ornlm_nsr, ", ");
+    json_num(fp, "h", "%.6g", res->ornlm_h, ", ");
+    json_num(fp, "weight", "%.6g", res->ornlm_weight, "},\n");
+    fprintf(fp, "  \"skullstripped\": %s,\n  ", res->skullstripped ? "true" : "false");
+    json_num(fp, "head_coverage", "%.6g", res->head_coverage, ",\n");
     fprintf(fp, "  \"pve\": {\"done\": %s, \"mean\": ", res->pve_done ? "true" : "false");
     json_array(fp, res->pve_mean, 3);
-    fprintf(fp, ", \"sd\": %.9g, \"head\": %s, \"gm_fit\": %.9g, \"gm_spatial\": %.9g, "
-                "\"gm_volume_ml\": %.6g, \"gm_corrected\": %s, \"gm_hist\": %.9g, \"mrf_weight\": %.6g, "
-                "\"mrf_noise_contrast\": %.6g},\n  \"volume_ml\": ",
-            res->pve_sd, res->pve_head_done ? "true" : "false", res->pve_gm_fit,
-            res->pve_gm_spatial, res->pve_gm_volume, res->pve_gm_corrected ? "true" : "false",
-            res->pve_gm_hist, res->pve_mrf_weight, res->pve_mrf_nsr);
+    fprintf(fp, ", ");
+    json_num(fp, "sd", "%.9g", res->pve_sd, ", ");
+    fprintf(fp, "\"head\": %s, ", res->pve_head_done ? "true" : "false");
+    json_num(fp, "gm_fit", "%.9g", res->pve_gm_fit, ", ");
+    json_num(fp, "gm_spatial", "%.9g", res->pve_gm_spatial, ", ");
+    json_num(fp, "gm_volume_ml", "%.6g", res->pve_gm_volume, ", ");
+    fprintf(fp, "\"gm_corrected\": %s, \"gm_voted\": %s, ",
+            res->pve_gm_corrected ? "true" : "false", res->pve_gm_voted ? "true" : "false");
+    json_num(fp, "gm_hist", "%.9g", res->pve_gm_hist, ", ");
+    json_num(fp, "mrf_weight", "%.6g", res->pve_mrf_weight, ", ");
+    json_num(fp, "mrf_noise_contrast", "%.6g", res->pve_mrf_nsr, "},\n  \"volume_ml\": ");
     json_array(fp, res->volume, KB);
     fprintf(fp, ",\n  \"volume_pve_ml\": ");
     json_array(fp, res->pve_volume, KB);
-    fprintf(fp, ",\n  \"tiv_ml\": %.9g,\n", res->volume[C_GM] + res->volume[C_WM] + res->volume[C_CSF]);
-    fprintf(fp, "  \"shooting\": {\"iterations\": %d, \"level_iterations\": [%d, %d, %d, %d, %d], "
-                "\"det_min\": %.6g, \"det_max\": %.6g, \"hotspot_corrections\": %d},\n",
+    fprintf(fp, ",\n  ");
+    json_num(fp, "tiv_ml", "%.9g", res->volume[C_GM] + res->volume[C_WM] + res->volume[C_CSF], ",\n");
+    fprintf(fp, "  \"shooting\": {\"iterations\": %d, \"level_iterations\": [%d, %d, %d, %d, %d], ",
             res->shoot.iterations, res->shoot.level_iterations[0], res->shoot.level_iterations[1],
             res->shoot.level_iterations[2], res->shoot.level_iterations[3],
-            res->shoot.level_iterations[4], res->shoot.det_min, res->shoot.det_max,
-            res->shoot.hotspot_corrections);
+            res->shoot.level_iterations[4]);
+    json_num(fp, "det_min", "%.6g", res->shoot.det_min, ", ");
+    json_num(fp, "det_max", "%.6g", res->shoot.det_max, ", ");
+    fprintf(fp, "\"hotspot_corrections\": %d},\n", res->shoot.hotspot_corrections);
     for (k = 0; k < KB; k++) v[k] = opts->ngaus[k];
     fprintf(fp, "  \"options\": {\"ngaus\": ");
     json_array(fp, v, KB);
-    fprintf(fp, ", \"samp\": %g, \"tol\": %g, \"affreg\": \"%s\", \"sanlm\": %s, \"mrf\": %g, "
-                "\"cleanup\": %d, \"pve\": %s, \"pve_gm_tol\": %g, \"pve_head\": %s, "
-                "\"regstr\": %g, \"reg_scale\": %g, \"lowres\": %g, ",
-            opts->samp, opts->tol,
+    fprintf(fp, ", ");
+    json_num(fp, "samp", "%g", opts->samp, ", ");
+    json_num(fp, "tol", "%g", opts->tol, ", ");
+    fprintf(fp, "\"affreg\": \"%s\", \"sanlm\": %s, ",
             affreg[(opts->affreg >= 0 && opts->affreg <= 4) ? opts->affreg : 0],
-            opts->sanlm ? "true" : "false", opts->mrf, opts->cleanup, opts->pve ? "true" : "false",
-            opts->pve_gm_tol, opts->pve_head ? "true" : "false", opts->shoot.regstr,
-            opts->shoot.reg_scale, opts->shoot.lowres);
-    fprintf(fp, "\"affine_weight\": %s, \"tpl_first\": %d, \"tpl_affine\": %d, \"wp_reg\": %g, "
-                "\"box\": %g, \"ornlm\": %s, \"ornlm_strength\": %g, \"est_filtered\": %s, "
-                "\"biasfwhm\": %g, \"pve_mrf\": %g, \"pve_gm_vote\": %s, \"skullstripped\": %d},\n",
-            opts->affine_weight ? "true" : "false", opts->tpl_first, opts->tpl_affine, opts->wp_reg,
-            opts->box, opts->ornlm ? "true" : "false", opts->ornlm_strength,
-            opts->est_filtered ? "true" : "false", opts->biasfwhm, opts->pve_mrf, opts->pve_gm_vote ? "true" : "false", opts->skullstripped);
-    fprintf(fp, "  \"time_s\": {\"filter\": %.2f, \"affine\": %.2f, \"estimation\": %.2f, "
-                "\"segmentation\": %.2f, \"total\": %.2f}\n}\n",
-            res->time_filter, res->time_affine, res->time_fit, res->time_write, res->time_total);
+            opts->sanlm ? "true" : "false");
+    json_num(fp, "mrf", "%g", opts->mrf, ", ");
+    fprintf(fp, "\"cleanup\": %d, \"pve\": %s, ", opts->cleanup, opts->pve ? "true" : "false");
+    json_num(fp, "pve_gm_tol", "%g", opts->pve_gm_tol, ", ");
+    fprintf(fp, "\"pve_head\": %s, ", opts->pve_head ? "true" : "false");
+    json_num(fp, "regstr", "%g", opts->shoot.regstr, ", ");
+    json_num(fp, "reg_scale", "%g", opts->shoot.reg_scale, ", ");
+    json_num(fp, "lowres", "%g", opts->shoot.lowres, ", ");
+    fprintf(fp, "\"affine_weight\": %s, \"tpl_first\": %d, \"tpl_affine\": %d, ",
+            opts->affine_weight ? "true" : "false", opts->tpl_first, opts->tpl_affine);
+    json_num(fp, "wp_reg", "%g", opts->wp_reg, ", ");
+    json_num(fp, "box", "%g", opts->box, ", ");
+    fprintf(fp, "\"ornlm\": %s, ", opts->ornlm ? "true" : "false");
+    json_num(fp, "ornlm_strength", "%g", opts->ornlm_strength, ", ");
+    fprintf(fp, "\"est_filtered\": %s, ", opts->est_filtered ? "true" : "false");
+    json_num(fp, "biasfwhm", "%g", opts->biasfwhm, ", ");
+    json_num(fp, "pve_mrf", "%g", opts->pve_mrf, ", ");
+    fprintf(fp, "\"pve_gm_vote\": %s, \"skullstripped\": %d, \"shoot_classes\": %d},\n",
+            opts->pve_gm_vote ? "true" : "false", opts->skullstripped, opts->shoot_classes);
+    fprintf(fp, "  \"time_s\": {");
+    json_num(fp, "filter", "%.2f", res->time_filter, ", ");
+    json_num(fp, "affine", "%.2f", res->time_affine, ", ");
+    json_num(fp, "estimation", "%.2f", res->time_fit, ", ");
+    json_num(fp, "segmentation", "%.2f", res->time_write, ", ");
+    json_num(fp, "total", "%.2f", res->time_total, "}\n}\n");
     return fclose(fp) ? 1 : 0;
 }
