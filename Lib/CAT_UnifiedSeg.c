@@ -235,6 +235,45 @@ select_float(float *a, ptrdiff_t n, ptrdiff_t k)
     return a[k];
 }
 
+/* The median of n finite values, as get_median_double() takes it (the mean
+ * of the two middle ones for even n), but in place: a is reordered, and
+ * nothing is allocated. */
+static double
+median_inplace(double *a, ptrdiff_t n)
+{
+    ptrdiff_t lo = 0, hi = n - 1, k = n / 2, i;
+    double m, lower;
+
+    while (lo < hi)
+    {
+        double p = a[lo + (hi - lo) / 2];
+        ptrdiff_t ii = lo, j = hi;
+        while (ii <= j)
+        {
+            while (a[ii] < p) ii++;
+            while (a[j] > p) j--;
+            if (ii <= j)
+            {
+                double t = a[ii];
+                a[ii] = a[j];
+                a[j] = t;
+                ii++;
+                j--;
+            }
+        }
+        if (k <= j) hi = j;
+        else if (k >= ii) lo = ii;
+        else break;
+    }
+    m = a[k];
+    if (n % 2) return m;
+    /* a[0..k-1] <= a[k]: the lower middle value is their maximum */
+    lower = a[0];
+    for (i = 1; i < k; i++)
+        if (a[i] > lower) lower = a[i];
+    return (lower + m) / 2.0;
+}
+
 /* splitmix64 and a normal deviate from it (Box-Muller) */
 static uint64_t
 rng_next(uint64_t *s)
@@ -1470,7 +1509,19 @@ typedef struct
     double *sum;      /* per slice */
     double *fd;       /* instead of lbf and bf: the field times wt */
     const float *wt;
+    unsigned char *fail; /* per slice: 1 where a worker got no memory */
 } bfield_ctx;
+
+/* 2 if a worker flagged a slice of fail (n slices) as not computed, else 0 */
+static int
+slices_failed(const unsigned char *fail, int n)
+{
+    int z;
+
+    for (z = 0; z < n; z++)
+        if (fail[z]) return 2;
+    return 0;
+}
 
 /* The field of the coefficients T on the lattice, slice by slice: the log
  * bias field and the bias field, or (fd) the field times a weight. */
@@ -1481,9 +1532,15 @@ bfield_range(void *p, int z0, int z1)
     const Lattice *L = c->L;
     int nb0 = L->nb[0], nb1 = L->nb[1], nb2 = L->nb[2], x, y, z, i, j, k;
     double *t1 = (double *)malloc(sizeof(double) * ((size_t)nb0 * nb1 + (size_t)L->d[0] * nb1));
-    double *tmp = t1 + (size_t)nb0 * nb1;
+    double *tmp;
 
-    if (!t1) return;
+    if (!t1)
+    {
+        /* its slices stay unwritten: the caller reports it */
+        if (z0 < z1) c->fail[z0] = 1;
+        return;
+    }
+    tmp = t1 + (size_t)nb0 * nb1;
     for (z = z0; z < z1; z++)
     {
         const double *b2 = L->B[2] + (size_t)z * nb2;
@@ -1534,6 +1591,7 @@ typedef struct
     const float *ff;  /* the same as float */
     int square;       /* with the squares of the basis functions */
     double *s2;       /* per slice: nb0*nb1 */
+    unsigned char *fail; /* per slice: 1 where a worker got no memory */
 } badj_ctx;
 
 /* The transpose of bfield_range() within the slices: s2 = (B1 x B0)' field */
@@ -1545,7 +1603,11 @@ badj_range(void *p, int z0, int z1)
     int nb0 = L->nb[0], nb1 = L->nb[1], m = nb0 * nb1, x, y, z, i, j;
     double *r = (double *)malloc(sizeof(double) * nb0);
 
-    if (!r) return;
+    if (!r)
+    {
+        if (z0 < z1) c->fail[z0] = 1;
+        return;
+    }
     for (z = z0; z < z1; z++)
     {
         double *s2 = c->s2 + (size_t)z * m;
@@ -1579,10 +1641,11 @@ badj_range(void *p, int z0, int z1)
 /* g = B' field for a field on the lattice (given as double or as float),
  * B the basis of all three axes; with square, of the squared basis
  * functions (the diagonal of B' diag(field) B).  s2 is scratch of
- * d[2]*nb0*nb1.  The slices are added in their order. */
-static void
+ * d[2]*nb0*nb1 and fail of d[2] bytes.  The slices are added in their order.
+ * Returns 2 if a worker got no memory, else 0. */
+static int
 basis_adjoint(const Lattice *L, const double *fd, const float *ff, int square, double *s2,
-              double *g, int nthreads)
+              unsigned char *fail, double *g, int nthreads)
 {
     badj_ctx c;
     int m = L->nb[0] * L->nb[1], nb2 = L->nb[2], z, k, a;
@@ -1592,7 +1655,10 @@ basis_adjoint(const Lattice *L, const double *fd, const float *ff, int square, d
     c.ff = ff;
     c.square = square;
     c.s2 = s2;
+    c.fail = fail;
+    memset(fail, 0, (size_t)L->d[2]);
     par_for(L->d[2], nthreads, badj_range, &c);
+    if (slices_failed(fail, L->d[2])) return 2;
     for (a = 0; a < L->nbt; a++) g[a] = 0.0;
     for (z = 0; z < L->d[2]; z++)
     {
@@ -1605,16 +1671,18 @@ basis_adjoint(const Lattice *L, const double *fd, const float *ff, int square, d
             for (a = 0; a < m; a++) g[a + m * k] += b * sz[a];
         }
     }
+    return 0;
 }
 
-/* Evaluate the bias field of L->T and its part of the log-likelihood. */
+/* Evaluate the bias field of L->T and its part of the log-likelihood;
+ * 2 without memory. */
 static int
 lattice_bias(Lattice *L, int nthreads)
 {
     bfield_ctx c;
     double *sum, ll = 0.0;
     size_t i;
-    int z;
+    int z, ret;
 
     if (L->nbt == 0)
     {
@@ -1626,7 +1694,8 @@ lattice_bias(Lattice *L, int nthreads)
         L->llrb = 0.0;
         return 0;
     }
-    sum = (double *)calloc(L->d[2], sizeof(double));
+    /* the sums of the slices, then a byte per slice for the workers' flags */
+    sum = (double *)calloc((size_t)L->d[2] * (sizeof(double) + 1), 1);
     if (!sum) return 2;
     c.L = L;
     c.T = L->T;
@@ -1635,7 +1704,13 @@ lattice_bias(Lattice *L, int nthreads)
     c.sum = sum;
     c.fd = NULL;
     c.wt = NULL;
+    c.fail = (unsigned char *)(sum + L->d[2]);
     par_for(L->d[2], nthreads, bfield_range, &c);
+    if ((ret = slices_failed(c.fail, L->d[2])))
+    {
+        free(sum);
+        return ret;
+    }
     for (z = 0; z < L->d[2]; z++) ll += sum[z];
     for (i = 0; i < (size_t)L->nbt; i++) ll -= 0.5 * L->C[i] * L->T[i] * L->T[i];
     L->llrb = ll;
@@ -2011,10 +2086,11 @@ typedef struct
 } State;
 
 /* H p = B' diag(wt2) B p + C p: the approximate Hessian of the bias update
- * applied to a vector, without forming it. */
-static void
-bias_hessian(const Lattice *L, const double *pv, double *field, double *s2, double *Hp,
-             int nthreads)
+ * applied to a vector, without forming it; fail is scratch of d[2] bytes.
+ * Returns 2 if a worker got no memory, else 0. */
+static int
+bias_hessian(const Lattice *L, const double *pv, double *field, double *s2,
+             unsigned char *fail, double *Hp, int nthreads)
 {
     bfield_ctx c;
     int i;
@@ -2025,9 +2101,13 @@ bias_hessian(const Lattice *L, const double *pv, double *field, double *s2, doub
     c.sum = NULL;
     c.fd = field;
     c.wt = L->wt2;
+    c.fail = fail;
+    memset(fail, 0, (size_t)L->d[2]);
     par_for(L->d[2], nthreads, bfield_range, &c);
-    basis_adjoint(L, field, NULL, 0, s2, Hp, nthreads);
+    if (slices_failed(fail, L->d[2])) return 2;
+    if (basis_adjoint(L, field, NULL, 0, s2, fail, Hp, nthreads)) return 2;
     for (i = 0; i < L->nbt; i++) Hp[i] += L->C[i] * pv[i];
+    return 0;
 }
 
 /* One Gauss-Newton step of the bias field with a line search (US eq. 34):
@@ -2043,12 +2123,14 @@ bias_step(State *S)
     int n = L->nbt, i, it, search, ret = 0, ok = 0;
     double *w, *x, *r, *z, *pv, *Hp, *dg, *oldT, *field, *s2;
     double armijo = 1.0, ll_prev, rz, rr0, rr;
+    unsigned char *fail;
 
     if (n == 0) return 0;
     w = (double *)malloc(sizeof(double) * 7 * (size_t)n);
     field = (double *)malloc(sizeof(double) * L->n);
     s2 = (double *)malloc(sizeof(double) * (size_t)L->d[2] * L->nb[0] * L->nb[1]);
-    if (!w || !field || !s2)
+    fail = (unsigned char *)malloc((size_t)L->d[2]);
+    if (!w || !field || !s2 || !fail)
     {
         ret = 2;
         goto done;
@@ -2062,8 +2144,12 @@ bias_step(State *S)
     oldT = dg + n;
 
     ll_prev = estep(L, &S->G, 2, S->acc, S->nthreads);
-    basis_adjoint(L, NULL, L->wt1, 0, s2, r, S->nthreads);
-    basis_adjoint(L, NULL, L->wt2, 1, s2, dg, S->nthreads);
+    if (basis_adjoint(L, NULL, L->wt1, 0, s2, fail, r, S->nthreads) ||
+        basis_adjoint(L, NULL, L->wt2, 1, s2, fail, dg, S->nthreads))
+    {
+        ret = 2;
+        goto done;
+    }
     rr0 = 0.0;
     for (i = 0; i < n; i++)
     {
@@ -2081,7 +2167,11 @@ bias_step(State *S)
     for (it = 0; it < 100 && rr0 > 0; it++)
     {
         double pHp = 0.0, alpha, rz1 = 0.0;
-        bias_hessian(L, pv, field, s2, Hp, S->nthreads);
+        if (bias_hessian(L, pv, field, s2, fail, Hp, S->nthreads))
+        {
+            ret = 2;
+            goto done;
+        }
         for (i = 0; i < n; i++) pHp += pv[i] * Hp[i];
         if (!(pHp > 0)) break;
         alpha = rz / pHp;
@@ -2132,6 +2222,7 @@ done:
     free(w);
     free(field);
     free(s2);
+    free(fail);
     return ret;
 }
 
@@ -2923,6 +3014,44 @@ pve_em_step(const State *S, const Pve *P, double m[3])
 #define GMH_STEP 0.01
 #define GMH_NIT 40       /* EM steps for the weights of every candidate */
 
+/* Phi(z1) - Phi(z0) of the standard normal for z0 <= z1, from the tail that
+ * keeps its digits */
+static double
+norm_cdf_diff(double z0, double z1)
+{
+    if (z0 > 0) return 0.5 * (erfc(z0 / M_SQRT2) - erfc(z1 / M_SQRT2));
+    if (z1 < 0) return 0.5 * (erfc(-z1 / M_SQRT2) - erfc(-z0 / M_SQRT2));
+    return 0.5 * (erf(z1 / M_SQRT2) - erf(z0 / M_SQRT2));
+}
+
+/* The integral of Phi from -inf to x: x Phi(x) + phi(x) */
+static double
+norm_cdf_int(double x)
+{
+    return 0.5 * x * erfc(-x / M_SQRT2) + exp(-0.5 * x * x) / sqrt(2.0 * M_PI);
+}
+
+/* Mean density over [y0, y1] of a Gaussian (m, sd) */
+static double
+bin_gauss(double y0, double y1, double m, double sd)
+{
+    return norm_cdf_diff((y0 - m) / sd, (y1 - m) / sd) / (y1 - y0);
+}
+
+/* Mean density over [y0, y1] of a uniform mixture between m0 and m1 blurred
+ * by a Gaussian of sd: (Phi((y - lo) / sd) - Phi((y - hi) / sd)) / (hi - lo)
+ * integrated over the bin */
+static double
+bin_mixture(double y0, double y1, double m0, double m1, double sd)
+{
+    double lo = (m0 < m1) ? m0 : m1, hi = (m0 < m1) ? m1 : m0, f;
+
+    f = (norm_cdf_int((y1 - lo) / sd) - norm_cdf_int((y0 - lo) / sd)) -
+        (norm_cdf_int((y1 - hi) / sd) - norm_cdf_int((y0 - hi) / sd));
+    f *= sd / ((hi - lo) * (y1 - y0));
+    return (f > 0) ? f : 0.0;
+}
+
 /* The intensity of pure grey matter from the histogram of the brain alone:
  * with pure CSF and WM and the variance of the model, the value that makes
  * the histogram most likely as a sum of the three pure tissues and the
@@ -2967,17 +3096,14 @@ pve_gm_histogram(const State *S, const Pve *P, double *est)
         m[0] = a;
         m[1] = a + rel * (b - a);
         m[2] = b;
+        /* the densities averaged over each bin, not taken at its centre:
+           near the variance floor a pure tissue is narrower than a bin, and
+           its density at the centres would alias with the grid */
         for (j = 0; j < GMH_NBIN; j++)
         {
-            double y = lo + (j + 0.5) * dy;
-            for (k = 0; k < 3; k++)
-            {
-                double d = (y - m[k]) / sd;
-                den[k][j] = exp(-0.5 * d * d) / (sd * sqrt(2.0 * M_PI));
-            }
-            for (k = 0; k < 2; k++)
-                den[3 + k][j] = fabs(erf((y - m[k]) / (sd * M_SQRT2)) - erf((y - m[k + 1]) / (sd * M_SQRT2))) /
-                                (2.0 * fabs(m[k + 1] - m[k]));
+            double y0 = lo + j * dy, y1 = y0 + dy;
+            for (k = 0; k < 3; k++) den[k][j] = bin_gauss(y0, y1, m[k], sd);
+            for (k = 0; k < 2; k++) den[3 + k][j] = bin_mixture(y0, y1, m[k], m[k + 1], sd);
         }
         for (it = 0; it <= GMH_NIT; it++)
         {
@@ -3549,7 +3675,7 @@ done:
 /* Sum over the 3x3x3 neighbourhood of every voxel, the border repeated:
  * 27 times MATLAB's smooth3(). */
 static int
-sum27(const unsigned char *in, unsigned short *out, const int d[3])
+sum27(const unsigned short *in, unsigned short *out, const int d[3])
 {
     size_t n = (size_t)d[0] * d[1] * d[2], nxy = (size_t)d[0] * d[1], v;
     unsigned short *t = (unsigned short *)malloc(sizeof(unsigned short) * n);
@@ -3559,7 +3685,7 @@ sum27(const unsigned char *in, unsigned short *out, const int d[3])
     for (z = 0; z < d[2]; z++)
         for (y = 0; y < d[1]; y++)
         {
-            const unsigned char *p = in + nxy * z + (size_t)d[0] * y;
+            const unsigned short *p = in + nxy * z + (size_t)d[0] * y;
             unsigned short *q = out + nxy * z + (size_t)d[0] * y;
             for (x = 0; x < d[0]; x++)
                 q[x] = (unsigned short)(p[x > 0 ? x - 1 : 0] + p[x] + p[x < d[0] - 1 ? x + 1 : x]);
@@ -3585,65 +3711,107 @@ sum27(const unsigned char *in, unsigned short *out, const int d[3])
     return 0;
 }
 
-/* Dilation of a 0/1 mask by its six face neighbours, nit times. */
-static int
-dilate6(unsigned char *m, const int d[3], int nit)
-{
-    size_t n = (size_t)d[0] * d[1] * d[2], nxy = (size_t)d[0] * d[1];
-    unsigned char *t = (unsigned char *)malloc(n);
-    int x, y, z, it;
-
-    if (!t) return 2;
-    for (it = 0; it < nit; it++)
-    {
-        memcpy(t, m, n);
-        for (z = 0; z < d[2]; z++)
-            for (y = 0; y < d[1]; y++)
-                for (x = 0; x < d[0]; x++)
-                {
-                    size_t v = x + (size_t)d[0] * y + nxy * z;
-                    if (t[v]) continue;
-                    if ((x > 0 && t[v - 1]) || (x < d[0] - 1 && t[v + 1]) ||
-                        (y > 0 && t[v - d[0]]) || (y < d[1] - 1 && t[v + d[0]]) ||
-                        (z > 0 && t[v - nxy]) || (z < d[2] - 1 && t[v + nxy]))
-                        m[v] = 1;
-                }
-    }
-    free(t);
-    return 0;
-}
-
-/* Opening of a 0/1 mask by a sphere of r mm; an empty mask stays empty. */
+/* MATLAB's smooth3(X) > th for X = off + sgn u, integers, with s the sum of
+ * u over the 3x3x3 neighbourhood (sum27()): the integer sum decides, except
+ * where it is 27 th exactly.  There the outcome is a matter of rounding, and
+ * it is MATLAB's, whose convn sums the neighbours times 1/27 in double in an
+ * order that depends on the class of X.  For uint8 (dbl 0) it adds the
+ * products in the column-major order of the kernel from the -1 neighbour;
+ * for double (dbl 1) it accumulates them by fused multiply-adds, z and x
+ * descending, y ascending.  Measured against R2023b: 159 of 159 ties of a
+ * uint8 map and 168 of 168 of three double maps; the best other order of
+ * the 48 got 151 and 158. */
 static void
-open_mm(unsigned char *m, const int d[3], const double vx[3], double r)
+smooth3_gt(const unsigned short *u, const unsigned short *s, int off, int sgn, int th, int dbl,
+           unsigned char *out, const int d[3])
 {
-    size_t n = (size_t)d[0] * d[1] * d[2], v;
-    int dd[3] = {d[0], d[1], d[2]}, any = 0;
-    double vv[3] = {vx[0], vx[1], vx[2]};
+    size_t nxy = (size_t)d[0] * d[1];
+    const long tie = 27L * th;
+    const int z0 = dbl ? 1 : -1, x0 = z0;
+    int x, y, z, i, j, l;
 
-    for (v = 0; v < n && !any; v++) any = m[v] != 0;
-    if (!any) return;
-    dist_open(m, dd, vv, r, 0.5, DT_UINT8);
-    for (v = 0; v < n; v++) m[v] = m[v] != 0;
+    for (z = 0; z < d[2]; z++)
+        for (y = 0; y < d[1]; y++)
+            for (x = 0; x < d[0]; x++)
+            {
+                size_t v = x + (size_t)d[0] * y + nxy * z;
+                long sx = 27L * off + (long)sgn * (long)s[v];
+                double acc = 0.0;
+                volatile double prod;
+
+                if (sx != tie)
+                {
+                    out[v] = sx > tie;
+                    continue;
+                }
+                for (i = 0; i < 3; i++)
+                    for (j = 0; j < 3; j++)
+                        for (l = 0; l < 3; l++)
+                        {
+                            int zz = z + (dbl ? z0 - i : z0 + i), yy = y - 1 + j;
+                            int xx = x + (dbl ? x0 - l : x0 + l);
+                            double val;
+                            if (zz < 0) zz = 0;
+                            if (zz > d[2] - 1) zz = d[2] - 1;
+                            if (yy < 0) yy = 0;
+                            if (yy > d[1] - 1) yy = d[1] - 1;
+                            if (xx < 0) xx = 0;
+                            if (xx > d[0] - 1) xx = d[0] - 1;
+                            val = (double)(off + sgn * (int)u[xx + (size_t)d[0] * yy + nxy * zz]);
+                            if (dbl)
+                                acc = fma(val, 1.0 / 27.0, acc);
+                            else
+                            {
+                                /* a separate, volatile product: fused into
+                                   a multiply-add it rounds differently */
+                                prod = val * (1.0 / 27.0);
+                                acc += prod;
+                            }
+                        }
+                out[v] = acc > (double)th;
+            }
 }
 
-/* The share smooth3(1 - mask)^4 of a class that leaves it, as 0..255: 0
- * inside the mask, 1 a voxel away from it, soft in between. */
+/* The share smooth3(1 - mask)^4 of a class that leaves it: cnt receives the
+ * number of voxels of the 3x3x3 neighbourhood outside the mask, the share is
+ * (cnt / 27)^4 -- 0 inside the mask, 1 a voxel away from it -- and out that
+ * share as 0..255. */
 static int
-leave_share(const unsigned char *mask, unsigned short *s16, unsigned char *out, const int d[3])
+leave_share(const unsigned char *mask, unsigned short *u, unsigned short *cnt,
+            unsigned char *out, const int d[3])
 {
     size_t n = (size_t)d[0] * d[1] * d[2], v;
     int ret;
 
-    for (v = 0; v < n; v++) out[v] = !mask[v];
-    if ((ret = sum27(out, s16, d))) return ret;
+    for (v = 0; v < n; v++) u[v] = !mask[v];
+    if ((ret = sum27(u, cnt, d))) return ret;
     for (v = 0; v < n; v++)
     {
-        double f = (double)s16[v] / 27.0;
+        double f = (double)cnt[v] / 27.0;
         f *= f;
         out[v] = (unsigned char)floor(255.0 * f * f + 0.5);
     }
     return 0;
+}
+
+/* Move the share (cnt / 27)^4 of class 'from' to class 'to', in 8 bits as
+ * uint8(single(P) .* share) and a saturating sum do in MATLAB. */
+static void
+move_share(unsigned char *from, unsigned char *to, const unsigned short *cnt, size_t n)
+{
+    size_t v;
+
+    for (v = 0; v < n; v++)
+    {
+        double f = (double)cnt[v] / 27.0;
+        int q, c;
+        if (!cnt[v]) continue;
+        f *= f;
+        q = (int)floor(from[v] * f * f + 0.5);
+        c = to[v] + q;
+        from[v] = (unsigned char)(from[v] - q);
+        to[v] = (unsigned char)(c > 255 ? 255 : c);
+    }
 }
 
 /**
@@ -3653,18 +3821,23 @@ leave_share(const unsigned char *mask, unsigned short *s16, unsigned char *out, 
  * it assumes that the brain is one smooth connected body, and moves what does
  * not fit that between the classes instead of discarding it.
  *
- *  1. Grey and white matter that an opening by 1.2 mm removes (meninges,
- *     vessels, thin bridges into the skull) and that is not part of the large
- *     component of certain brain tissue becomes CSF.
- *  2. Brain (CSF included) that an opening by 2.9 mm removes, or that lies
- *     more than two voxels from the main body opened by 2 mm (eye balls),
- *     becomes bone.
- *  3. Bone that an opening of everything that is not brain by 2 mm removes,
- *     i.e. thin bone inside the brain, becomes CSF.
+ *  1. Grey and white matter that a distance opening by 1.2 mm removes
+ *     (meninges, vessels, thin bridges into the skull) and that is not part
+ *     of the large component of certain brain tissue becomes CSF.
+ *  2. Brain (CSF included) that a distance opening by 2.9 mm removes, or
+ *     that lies more than two voxels from the main body opened by 2 mm (eye
+ *     balls), becomes bone.
+ *  3. Bone that a distance opening of everything that is not brain by 2 mm
+ *     removes, i.e. thin bone inside the brain, becomes CSF.
  *
- * Every mask is dilated by a voxel to keep the partial volumes, and its edge
- * is softened: a class loses the share smooth3(1 - mask)^4.  The radii are
- * CAT's, in mm.
+ * Every mask is dilated to keep the partial volumes (by one voxel, the eye
+ * mask by two), and its edge is softened: a class loses the share
+ * smooth3(1 - mask)^4.  The morphology is CAT12's cat_vol_morph ('do', 'dd',
+ * 'lo', 'l'), radii and all: the dilations count voxels, and the kernels of
+ * the openings span round(r) voxels to each side, so below 1 mm they reach
+ * less far than r mm.  The shares between the steps are moved in 8 bits, as
+ * in MATLAB; the result is kept as shares rather than as moved classes, and
+ * the final pass applies them to the posteriors.
  *
  * \param S    (in)  state: dimensions, voxel size
  * \param P    (in)  KB volumes of posteriors, 0..255, before clean_gwc()
@@ -3678,7 +3851,7 @@ clean_brain(const State *S, const unsigned char *P, const unsigned char *keep, u
     const int *d = S->dims;
     size_t n = (size_t)d[0] * d[1] * d[2], v;
     unsigned char *cls[4], *m = NULL, *t = NULL, *e = NULL;
-    unsigned short *s16 = NULL;
+    unsigned short *u = NULL, *s16 = NULL;
     static const int idx[4] = {C_GM, C_WM, C_CSF, C_BONE};
     int k, ret = 2;
 
@@ -3686,8 +3859,9 @@ clean_brain(const State *S, const unsigned char *P, const unsigned char *keep, u
     m = (unsigned char *)malloc(n);
     t = (unsigned char *)malloc(n);
     e = (unsigned char *)malloc(n);
+    u = (unsigned short *)malloc(sizeof(unsigned short) * n);
     s16 = (unsigned short *)malloc(sizeof(unsigned short) * n);
-    if (!cls[0] || !cls[1] || !cls[2] || !cls[3] || !m || !t || !e || !s16) goto done;
+    if (!cls[0] || !cls[1] || !cls[2] || !cls[3] || !m || !t || !e || !u || !s16) goto done;
 
     /* the classes as clean_gwc() leaves them */
     for (v = 0; v < n; v++)
@@ -3701,77 +3875,62 @@ clean_brain(const State *S, const unsigned char *P, const unsigned char *keep, u
         for (k = 0; k < 4; k++) cls[k][v] = (unsigned char)floor(255.0 * q[idx[k]] / sq + 0.5);
     }
 
-    /* 1. thin grey and white matter to CSF */
+    /* 1. thin grey and white matter to CSF:
+     *    max(lab(Pb > 240), dd(do(smooth3(Pb) > 128, 1.2 mm), 1)) */
     for (v = 0; v < n; v++)
     {
         int pb = cls[0][v] + cls[1][v];
-        t[v] = (unsigned char)(pb > 255 ? 255 : pb);
+        if (pb > 255) pb = 255;
+        u[v] = (unsigned short)pb;
         m[v] = pb > 240;
     }
     cat12_vol_morph_lab(m, d);
-    if ((ret = sum27(t, s16, d))) goto done;
-    for (v = 0; v < n; v++) t[v] = s16[v] > 128 * 27;
-    open_mm(t, d, S->vx, 1.2);
-    if ((ret = dilate6(t, d, 1))) goto done;
+    if ((ret = sum27(u, s16, d))) goto done;
+    smooth3_gt(u, s16, 0, 1, 128, 0, t, d);
+    cat12_vol_morph_distopen(t, d, 1.2, S->vx);
+    cat12_vol_morph_distdilate(t, d, 1.0, NULL);
     for (v = 0; v < n; v++) m[v] = m[v] || t[v];
-    if ((ret = leave_share(m, s16, mv, d))) goto done;
-    for (v = 0; v < n; v++)
-    {
-        double f = mv[v] / 255.0;
-        for (k = 0; k < 2; k++)
-        {
-            int q = (int)floor(cls[k][v] * f + 0.5), c = cls[2][v] + q;
-            cls[k][v] = (unsigned char)(cls[k][v] - q);
-            cls[2][v] = (unsigned char)(c > 255 ? 255 : c);
-        }
-    }
+    if ((ret = leave_share(m, u, s16, mv, d))) goto done;
+    for (k = 0; k < 2; k++) move_share(cls[k], cls[2], s16, n);
 
-    /* 2. thin brain, and what lies apart from its main body, to bone */
+    /* 2. thin brain, and what lies apart from its main body, to bone:
+     *    dd(lo(Pb > 128, 2 mm), 2) .* max(lab(Pb == 255),
+     *    dd(do(smooth3(Pb) > 192, 2.9 mm), 1)) */
     for (v = 0; v < n; v++)
     {
         int pb = cls[0][v] + cls[1][v] + cls[2][v];
-        t[v] = (unsigned char)(pb > 255 ? 255 : pb);
-        m[v] = pb >= 255;
+        if (pb > 255) pb = 255;
+        u[v] = (unsigned short)pb;
+        m[v] = pb == 255;
         e[v] = pb > 128;
     }
     cat12_vol_morph_open(e, d, 2.0, S->vx);
     cat12_vol_morph_lab(e, d);
-    if ((ret = dilate6(e, d, 2))) goto done;
+    cat12_vol_morph_distdilate(e, d, 2.0, NULL);
     cat12_vol_morph_lab(m, d);
-    if ((ret = sum27(t, s16, d))) goto done;
-    for (v = 0; v < n; v++) t[v] = s16[v] > 192 * 27;
-    open_mm(t, d, S->vx, 2.9);
-    if ((ret = dilate6(t, d, 1))) goto done;
+    if ((ret = sum27(u, s16, d))) goto done;
+    smooth3_gt(u, s16, 0, 1, 192, 0, t, d);
+    cat12_vol_morph_distopen(t, d, 2.9, S->vx);
+    cat12_vol_morph_distdilate(t, d, 1.0, NULL);
     for (v = 0; v < n; v++) m[v] = e[v] && (m[v] || t[v]);
-    if ((ret = leave_share(m, s16, mv + n, d))) goto done;
-    for (v = 0; v < n; v++)
-    {
-        double f = mv[n + v] / 255.0;
-        for (k = 0; k < 3; k++)
-        {
-            int q = (int)floor(cls[k][v] * f + 0.5), b = cls[3][v] + q;
-            cls[k][v] = (unsigned char)(cls[k][v] - q);
-            cls[3][v] = (unsigned char)(b > 255 ? 255 : b);
-        }
-    }
+    if ((ret = leave_share(m, u, s16, mv + n, d))) goto done;
+    for (k = 0; k < 3; k++) move_share(cls[k], cls[3], s16, n);
 
-    /* 3. thin bone inside the brain to CSF */
-    for (v = 0; v < n; v++)
-    {
-        int pb = cls[0][v] + cls[1][v] + cls[2][v];
-        t[v] = (unsigned char)(255 - (pb > 255 ? 255 : pb));
-    }
-    if ((ret = sum27(t, s16, d))) goto done;
-    for (v = 0; v < n; v++) t[v] = s16[v] > 192 * 27;
-    open_mm(t, d, S->vx, 2.0);
-    if ((ret = dilate6(t, d, 1))) goto done;
-    ret = leave_share(t, s16, mv + 2 * n, d);
+    /* 3. thin bone inside the brain to CSF: dd(do(smooth3(255 - Pb) > 192,
+     *    2 mm), 1) with Pb the sum of the brain classes, not saturated here */
+    for (v = 0; v < n; v++) u[v] = (unsigned short)(cls[0][v] + cls[1][v] + cls[2][v]);
+    if ((ret = sum27(u, s16, d))) goto done;
+    smooth3_gt(u, s16, 255, -1, 192, 1, t, d);
+    cat12_vol_morph_distopen(t, d, 2.0, S->vx);
+    cat12_vol_morph_distdilate(t, d, 1.0, NULL);
+    ret = leave_share(t, u, s16, mv + 2 * n, d);
 
 done:
     for (k = 0; k < 4; k++) free(cls[k]);
     free(m);
     free(t);
     free(e);
+    free(u);
     free(s16);
     return ret;
 }
@@ -3885,8 +4044,10 @@ gms_range(void *p, int z0, int z1)
 /* The intensity of pure grey matter from the codes of the first pass, as a
  * share of the way from pure CSF to pure white matter, and the volume in ml
  * it is taken from.  Returns 1 with an estimate, 0 without one (less than
- * GMS_MIN_ML), -1 without memory.  The mode is that of the histogram smoothed with a Gaussian
- * of two bins. */
+ * GMS_MIN_ML, or a mode within the smoothing width of the ends of the
+ * selection, where a histogram without a mode of its own peaks), -1 without
+ * memory.  The mode is that of the histogram smoothed with a Gaussian of two
+ * bins. */
 static int
 gm_spatial(const State *S, const unsigned char *gms, double *rel, double *ml)
 {
@@ -3958,6 +4119,9 @@ gm_spatial(const State *S, const unsigned char *gms, double *rel, double *ml)
         if (sm[i] > sm[best]) best = i;
     }
     *rel = (best + 0.5) / GMS_NBIN;
+    /* only the bins between the CSF and the WM side can hold voxels */
+    if (best <= (int)(GMS_CSF * GMS_NBIN) + 2 || best >= (int)((1.0 - GMS_WM) * GMS_NBIN) - 2)
+        return 0;
     return 1;
 }
 
@@ -4369,7 +4533,9 @@ gm_check(State *S, unsigned char *gms, const unsigned char *keep, Pve *P,
     if (!got)
     {
         if (res) res->pve_gm_volume = ml;
-        if (S->o.verbose)
+        if (S->o.verbose && ml >= GMS_MIN_ML)
+            printf("Grey matter: no spatial estimate (its mode %.2f lies at the edge)\n", rel);
+        else if (S->o.verbose)
             printf("Grey matter: no spatial estimate (%.1f ml of its inside)\n", ml);
         return 0;
     }
@@ -4552,10 +4718,12 @@ pmrf_write_range(void *p, int z0, int z1)
  * contrasts (mrfauto of cat_spm_preproc_write8.m): the robust SD of the
  * residual to the mean of the six neighbours, over the voxels that the model
  * calls a pure tissue and whose six neighbours are the same pure tissue.  The
- * mean of six carries a sixth of the variance, hence sqrt(1 + 1/6).  Returns
- * a negative value without enough such voxels. */
-static double
-pmrf_noise(const State *S, const Pve *P, const float *y, const float *pt, const float *F)
+ * mean of six carries a sixth of the variance, hence sqrt(1 + 1/6).  *nsr is
+ * negative without enough such voxels or without contrast.  Returns 2 without
+ * memory, else 0. */
+static int
+pmrf_noise(const State *S, const Pve *P, const float *y, const float *pt, const float *F,
+           double *nsr)
 {
     const int *d = S->dims;
     size_t n = (size_t)d[0] * d[1] * d[2], nxy = (size_t)d[0] * d[1], v, nr = 0, i;
@@ -4563,7 +4731,8 @@ pmrf_noise(const State *S, const Pve *P, const float *y, const float *pt, const 
     double *r = NULL, med, sig, con;
     int x, yy, z, k;
 
-    if (!lab) return -1.0;
+    *nsr = -1.0;
+    if (!lab) return 2;
     for (v = 0; v < n; v++)
     {
         double pr[3], post[6], t1[3], t2[3];
@@ -4580,7 +4749,7 @@ pmrf_noise(const State *S, const Pve *P, const float *y, const float *pt, const 
     if (!r)
     {
         free(lab);
-        return -1.0;
+        return 2;
     }
     nr = 0;
     for (z = 1; z < d[2] - 1; z++)
@@ -4597,18 +4766,19 @@ pmrf_noise(const State *S, const Pve *P, const float *y, const float *pt, const 
                                           y[v - nxy] + y[v + nxy]) / 6.0;
             }
     free(lab);
-    if (nr < 100 || nr > (size_t)INT_MAX)
+    if (nr < 100)
     {
         free(r);
-        return -1.0;
+        return 0;
     }
-    med = get_median_double(r, (int)nr, 0);
+    med = median_inplace(r, (ptrdiff_t)nr);
     for (i = 0; i < nr; i++) r[i] = fabs(r[i] - med);
-    sig = 1.4826 * get_median_double(r, (int)nr, 0) / sqrt(1.0 + 1.0 / 6.0);
+    sig = 1.4826 * median_inplace(r, (ptrdiff_t)nr) / sqrt(1.0 + 1.0 / 6.0);
     free(r);
     con = fabs(P->m[1] - P->m[0]);
     if (fabs(P->m[2] - P->m[1]) < con) con = fabs(P->m[2] - P->m[1]);
-    return (con > 0) ? sig / con : -1.0;
+    if (con > 0) *nsr = sig / con;
+    return 0;
 }
 
 /* The MRF of the partial volume model on the fractions of the final pass;
@@ -4620,8 +4790,8 @@ pve_mrf(State *S, write_ctx *wc, CAT_UnifiedSegResult *res)
     double t0 = wall_time(), nsr, w, sa = 0.0;
     int k, it;
 
-    nsr = pmrf_noise(S, wc->P, wc->my, wc->mpt, wc->mF);
-    if (nsr < 0) return 2;
+    /* without an estimate the automatic weight is 0 */
+    if (pmrf_noise(S, wc->P, wc->my, wc->mpt, wc->mF, &nsr)) return 2;
     if (S->o.pve_mrf > 0)
         w = S->o.pve_mrf;
     else
@@ -4968,7 +5138,10 @@ head_anchors(const State *S, const AffLat *A, double cs[3], double ct[3])
  * brighter than the median of those at least as bright as the median of the
  * image, which cat_run_job.m puts onto [0 -20 -15] mm, the centre of mass of
  * MNI space, before its first affine registration.  Taken from the voxels of
- * the coarse lattice, zeros included as there. */
+ * the coarse lattice with zeros counted and NaN left out, as
+ * cat_stat_nanmedian() does there -- so a background of zeros and one of NaN
+ * give different starts (measured: only those three starts differ, and the
+ * registration by less than 0.01 in zoom). */
 static const double com_mni[3] = {0.0, -20.0, -15.0};
 
 static int
@@ -5320,7 +5493,18 @@ prepare_images(State *S, const float *src, float **clean_own, float **est_own,
      * it is */
     if (S->o.est_noise < 0) S->o.est_noise = S->est_is_filtered ? EST_NOISE_FILTERED : 0.0;
     target = S->o.noise * range;
-    if (target > sd) add = sqrt(target * target - sd * sd);
+    if (target > 0)
+    {
+        /* the noise is added to the estimation image, so it is that image
+           whose noise counts: the filtered one if the parameters come from it */
+        double sde = sd;
+        if (S->est != src)
+        {
+            sde = estimate_noise(S->est, S->dims, S->mask, S->range[0] + 0.1 * range);
+            if (sde < 0) return 2;
+        }
+        if (target > sde) add = sqrt(target * target - sde * sde);
+    }
     if (add > 0)
     {
         noise_ctx c;

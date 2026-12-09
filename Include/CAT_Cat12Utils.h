@@ -158,6 +158,42 @@ extern "C"
                               const double vx[3]);
 
     /**
+     * \brief Dilation of CAT12's cat_vol_morph(vol, 'dd', n, vx) ('distdilate').
+     *
+     * Cropped to the bounding box plus round((round(n)+1)/vx) voxels.  For
+     * round(n) > 5 the voxels within n mm (cat_vbdist); otherwise the
+     * convolution with the kernel max(0, n - max(0, d - 0.5)), d the distance
+     * in mm, thresholded at 0.5.  That kernel spans round(n) voxels to every
+     * side whatever the voxel size, so below 1 mm it reaches less far than n
+     * mm and is nearly a box -- as in CAT12.  Nothing happens if
+     * round(n) <= 0.
+     *
+     * \param vol  (in/out) binary volume; non-zero is foreground, written as 0/1
+     * \param dims (in)     {nx, ny, nz}
+     * \param n    (in)     distance in mm
+     * \param vx   (in)     voxel size in mm; NULL is {1,1,1}, the default of the
+     *                      original, which makes n a number of voxels
+     */
+    void cat12_vol_morph_distdilate(unsigned char *vol, const int dims[3], double n,
+                                    const double vx[3]);
+
+    /**
+     * \brief Opening of CAT12's cat_vol_morph(vol, 'do', n, vx) ('distopen').
+     *
+     * ~distclose(~vol): the closing of the background (see
+     * cat12_vol_morph_labdistclose(), without the hole filling), so the
+     * region outside the volume counts as foreground.  Uses
+     * cat12_vol_morph_distdilate() and shares its limit below 1 mm.
+     *
+     * \param vol  (in/out) binary volume; non-zero is foreground, written as 0/1
+     * \param dims (in)     {nx, ny, nz}
+     * \param n    (in)     distance in mm
+     * \param vx   (in)     voxel size in mm; NULL is {1,1,1}
+     */
+    void cat12_vol_morph_distopen(unsigned char *vol, const int dims[3], double n,
+                                  const double vx[3]);
+
+    /**
      * \brief Closing and hole filling of CAT12's cat_vol_morph(vol, 'ldc', n, vx).
      *
      * 'distclose' followed by ~lab(~vol), which fills every background

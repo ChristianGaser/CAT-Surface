@@ -1030,6 +1030,42 @@ cat12_vol_morph_open(unsigned char *vol, const int dims[3], double n, const doub
 }
 
 /**
+ * \brief Dilation of CAT12's cat_vol_morph(vol, 'dd', n, vx): m_distdilate().
+ *
+ * \param vol  (in/out) binary volume; non-zero is foreground, written as 0/1
+ * \param dims (in)     {nx, ny, nz}
+ * \param n    (in)     distance in mm
+ * \param vx   (in)     voxel size in mm; NULL is {1,1,1}
+ */
+void
+cat12_vol_morph_distdilate(unsigned char *vol, const int dims[3], double n, const double vx[3])
+{
+    double v[3];
+
+    get_vx(vx, v);
+    binarize(vol, NVOX(dims));
+    m_distdilate(vol, dims, n, v);
+}
+
+/**
+ * \brief Opening of CAT12's cat_vol_morph(vol, 'do', n, vx): m_distopen().
+ *
+ * \param vol  (in/out) binary volume; non-zero is foreground, written as 0/1
+ * \param dims (in)     {nx, ny, nz}
+ * \param n    (in)     distance in mm
+ * \param vx   (in)     voxel size in mm; NULL is {1,1,1}
+ */
+void
+cat12_vol_morph_distopen(unsigned char *vol, const int dims[3], double n, const double vx[3])
+{
+    double v[3];
+
+    get_vx(vx, v);
+    binarize(vol, NVOX(dims));
+    m_distopen(vol, dims, n, v);
+}
+
+/**
  * \brief Closing and hole filling of CAT12's cat_vol_morph(vol, 'ldc', n, vx).
  *
  * m_distclose(), then ~lab(~vol).  The 'lab' inside gets n as its n(1), which
