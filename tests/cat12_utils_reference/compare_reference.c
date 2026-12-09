@@ -256,6 +256,10 @@ main(int argc, char **argv)
                 cat12_vol_morph_labdistclose(vol, d, p[0], vx);
             else if (strcmp(func, "ldo") == 0)
                 cat12_vol_morph_labdistopen(vol, d, p[0], vx);
+            else if (strcmp(func, "distdilate") == 0)
+                cat12_vol_morph_distdilate(vol, d, p[0], vx);
+            else if (strcmp(func, "distopen") == 0)
+                cat12_vol_morph_distopen(vol, d, p[0], vx);
             else
             {
                 fprintf(stderr, "unknown function %s\n", func);

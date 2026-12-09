@@ -267,6 +267,37 @@ test_labdistopen_and_open(void)
 }
 
 static void
+test_distdilate_distopen(void)
+{
+    int d[3] = {30, 30, 30};
+    unsigned char *v = (unsigned char *)calloc(nvox(d), 1);
+    double h[3] = {0.5, 0.5, 0.5};
+
+    /* without vx the distance is in voxels: the face neighbours at 1, and
+     * at 2 everything within sqrt(3) plus the voxels two steps along an axis */
+    v[IDX(15, 15, 15, d)] = 1;
+    cat12_vol_morph_distdilate(v, d, 1.0, NULL);
+    MU_ASSERT("'dd' 1 adds the six face neighbours", count(v, nvox(d)) == 7);
+    memset(v, 0, nvox(d));
+    v[IDX(15, 15, 15, d)] = 1;
+    cat12_vol_morph_distdilate(v, d, 2.0, NULL);
+    MU_ASSERT("'dd' 2 reaches the corners and two steps along the axes",
+              count(v, nvox(d)) == 33 && v[IDX(16, 16, 16, d)] && v[IDX(17, 15, 15, d)] &&
+                  !v[IDX(17, 16, 15, d)]);
+
+    /* the kernel spans round(n) voxels whatever their size: at 0.5 mm an
+     * opening by 2.9 mm erodes 3 voxels, so a slab 7 voxels (3.5 mm) thick
+     * survives it, while a slab of 5 does not */
+    memset(v, 0, nvox(d));
+    box(v, d, 5, 11, 2, 27, 2, 27);
+    box(v, d, 18, 22, 2, 27, 2, 27);
+    cat12_vol_morph_distopen(v, d, 2.9, h);
+    MU_ASSERT("'do' below 1 mm reaches round(n) voxels",
+              v[IDX(8, 15, 15, d)] && !v[IDX(20, 15, 15, d)]);
+    free(v);
+}
+
+static void
 test_vbdist(void)
 {
     int d[3] = {12, 11, 10}, x, y, z, bad = 0, badi = 0;
@@ -430,6 +461,7 @@ main(void)
     MU_RUN_TEST(test_lab);
     MU_RUN_TEST(test_labdistclose_fills);
     MU_RUN_TEST(test_labdistopen_and_open);
+    MU_RUN_TEST(test_distdilate_distopen);
     MU_RUN_TEST(test_vbdist);
     MU_RUN_TEST(test_div);
     MU_RUN_TEST(test_localstat);

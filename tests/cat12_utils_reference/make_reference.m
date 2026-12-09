@@ -5,7 +5,8 @@ function make_reference(outdir)
 %
 %  Runs the CAT12/CAT26 helpers that the safeguards of run_Shooting
 %  (cat_main_registration.m) call -- cat_vol_smooth3X, cat_vol_div,
-%  cat_vol_morph ('l', 'd', 'o', 'ldc', 'ldo'), cat_vol_localstat,
+%  cat_vol_morph ('l', 'd', 'o', 'ldc', 'ldo', and the 'dd' and 'do' of
+%  cleanup_brain in cat_spm_preproc_write8.m), cat_vol_localstat,
 %  cat_vol_laplace3R and cat_vbdist -- on synthetic inputs at the five
 %  registration grid sizes and writes raw inputs and outputs (float32 or
 %  uint8, MATLAB order) plus manifest.txt to outdir.  compare_reference.c
@@ -178,6 +179,20 @@ function make_reference(outdir)
   addcase(ctx, 'X_B2_ldc_7.3', 'ldc', d, [7.3 1 1 1], uint8(B2), [], uint8(cat_vol_morph(B2, 'ldc', 7.3) > 0.5));
   addcase(ctx, 'X_B1_labmulti_abs', 'labmulti', d, [4 -50], uint8(B1), [], uint8(cat_vol_morph(B1, 'l', [4 -50]) > 0.5));
   addcase(ctx, 'X_B1_labmulti_abs2', 'labmulti', d, [6 200], uint8(B1), [], uint8(cat_vol_morph(B1, 'l', [6 200]) > 0.5));
+  % 'dd' and 'do' as cleanup_brain of cat_spm_preproc_write8.m calls them:
+  % dilations without vx (voxels), openings by 1.2, 2 and 2.9 mm at voxel
+  % sizes below and at 1 mm, where the kernel spans round(n) voxels
+  for rr = [1 2 7]
+    addcase(ctx, sprintf('X_B2_dd_%g', rr), 'distdilate', d, [rr 1 1 1], uint8(B2), [], uint8(cat_vol_morph(B2, 'dd', rr)));
+  end
+  for vv = [0.5 0.75 1]
+    for rr = [1.2 2 2.9 6.5]
+      addcase(ctx, sprintf('X_B2_do_%g_%g', rr, vv), 'distopen', d, [rr vv vv vv], uint8(B2), [], ...
+        uint8(cat_vol_morph(B2, 'do', rr, [vv vv vv])));
+    end
+  end
+  addcase(ctx, 'X_B1_dd_aniso', 'distdilate', d, [2.9 0.94 0.94 1.2], uint8(B1), [], uint8(cat_vol_morph(B1, 'dd', 2.9, [0.94 0.94 1.2])));
+  addcase(ctx, 'X_B1_do_aniso', 'distopen', d, [2.9 0.94 0.94 1.2], uint8(B1), [], uint8(cat_vol_morph(B1, 'do', 2.9, [0.94 0.94 1.2])));
 
   % distance transform: non-dyadic and anisotropic voxels, masks
   for vx = {[1 1 1], [1.5 1.5 1.5], [1 1.3 2], [0.7 0.7 0.7]}
@@ -237,6 +252,8 @@ function make_reference(outdir)
     addcase(ctx, ['S_' nm '_ldc'], 'ldc', d, [4.8 1 1 1], uint8(B), [], uint8(cat_vol_morph(B, 'ldc', 4.8) > 0.5));
     addcase(ctx, ['S_' nm '_ldc8'], 'ldc', d, [8 1 1 1], uint8(B), [], uint8(cat_vol_morph(B, 'ldc', 8) > 0.5));
     addcase(ctx, ['S_' nm '_ldo'], 'ldo', d, [3 1.5 1.5 1.5], uint8(B), [], uint8(cat_vol_morph(B, 'ldo', 3, 1.5) > 0.5));
+    addcase(ctx, ['S_' nm '_dd'], 'distdilate', d, [2 1 1 1], uint8(B), [], uint8(cat_vol_morph(B, 'dd', 2)));
+    addcase(ctx, ['S_' nm '_do'], 'distopen', d, [2.9 0.5 0.5 0.5], uint8(B), [], uint8(cat_vol_morph(B, 'do', 2.9, 0.5)));
   end
 
   % smoothing of small volumes and special filter sizes
