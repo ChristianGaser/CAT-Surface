@@ -1610,7 +1610,10 @@ A noise-free image makes the model degenerate, as known: on a phantom built from
 takes every partial volume (SD 26). `noise` adds Gaussian noise to the image the parameters are
 estimated from until its noise SD (median absolute Haar detail / 0.6745) reaches that fraction of
 the 1-99% intensity range; an image that is noisier already is left alone, and the segmentation
-is always computed from the image without it, with the variances the noise gave:
+is always computed from the image without it, with the variances the noise gave. The noise is
+measured on the image it is added to -- the filtered one where the parameters come from it
+(`est_filtered`); it used to be measured on the image as it came, which reads the noise the
+filter has removed and adds too little:
 
 | phantom, `noise` | 0 | 0.01 | 0.02 | 0.05 |
 | --- | --- | --- | --- | --- |
@@ -1714,7 +1717,10 @@ four codes: not brain or darker than 30% of the way from pure CSF to pure WM (th
 within 10% of WM (the WM side), in between, or in between and grey matter by the deformed
 templates (its prior is the largest of the three brain classes). The estimate is the mode of the
 intensity of the voxels of the last kind that keep 0.75 mm, and at least one voxel, from both
-sides, with voxels beyond the reach of the cleanup's mask counted as outside. It needs 10 ml.
+sides, with voxels beyond the reach of the cleanup's mask counted as outside. It needs 10 ml,
+and a mode at either end of the selection is no estimate: a histogram without a mode of its own
+peaks where the selection truncates it. (On the 40 images the spatial estimates lie at 0.44-0.77
+of the way, so the rule has not changed any of them.)
 `res->pve_gm_fit`, `pve_gm_spatial`, `pve_gm_volume` and `pve_gm_corrected` report both values
 (`params["pve_gm_*"]` in Python, `"pve": {"gm_fit", "gm_spatial", ...}` in the JSON file).
 
@@ -1789,7 +1795,10 @@ The histogram estimate (`pve_gm_histogram()`) uses no template but through the p
 voxel is brain: with pure CSF and WM and the variance of the model held, it is the grey matter
 intensity (25-95% of the way, in steps of 1%) under which the histogram of the brain is most
 likely as a sum of the three pure tissues and the uniform mixtures CSF-GM and GM-WM, each with a
-weight of its own. A value at an end of the range is no estimate. The three fail in different
+weight of its own. A value at an end of the range is no estimate. The densities are averaged
+over each of the 256 bins, not taken at its centre, or a pure tissue narrower than a bin (a
+noise-free or simulated image) aliases with the bin grid; on the 20 control images that changed
+no estimate and no label. The three fail in different
 images -- the model in atrophy, the histogram where CSF dominates (4397), the spatial estimate on
 motion scans, R1 maps and skull-stripped images, where it runs bright -- so the middle one is
 taken; the test against `pve_gm_tol` follows. On the 20 control images that changes the atrophic
@@ -1877,9 +1886,35 @@ the truth. On the problem images it changed nothing (0.000). An audit found thre
 fixed before these numbers: it moved bone to CSF outside a skull-stripped brain, where there is
 no brain (`test_skullstripped` failed); bone that became CSF was given the pure tissue nearest in
 intensity instead of pure CSF; and with `mrf`, `pve_head` and level 3 the head pass applied the
-cleanup a second time. `clean_brain()` is **not a faithful port** of CAT's: it dilates with
-6-neighbour steps where CAT uses a Euclidean distance (`'dd'`), opens with libCAT's `dist_open`
-where CAT uses `'do'`, and holds the shares in 8 bits; no reference test against MATLAB exists.
+cleanup a second time.
+
+**`clean_brain()` is CAT12's `cleanup_brain`, voxel for voxel.** Given the same posteriors after
+`clean_gwc`, its three shares equal MATLAB's (R2023b, cat12 6738d0e6) in every voxel on HR075 at
+0.75 and 0.5 mm and on IXI at its own voxels and at 1 mm. Three things were needed:
+
+- **CAT12's morphology, quirks included** (`cat12_vol_morph_distopen()` / `_distdilate()`,
+  checked in `tests/cat12_utils_reference/` down to 0.5 mm). The dilations are called without a
+  voxel size, so they count voxels; and for radii up to 5 mm the kernel of `'dd'`/`'do'` spans
+  round(r) *voxels* to each side whatever their size, so at 0.5 mm the openings by 1.2, 2 and 2.9
+  mm reach 0.5, 1 and 1.5 mm and are nearly boxes. The previous version opened by the radius in
+  mm (libCAT's `dist_open`) and dilated by 6-neighbour steps.
+- **The shares between the steps moved in 8 bits**, `uint8(single(P) .* share)` as in MATLAB;
+  computed in double they agree for all 28 x 256 cases.
+- **MATLAB's rounding at exact ties of `smooth3(X) > t`.** Where the 3x3x3 sum is exactly 27 t,
+  the outcome depends on convn's summation order, which depends on the class of X: for uint8 it
+  adds the products with 1/27 in column-major order of the kernel; for double it accumulates them
+  by fused multiply-adds, z and x descending (159/159 and 168/168 ties reproduced; no other of
+  the 48 orders came close). The C reproduces that only for ties -- and the plain sum needs a
+  volatile product, or clang fuses it into a multiply-add and rounds differently.
+
+Against the previous version on the six truth phantoms (CLI, 0.75 mm): label RMSE 0.2452 ->
+0.2448, inside the brain 0.2105 -> 0.2107, Dice and volumes the same. On T1Prep's 0.5 mm grid
+(its two-pass path, the six phantoms) the truncated kernels cost 0.0017 of label RMSE (0.1848 ->
+0.1865), all of it outside the brain; inside it is 0.1499 -> 0.1497. Openings scaled to mm below
+1 mm recover the outside (0.1848) and cost 0.0006 inside (0.1503), so the faithful version stays:
+nothing T1Prep measures lies outside the brain. The quirk is CAT12's and should be reported there.
+It takes 0.7-1.6 s. Not reproduced: the final pass applies the shares to the posteriors as
+fractions, where CAT moves the uint8 classes.
 
 ### Partial volumes of the head (`pve_head`, off by default)
 
