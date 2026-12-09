@@ -12,6 +12,7 @@
 
 #if !defined(_WIN32) && !defined(_WIN64)
 #include <libgen.h>
+#include <string.h>
 #endif
 
 #include "ParseArgv.h"
@@ -112,7 +113,19 @@ main(int argc, char *argv[])
             (void) sprintf(outfile, "%s", argv[2]); 
     else {
         #if !defined(_WIN32) && !defined(_WIN64)
-            (void) sprintf(outfile, "%s/s%g%s", dirname(infile), fwhm, basename(infile)); 
+            {
+                /* dirname() and basename() may change the string they are given
+                   (glibc's dirname() cuts it at the last slash), and infile is
+                   still to be read: they get copies */
+                char *dir = strdup(infile), *base = strdup(infile);
+                if (!dir || !base) {
+                    fprintf(stderr, "Memory allocation error.\n");
+                    exit(EXIT_FAILURE);
+                }
+                (void) sprintf(outfile, "%s/s%g%s", dirname(dir), fwhm, basename(base));
+                free(dir);
+                free(base);
+            }
         #endif
     }
 

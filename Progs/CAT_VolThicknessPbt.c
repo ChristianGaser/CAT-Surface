@@ -12,6 +12,7 @@
 
 #if !defined(_WIN32) && !defined(_WIN64)
 #include <libgen.h>
+#include <string.h>
 #endif
 
 #include <bicpl.h>
@@ -337,8 +338,22 @@ int main(int argc, char *argv[])
     else if (!barrier_ref_only)
     {
 #if !defined(_WIN32) && !defined(_WIN64)
-        (void)sprintf(out_GMT, "%s/gmt_%s", dirname(infile), basename(infile));
-        (void)sprintf(out_PPM, "%s/ppm_%s", dirname(infile), basename(infile));
+        /* dirname() and basename() may change the string they are given
+           (glibc's dirname() cuts it at the last slash), and infile is
+           still to be read: they get copies */
+        char *dir = strdup(infile), *base = strdup(infile);
+        if (!dir || !base)
+        {
+            fprintf(stderr, "Memory allocation error.\n");
+            return (1);
+        }
+        {
+            const char *d = dirname(dir), *b = basename(base);
+            (void)sprintf(out_GMT, "%s/gmt_%s", d, b);
+            (void)sprintf(out_PPM, "%s/ppm_%s", d, b);
+        }
+        free(dir);
+        free(base);
 #else
         fprintf(stderr, "\nUsage: %s input.nii GMT.nii PPM.nii\n\n", argv[0]);
         return (1);

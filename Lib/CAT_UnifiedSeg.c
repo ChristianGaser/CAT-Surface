@@ -2260,17 +2260,19 @@ detect_skullstripped(const State *S, double *cov)
  * that the border of the volume reaches through voxels without data.  Voxels
  * without data that the brain encloses -- ventricles clipped to zero -- are
  * not among them and keep their prior, as do voxels a mask took out.  Raster
- * sweeps forwards and backwards until nothing changes. */
+ * sweeps forwards and backwards until nothing changes: they only ever add
+ * voxels, so they end, and a cap on their number would leave a winding path
+ * of background half marked. */
 static int
 mark_outside(State *S)
 {
     const int *d = S->dims;
     size_t n = (size_t)d[0] * d[1] * d[2], nxy = (size_t)d[0] * d[1], v, changed = 1;
     unsigned char *o = (unsigned char *)calloc(n, 1);
-    int x, y, z, pass;
+    int x, y, z;
 
     if (!o) return 2;
-    for (pass = 0; pass < 64 && changed; pass++)
+    while (changed)
     {
         changed = 0;
         for (z = 0; z < d[2]; z++)
