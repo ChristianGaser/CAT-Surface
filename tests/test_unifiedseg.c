@@ -1831,6 +1831,123 @@ test_cleanup_brain(void)
     free_templates(tpl);
 }
 
+/* The deformation that y, iy and jac return comes by default from a second
+ * registration: CAT_VolShoot() of the GM and WM of the label map, split as
+ * CAT splits its p0, with opts->deform_shoot and the affine matrix of the
+ * segmentation.  It changes the deformation only, unless resegment. */
+static void
+test_two_stage_deformation(void)
+{
+    float **tpl = make_templates();
+    float *img = (float *)malloc(sizeof(float) * NI);
+    float *l1 = (float *)malloc(sizeof(float) * NI), *l0 = (float *)malloc(sizeof(float) * NI);
+    float *y1 = (float *)malloc(sizeof(float) * 3 * NT), *y0 = (float *)malloc(sizeof(float) * 3 * NT);
+    float *y2 = (float *)malloc(sizeof(float) * 3 * NT), *jac = (float *)malloc(sizeof(float) * NT);
+    float *iy = (float *)malloc(sizeof(float) * 3 * NI);
+    float *gm = (float *)malloc(sizeof(float) * NI), *wm = (float *)malloc(sizeof(float) * NI);
+    unsigned char *p1 = (unsigned char *)malloc(NCLS * NI), *p0 = (unsigned char *)malloc(NCLS * NI);
+    unsigned char *truth = (unsigned char *)malloc(NI);
+    const float *t[CAT_SHOOT_NTEMPLATES], *bad[CAT_SHOOT_NTEMPLATES];
+    const float *cls[2];
+    const int dims[3] = {IX, IY, IZ}, tdims[3] = {TX, TY, TZ};
+    CAT_UnifiedSegOpts o;
+    CAT_UnifiedSegResult r1, r0;
+    CAT_VolShootOpts so;
+    double M[16], Mt[16], jmin = HUGE_VAL, jmax = 0.0;
+    size_t v;
+    int l, ret1, ret0;
+
+    for (l = 0; l < CAT_SHOOT_NTEMPLATES; l++) t[l] = bad[l] = tpl[l];
+    bad[2] = NULL;
+    grid_matrix(IX, IY, IZ, IVOX, M);
+    grid_matrix(TX, TY, TZ, TVOX, Mt);
+    make_image(img, truth, 2.0, 1);
+    phantom_options(&o);
+    MU_ASSERT("the deformation comes from the label map by default, with CAT's setting",
+              o.deform == 1 && o.deform_shoot.regstr == 0.5 && o.deform_shoot.reg_scale == 1.0 &&
+                  o.resegment == 0);
+    o.deform_shoot.lowres = 6.5;
+    ret1 = CAT_UnifiedSeg(img, dims, M, t, tdims, Mt, NULL, NULL, &o, p1, l1, NULL, NULL, NULL, y1,
+                          iy, jac, &r1);
+    MU_ASSERT("the segmentation with the second registration succeeds", ret1 == 0 && r1.deform);
+    if (!ret1)
+    {
+        for (v = 0; v < NT; v++)
+        {
+            if (jac[v] < jmin) jmin = jac[v];
+            if (jac[v] > jmax) jmax = jac[v];
+        }
+        MU_ASSERT("its Jacobian determinants are positive and moderate", jmin > 0.2 && jmax < 5.0);
+        /* the same registration by hand */
+        for (v = 0; v < NI; v++)
+        {
+            double g = (l1[v] <= 2.0f) ? l1[v] - 1.0 : 3.0 - l1[v], w = l1[v] - 2.0;
+            gm[v] = (float)((g < 0.0) ? 0.0 : (g > 1.0) ? 1.0 : g);
+            wm[v] = (float)((w < 0.0) ? 0.0 : (w > 1.0) ? 1.0 : w);
+        }
+        cls[0] = gm;
+        cls[1] = wm;
+        so = o.deform_shoot;
+        MU_ASSERT("it is CAT_VolShoot() of the GM and WM of the label map",
+                  CAT_VolShoot(cls, 2, dims, M, r1.affine, t, tdims, Mt, 0.0, NULL, &so, y2, NULL,
+                               NULL, NULL) == 0 &&
+                      memcmp(y1, y2, sizeof(float) * 3 * NT) == 0);
+    }
+
+    phantom_options(&o);
+    o.deform = 0;
+    ret0 = CAT_UnifiedSeg(img, dims, M, t, tdims, Mt, NULL, NULL, &o, p0, l0, NULL, NULL, NULL, y0,
+                          NULL, NULL, &r0);
+    MU_ASSERT("the coupled deformation runs", ret0 == 0 && !r0.deform);
+    if (!ret0 && !ret1)
+    {
+        MU_ASSERT("the second registration leaves the segmentation alone",
+                  memcmp(p0, p1, NCLS * NI) == 0 && memcmp(l0, l1, sizeof(float) * NI) == 0);
+        MU_ASSERT("and changes the deformation", memcmp(y0, y1, sizeof(float) * 3 * NT) != 0);
+    }
+    if (!ret0) CAT_UnifiedSegResultFree(&r0);
+    if (!ret1) CAT_UnifiedSegResultFree(&r1);
+
+    phantom_options(&o);
+    o.deform_shoot.lowres = 6.5;
+    o.resegment = 1;
+    ret1 = CAT_UnifiedSeg(img, dims, M, t, tdims, Mt, NULL, NULL, &o, p1, l1, NULL, NULL, NULL, NULL,
+                          NULL, NULL, &r1);
+    MU_ASSERT("segmenting again with its priors runs without any deformation asked for",
+              ret1 == 0 && r1.deform);
+    if (!ret1)
+    {
+        MU_ASSERT("grey matter is recovered after the second segmentation", dice(p1, truth, 0) > 0.95);
+        MU_ASSERT("white matter is recovered after the second segmentation", dice(p1, truth, 1) > 0.97);
+        CAT_UnifiedSegResultFree(&r1);
+    }
+
+    phantom_options(&o);
+    o.deform = 2;
+    MU_ASSERT("an unknown deform is refused",
+              CAT_UnifiedSeg(img, dims, M, t, tdims, Mt, NULL, NULL, &o, p1, NULL, NULL, NULL, NULL,
+                             NULL, NULL, NULL, &r1) == 1);
+    phantom_options(&o);
+    MU_ASSERT("deformation templates with a level missing are refused",
+              CAT_UnifiedSegEx(img, dims, M, t, tdims, Mt, bad, NULL, NULL, &o, p1, NULL, NULL,
+                               NULL, NULL, y1, NULL, NULL, &r1) == 1);
+
+    free(img);
+    free(l1);
+    free(l0);
+    free(y1);
+    free(y0);
+    free(y2);
+    free(jac);
+    free(iy);
+    free(gm);
+    free(wm);
+    free(p1);
+    free(p0);
+    free(truth);
+    free_templates(tpl);
+}
+
 int main(void)
 {
     MU_RUN_TEST(test_invalid);
@@ -1852,6 +1969,7 @@ int main(void)
     MU_RUN_TEST(test_skullstripped);
     MU_RUN_TEST(test_cropped_head);
     MU_RUN_TEST(test_shoot_classes);
+    MU_RUN_TEST(test_two_stage_deformation);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
 }
