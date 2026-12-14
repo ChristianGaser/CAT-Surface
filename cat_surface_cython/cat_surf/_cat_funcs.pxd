@@ -918,6 +918,9 @@ cdef extern from "CAT_UnifiedSeg.h":
         double pve_mrf
         int pve_head
         CAT_VolShootOpts shoot
+        int deform
+        CAT_VolShootOpts deform_shoot
+        int resegment
         int n_threads
         int verbose
     ctypedef struct CAT_UnifiedSegResult:
@@ -960,6 +963,9 @@ cdef extern from "CAT_UnifiedSeg.h":
         double volume[6]
         double pve_volume[6]
         CAT_VolShootInfo shoot
+        int deform
+        CAT_VolShootInfo deform_shoot
+        double time_deform
         double time_total
         double time_filter
         double time_affine
@@ -974,6 +980,14 @@ cdef extern from "CAT_UnifiedSeg.h":
                         unsigned char *prob, float *label, unsigned char *pve,
                         float *corrected, float *bias, float *y, float *iy,
                         float *jac, CAT_UnifiedSegResult *res)
+    int  CAT_UnifiedSegEx(const float *src, const int *dims, const double *mat,
+                          const float **templates, const int *tdims,
+                          const double *tmat, const float **deform_templates,
+                          const unsigned char *mask, const double *affine,
+                          const CAT_UnifiedSegOpts *opts, unsigned char *prob,
+                          float *label, unsigned char *pve, float *corrected,
+                          float *bias, float *y, float *iy, float *jac,
+                          CAT_UnifiedSegResult *res)
     int  CAT_UnifiedSegWriteJson(const char *file,
                                  const CAT_UnifiedSegResult *res,
                                  const CAT_UnifiedSegOpts *opts,

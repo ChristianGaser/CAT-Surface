@@ -2059,6 +2059,10 @@ def vol_unified_seg_defaults():
         "reg_scale": o.shoot.reg_scale,
         "lowres": o.shoot.lowres,
         "nits": o.shoot.nits,
+        "deform": bool(o.deform),
+        "deform_regstr": o.deform_shoot.regstr,
+        "deform_reg_scale": o.deform_shoot.reg_scale,
+        "resegment": bool(o.resegment),
     }
 
 
@@ -2074,6 +2078,8 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
                     cleanup=None, pve=None, pve_gm_tol=None, pve_gm_vote=None,
                     pve_mrf=None, pve_head=None,
                     regstr=None, reg_scale=None, lowres=None, nits=None,
+                    deform=None, deform_templates=None, deform_regstr=None,
+                    deform_reg_scale=None, resegment=None,
                     n_threads=None, int verbose=0, bint prob=True,
                     bint label=True, bint fractions=False, bint corrected=True,
                     bint bias=False, bint deformation=False,
@@ -2248,6 +2254,26 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         depends on it.
     regstr, reg_scale, lowres, nits : optional
         Settings of the shooting.
+    deform : bool, optional
+        Where ``y``, ``iy`` and ``jac`` come from.  True (default): a second
+        registration, CAT's shooting (``CAT_VolShoot``) of the GM and WM of
+        the label map onto ``deform_templates``, with ``deform_regstr`` and
+        ``deform_reg_scale`` (CAT's setting: 0.5 and 1).  False: the
+        registration of the segmentation itself, which matches the six class
+        posteriors and compresses the cortical ribbon against the white
+        matter.  The segmentation is the same either way unless
+        ``resegment``.  The second registration adds 10-15 s.
+    deform_templates : sequence of five arrays, optional
+        The templates of that registration, coarse to fine, (X', Y', Z', n)
+        on the grid of ``templates`` with GM and WM as their first two
+        volumes: CAT's ``Template_*_GS``.  None: the GM and WM of
+        ``templates``, which are smoother and give a deformation further from
+        CAT's.
+    deform_regstr, deform_reg_scale : float, optional
+        Settings of the second registration.
+    resegment : bool, optional
+        Estimate the parameters once more and segment again with the priors
+        that the second registration deforms.  Off by default.
     n_threads : int, optional
         Worker threads.
     verbose : int
@@ -2276,6 +2302,8 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
     cdef C.CAT_UnifiedSegOpts opts
     cdef C.CAT_UnifiedSegResult res
     cdef const float *tpl[5]
+    cdef const float *dtpl[5]
+    cdef const float **dtpl_ptr = NULL
     cdef int dims[3]
     cdef int tdims[3]
     cdef int k, ret, nb
@@ -2373,6 +2401,14 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         opts.shoot.lowres = float(lowres)
     if nits is not None:
         opts.shoot.nits = int(nits)
+    if deform is not None:
+        opts.deform = 1 if deform else 0
+    if deform_regstr is not None:
+        opts.deform_shoot.regstr = float(deform_regstr)
+    if deform_reg_scale is not None:
+        opts.deform_shoot.reg_scale = float(deform_reg_scale)
+    if resegment is not None:
+        opts.resegment = 1 if resegment else 0
     if n_threads is not None:
         opts.n_threads = int(n_threads)
     opts.verbose = verbose
@@ -2396,6 +2432,19 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         tdims[k] = tarrs[0].shape[k]
     for k in range(5):
         tpl[k] = <const float *>cnp.PyArray_DATA(tarrs[k])
+    darrs = []
+    if deform_templates is not None:
+        if len(deform_templates) != 5:
+            raise ValueError("deform_templates must hold five templates")
+        for t in deform_templates:
+            t = np.asarray(t)
+            if t.ndim != 4 or t.shape[3] < 2 or t.shape[:3] != tarrs[0].shape[:3]:
+                raise ValueError("each of deform_templates must be (X', Y', Z', n >= 2) "
+                                 "on the grid of the templates")
+            darrs.append(np.asfortranarray(t, dtype=np.float32))
+        for k in range(5):
+            dtpl[k] = <const float *>cnp.PyArray_DATA(darrs[k])
+        dtpl_ptr = dtpl
 
     m = np.ascontiguousarray(mat, dtype=np.float64).reshape(-1)
     tm = np.ascontiguousarray(template_mat, dtype=np.float64).reshape(-1)
@@ -2453,10 +2502,10 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         out["iy"] = np.empty(shape + (3,), dtype=np.float32, order="F")
         iy_ptr = <float *>cnp.PyArray_DATA(out["iy"])
 
-    ret = C.CAT_UnifiedSeg(<const float *>cnp.PyArray_DATA(img), dims, M, tpl,
-                           tdims, TM, mask_ptr, aff_ptr, &opts, prob_ptr,
-                           label_ptr, pve_ptr, corr_ptr, bias_ptr, y_ptr,
-                           iy_ptr, jac_ptr, &res)
+    ret = C.CAT_UnifiedSegEx(<const float *>cnp.PyArray_DATA(img), dims, M, tpl,
+                             tdims, TM, dtpl_ptr, mask_ptr, aff_ptr, &opts,
+                             prob_ptr, label_ptr, pve_ptr, corr_ptr, bias_ptr,
+                             y_ptr, iy_ptr, jac_ptr, &res)
     if ret == 1:
         raise ValueError("vol_unified_seg: invalid input (grids, matrices or options)")
     if ret == 2:
@@ -2516,9 +2565,17 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
             "det_max": res.shoot.det_max,
             "hotspot_corrections": res.shoot.hotspot_corrections,
         },
+        "deformation": ({
+            "from_label": True,
+            "iterations": res.deform_shoot.iterations,
+            "level_iterations": [res.deform_shoot.level_iterations[k] for k in range(5)],
+            "det_min": res.deform_shoot.det_min,
+            "det_max": res.deform_shoot.det_max,
+            "hotspot_corrections": res.deform_shoot.hotspot_corrections,
+        } if res.deform else {"from_label": False}),
         "time_s": {"filter": res.time_filter, "affine": res.time_affine,
                    "estimation": res.time_fit, "segmentation": res.time_write,
-                   "total": res.time_total},
+                   "deformation": res.time_deform, "total": res.time_total},
     }
     C.CAT_UnifiedSegResultFree(&res)
     return out

@@ -54,6 +54,7 @@ The binary ``CAT_<X>`` maps to ``cat_surf.cli.<x>`` where ``<x>`` is
 from __future__ import annotations
 
 import os
+import warnings
 import numpy as np
 
 from cat_surf._io import (
@@ -1051,7 +1052,9 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
                     mrf=None, cleanup=None, pve=None, pve_gm_tol=None,
                     pve_gm_vote=None, pve_mrf=None,
                     pve_head=None, regstr=None, reg_scale=None, lowres=None,
-                    nits=None, n_threads=None, verbose=0):
+                    nits=None, deform=None, deform_template_files=None,
+                    deform_regstr=None, deform_reg_scale=None, resegment=None,
+                    n_threads=None, verbose=0):
     """Mirror of ``CAT_VolUnifiedSeg``.
 
     Unified segmentation of an image into the six classes of a shooting
@@ -1095,6 +1098,13 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
         ``-pve-head`` (``pve_head=True``), ``-regstr``, ``-reg-scale``,
         ``-lowres``, ``-nits``, ``-threads`` and ``-verbose`` (2: ``-debug``).
         ``None`` uses the library defaults.
+    deform, deform_template_files, deform_regstr, deform_reg_scale, resegment
+        ``-deform``, ``-deform-template`` (a ``Template_0`` path with ``_0_``
+        or five paths), ``-deform-regstr``, ``-deform-reg-scale`` and
+        ``-resegment``.  As for the binary, without
+        ``deform_template_files`` the ``Template_*_GS`` series beside a
+        ``Template_*_GS_6class`` series is used if it exists, otherwise the
+        GM and WM of the six-class templates.
 
     Returns
     -------
@@ -1122,6 +1132,32 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
         if len(template_files) != 5:
             raise ValueError("template_files must contain five paths")
 
+    deform_templates = None
+    deform_on = deform is None or bool(deform)
+    if deform_on and (y_file or iy_file or jac_file or resegment):
+        if deform_template_files is None:
+            gs = os.fspath(template_files[0])
+            if "_GS_6class" in gs:
+                gs = gs.replace("_GS_6class", "_GS")
+                if os.path.exists(gs):
+                    deform_template_files = gs
+        if deform_template_files is None:
+            warnings.warn("no Template_*_GS beside the templates: the deformation "
+                          "uses the GM and WM of the six-class series, which "
+                          "deform less like CAT's (deform_template_files)")
+        else:
+            if isinstance(deform_template_files, (str, os.PathLike)):
+                first = os.fspath(deform_template_files)
+                marker = first.rfind("_0_")
+                if marker < 0:
+                    raise ValueError("a single deformation template path must contain '_0_'")
+                deform_template_files = [first[:marker + 1] + str(k) + first[marker + 2:]
+                                         for k in range(5)]
+            elif len(deform_template_files) != 5:
+                raise ValueError("deform_template_files must contain five paths")
+            deform_templates = [nib.load(p).get_fdata(dtype=np.float32)
+                                for p in deform_template_files]
+
     img = nib.load(image_file)
     src = img.get_fdata(dtype=np.float32)
     template_imgs = [nib.load(path) for path in template_files]
@@ -1146,7 +1182,9 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
         pve_gm_vote=pve_gm_vote, pve_mrf=pve_mrf,
         pve_head=pve_head, regstr=regstr,
         reg_scale=reg_scale, lowres=lowres,
-        nits=nits, n_threads=n_threads, verbose=verbose,
+        nits=nits, deform=deform, deform_templates=deform_templates,
+        deform_regstr=deform_regstr, deform_reg_scale=deform_reg_scale,
+        resegment=resegment, n_threads=n_threads, verbose=verbose,
         prob=prob_file is not None, label=label_file is not None,
         fractions=pve_file is not None, corrected=corrected_file is not None,
         bias=bias_file is not None,

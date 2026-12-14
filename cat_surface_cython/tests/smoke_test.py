@@ -1097,6 +1097,12 @@ def test_vol_unified_seg():
           str({k: d.get(k) for k in ("affine_weight", "tpl_affine", "tpl_first",
                                       "pve_gm_vote", "pve_mrf", "est_noise",
                                       "box", "ornlm")}))
+    check("the deformation comes from CAT's shooting of the label map, with "
+          "CAT's setting, and the segmentation is not repeated",
+          d["deform"] is True and d["deform_regstr"] == 0.5 and
+          d["deform_reg_scale"] == 1.0 and d["resegment"] is False,
+          str({k: d.get(k) for k in ("deform", "deform_regstr",
+                                      "deform_reg_scale", "resegment")}))
 
     res = cat_surf.vol_unified_seg(image, templates, mat, mat, fractions=True,
                                    bias=True, deformation=True, inverse=True,
@@ -1136,6 +1142,31 @@ def test_vol_unified_seg():
     check("deformation, Jacobian and inverse have their grids",
           res["y"].shape == shape + (3,) and res["jac"].shape == shape and
           res["iy"].shape == shape + (3,))
+    lab = res["label"]
+    gm = np.clip(np.where(lab <= 2, lab - 1, 3 - lab), 0, 1).astype(np.float32)
+    wm = np.clip(lab - 2, 0, 1).astype(np.float32)
+    ref = cat_surf.vol_shoot(gm, wm, [t[..., :2] for t in templates], mat, mat,
+                             affine=res["params"]["affine"], regstr=0.5,
+                             reg_scale=1.0, n_threads=2)
+    check("by default the deformation is CAT_VolShoot of the label map's GM "
+          "and WM",
+          res["params"]["deformation"]["from_label"] and
+          np.array_equal(res["y"], ref["y"]) and np.array_equal(res["jac"], ref["jac"]))
+    res_k = cat_surf.vol_unified_seg(image, templates, mat, mat, deform=False,
+                                     corrected=False, deformation=True, **kw)
+    check("deform=False keeps the segmentation and returns the coupled "
+          "deformation",
+          not res_k["params"]["deformation"]["from_label"] and
+          np.array_equal(res_k["prob"], res["prob"]) and
+          np.array_equal(res_k["label"], res["label"]) and
+          not np.array_equal(res_k["y"], res["y"]))
+    res_r = cat_surf.vol_unified_seg(image, templates, mat, mat, resegment=True,
+                                     deform_templates=[t[..., :3] for t in templates],
+                                     corrected=False, **kw)
+    hr = np.argmax(res_r["prob"], axis=-1)
+    check("resegment with given deformation templates segments again",
+          res_r["params"]["deformation"]["from_label"] and
+          2.0 * ((hr == 1) & (truth == 1)).sum() / ((hr == 1).sum() + (truth == 1).sum()) > 0.9)
     p = res["params"]
     check("the parameters hold one Gaussian per class",
           len(p["mn"]) == 6 and p["lkp"] == list(range(6)) and
