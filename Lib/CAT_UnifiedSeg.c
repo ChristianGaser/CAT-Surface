@@ -5398,6 +5398,11 @@ CAT_UnifiedSegOptionsInit(CAT_UnifiedSegOpts *opts)
     opts->cleanup = 3;
     CAT_VolShootOptionsInit(&opts->shoot);
     opts->shoot.regstr = 0.5;
+    opts->deform = 1;
+    CAT_VolShootOptionsInit(&opts->deform_shoot);
+    opts->deform_shoot.regstr = 0.5;
+    opts->deform_shoot.reg_scale = 1.0;
+    opts->resegment = 0;
     opts->n_threads = 0;
     opts->verbose = 0;
 }
@@ -5546,6 +5551,128 @@ print_model(const State *S)
                S->G.mg[g], S->G.mn[g], sqrt(S->G.vr[g]));
 }
 
+/* The parameters of the mixture and the bias field into res; a second
+ * estimation (opts->resegment) replaces those of the first. */
+static int
+result_params(const State *S, CAT_UnifiedSegResult *res)
+{
+    int k;
+
+    res->n_gauss = S->G.K;
+    for (k = 0; k < S->G.K; k++)
+    {
+        res->lkp[k] = S->G.lkp[k];
+        res->mg[k] = S->G.mg[k];
+        res->mn[k] = S->G.mn[k];
+        res->vr[k] = S->G.vr[k];
+    }
+    for (k = 0; k < KB; k++) res->wp[k] = S->G.wp[k];
+    res->ll = S->ll / (double)S->L.nm;
+    res->n_samples = (int)S->L.nm;
+    res->bias_model = S->L.model;
+    for (k = 0; k < 3; k++) res->bias_dims[k] = S->L.nb[k];
+    free(res->bias_coef);
+    res->bias_coef = NULL;
+    if (S->L.nbt)
+    {
+        res->bias_coef = (double *)malloc(sizeof(double) * S->L.nbt);
+        if (!res->bias_coef) return 2;
+        memcpy(res->bias_coef, S->L.T, sizeof(double) * S->L.nbt);
+    }
+    return 0;
+}
+
+/* L->ty from a deformation of the whole input grid: iy at the lattice
+ * voxels (template voxels, 0-based). */
+static void
+lattice_from_iy(State *S, const float *iy)
+{
+    Lattice *L = &S->L;
+    size_t n = (size_t)S->dims[0] * S->dims[1] * S->dims[2];
+    size_t nxy = (size_t)S->dims[0] * S->dims[1];
+    int x, y, z, r;
+
+    for (z = 0; z < L->d[2]; z++)
+        for (y = 0; y < L->d[1]; y++)
+            for (x = 0; x < L->d[0]; x++)
+            {
+                size_t l = x + (size_t)L->d[0] * (y + (size_t)L->d[1] * z);
+                size_t v = (size_t)x * L->sk[0] + (size_t)S->dims[0] * ((size_t)y * L->sk[1]) +
+                           nxy * ((size_t)z * L->sk[2]);
+                for (r = 0; r < 3; r++) L->ty[r * L->n + l] = iy[r * n + v];
+            }
+}
+
+/* The segmentation of every voxel with the priors deformed by iy: the
+ * partial volume models, then write_segmentation().  P and H must be empty. */
+static int
+segment_pass(State *S, const float *iy, Pve *P, HeadPve *H, unsigned char *prob, float *label,
+             unsigned char *pve, float *corrected, float *bias, CAT_UnifiedSegResult *res)
+{
+    int k, ret;
+
+    if (S->o.pve && (label || pve))
+    {
+        if ((ret = pve_setup(S, P))) return ret;
+        if (res && P->ok)
+        {
+            res->pve_done = 1;
+            for (k = 0; k < 3; k++) res->pve_mean[k] = P->m[k];
+            res->pve_gm_fit = P->m[1];
+            res->pve_sd = sqrt(P->v);
+        }
+        if (S->o.verbose && P->ok)
+            printf("Partial volumes: CSF %.4g, GM %.4g, WM %.4g, SD %.4g\n", P->m[0], P->m[1],
+                   P->m[2], sqrt(P->v));
+        if (S->o.verbose && !P->ok) printf("Partial volumes: tissues not separated, skipped\n");
+    }
+    if (S->o.pve_head && (label || pve))
+    {
+        if ((ret = head_pve_setup(S, H))) return ret;
+        if (res) res->pve_head_done = H->ok;
+        if (S->o.verbose && !H->ok) printf("Partial volumes of the head: skipped\n");
+    }
+    return write_segmentation(S, iy, P, H, prob, label, pve, corrected, bias, res);
+}
+
+/* The deformation CAT computes from a segmentation: CAT_VolShoot() of the
+ * GM and WM of the label map (split as CAT splits its p0) onto the first two
+ * volumes of templates, with opts->deform_shoot. */
+static int
+deform_label(const State *S, const float *label, const double Aff[16],
+             const float *const templates[CAT_SHOOT_NTEMPLATES], float *y, float *iy,
+             float *jac, CAT_VolShootInfo *info)
+{
+    size_t n = (size_t)S->dims[0] * S->dims[1] * S->dims[2], i;
+    float *gm = (float *)malloc(sizeof(float) * n), *wm = (float *)malloc(sizeof(float) * n);
+    const float *cls[2];
+    CAT_VolShootOpts o = S->o.deform_shoot;
+    int ret;
+
+    if (!gm || !wm)
+    {
+        free(gm);
+        free(wm);
+        return 2;
+    }
+    for (i = 0; i < n; i++)
+    {
+        double l = isfinite(label[i]) ? label[i] : 0.0;
+        double g = (l <= 2.0) ? l - 1.0 : 3.0 - l, w = l - 2.0;
+        gm[i] = (float)((g < 0.0) ? 0.0 : (g > 1.0) ? 1.0 : g);
+        wm[i] = (float)((w < 0.0) ? 0.0 : (w > 1.0) ? 1.0 : w);
+    }
+    cls[0] = gm;
+    cls[1] = wm;
+    o.n_threads = S->nthreads;
+    o.verbose = S->o.verbose > 1;
+    ret = CAT_VolShoot(cls, 2, S->dims, S->mat, Aff, templates, S->tdims, S->tmat, 0.0, NULL, &o, y,
+                       iy, jac, info);
+    free(gm);
+    free(wm);
+    return ret;
+}
+
 /**
  * \brief Unified segmentation of one image with geodesic shooting.
  *
@@ -5557,6 +5684,9 @@ print_model(const State *S)
  * templates to the class posteriors (CAT_VolShootFit()).  The class
  * posteriors of every voxel follow from the final parameters
  * (cat_spm_preproc_write8.m), the label map from a partial volume model.
+ * The deformation that is returned comes by default from a second
+ * registration, CAT_VolShoot() of the GM and WM of the label map onto
+ * deform_templates with CAT's setting (opts->deform).
  *
  * \param src       (in)  image on the input grid
  * \param dims      (in)  input grid dimensions
@@ -5565,6 +5695,10 @@ print_model(const State *S)
  *                        volumes
  * \param tdims     (in)  template dimensions
  * \param tmat      (in)  template voxel-to-world matrix
+ * \param deform_templates (in) optional (NULL): CAT_SHOOT_NTEMPLATES
+ *                        templates on the same grid with GM and WM as their
+ *                        first volumes (CAT's Template_*_GS) for the second
+ *                        registration; NULL: the GM and WM of templates
  * \param mask      (in)  optional (NULL): zero marks voxels without data
  * \param affine    (in)  optional (NULL) input-to-template world mapping
  * \param opts_in   (in)  settings; NULL uses CAT_UnifiedSegOptionsInit()
@@ -5583,25 +5717,28 @@ print_model(const State *S)
  *         estimation failed
  */
 int
-CAT_UnifiedSeg(const float *src, const int dims[3], const double mat[16],
-               const float *const templates[CAT_SHOOT_NTEMPLATES],
-               const int tdims[3], const double tmat[16],
-               const unsigned char *mask, const double affine[16],
-               const CAT_UnifiedSegOpts *opts_in, unsigned char *prob,
-               float *label, unsigned char *pve, float *corrected,
-               float *bias, float *y, float *iy, float *jac,
-               CAT_UnifiedSegResult *res)
+CAT_UnifiedSegEx(const float *src, const int dims[3], const double mat[16],
+                 const float *const templates[CAT_SHOOT_NTEMPLATES],
+                 const int tdims[3], const double tmat[16],
+                 const float *const deform_templates[CAT_SHOOT_NTEMPLATES],
+                 const unsigned char *mask, const double affine[16],
+                 const CAT_UnifiedSegOpts *opts_in, unsigned char *prob,
+                 float *label, unsigned char *pve, float *corrected,
+                 float *bias, float *y, float *iy, float *jac,
+                 CAT_UnifiedSegResult *res)
 {
     State S;
     Pve P;
     HeadPve H;
-    const float *tpls[CAT_SHOOT_NTEMPLATES];
+    const float *tpls[CAT_SHOOT_NTEMPLATES], *const *series = templates;
     CAT_VolShootModel model;
     CAT_VolShootInfo info;
     float *clean_own = NULL, *est_own = NULL, *y_own = NULL, *iy_own = NULL;
+    float *label_own = NULL, *y2_own = NULL, *iy2_own = NULL;
+    float *y_out = y, *iy_out = iy, *jac_out = jac;
     double Aff[16], itmat[16], t0 = wall_time(), t1;
     size_t n, ntpl;
-    int k, r, ret = 0, again = 0;
+    int k, r, ret = 0, again = 0, second;
 
     memset(&S, 0, sizeof(S));
     memset(&P, 0, sizeof(P));
@@ -5652,6 +5789,13 @@ CAT_UnifiedSeg(const float *src, const int dims[3], const double mat[16],
         if (m4_inv(mat, im)) return 1;
     }
     if (S.o.shoot_classes < 0 || S.o.shoot_classes > KB) return 1;
+    if (S.o.deform < 0 || S.o.deform > 1 || S.o.resegment < 0 || S.o.resegment > 1) return 1;
+    if (!isfinite(S.o.deform_shoot.regstr) || !isfinite(S.o.deform_shoot.reg_scale) ||
+        !isfinite(S.o.deform_shoot.lowres))
+        return 1;
+    if (deform_templates)
+        for (k = 0; k < NLEV; k++)
+            if (!deform_templates[k]) return 1;
     if (S.o.bias_model != CAT_USEG_BIAS_DCT && S.o.bias_model != CAT_USEG_BIAS_SPLINE) return 1;
     if (S.o.affine_mode != CAT_USEG_AFFINE_ESTIMATE && !affine) return 1;
     for (k = 0; k < 3; k++)
@@ -5784,6 +5928,10 @@ CAT_UnifiedSeg(const float *src, const int dims[3], const double mat[16],
             goto done;
     }
     S.acc = (double *)malloc(sizeof(double) * ACC_N * S.L.d[2]);
+    /* with the second registration (opts->deform) the outputs come from it:
+     * the coupled one only deforms the priors */
+    second = S.o.deform && (y_out || iy_out || jac_out || S.o.resegment);
+    if (second) y = iy = jac = NULL;
     if (!y) y = y_own = (float *)malloc(sizeof(float) * 3 * ntpl);
     if (!iy) iy = iy_own = (float *)malloc(sizeof(float) * 3 * n);
     if (!S.acc || !y || !iy)
@@ -5814,20 +5962,7 @@ CAT_UnifiedSeg(const float *src, const int dims[3], const double mat[16],
 
     /* the parameters once more, with the final template and deformation */
     tpl_load(&S.tpl, NLEV - 1, S.nthreads);
-    {
-        Lattice *L = &S.L;
-        size_t nxy = (size_t)dims[0] * dims[1];
-        int x, yy, z;
-        for (z = 0; z < L->d[2]; z++)
-            for (yy = 0; yy < L->d[1]; yy++)
-                for (x = 0; x < L->d[0]; x++)
-                {
-                    size_t l = x + (size_t)L->d[0] * (yy + (size_t)L->d[1] * z);
-                    size_t v = (size_t)x * L->sk[0] + (size_t)dims[0] * ((size_t)yy * L->sk[1]) +
-                               nxy * ((size_t)z * L->sk[2]);
-                    for (r = 0; r < 3; r++) L->ty[r * L->n + l] = iy[r * n + v];
-                }
-    }
+    lattice_from_iy(&S, iy);
     lattice_priors(&S);
     if ((ret = estimate(&S, 8, 0))) goto done;
     if (S.o.verbose)
@@ -5845,64 +5980,85 @@ CAT_UnifiedSeg(const float *src, const int dims[3], const double mat[16],
         res->est_noise_sd = S.noise_sd;
         res->est_noise_ref = S.noise_ref;
         res->est_noise_rician = S.noise_rician;
-        res->n_gauss = S.G.K;
-        for (k = 0; k < S.G.K; k++)
-        {
-            res->lkp[k] = S.G.lkp[k];
-            res->mg[k] = S.G.mg[k];
-            res->mn[k] = S.G.mn[k];
-            res->vr[k] = S.G.vr[k];
-        }
-        for (k = 0; k < KB; k++) res->wp[k] = S.G.wp[k];
-        res->ll = S.ll / (double)S.L.nm;
-        res->n_samples = (int)S.L.nm;
-        res->bias_model = S.L.model;
-        for (k = 0; k < 3; k++) res->bias_dims[k] = S.L.nb[k];
-        if (S.L.nbt)
-        {
-            res->bias_coef = (double *)malloc(sizeof(double) * S.L.nbt);
-            if (!res->bias_coef)
-            {
-                ret = 2;
-                goto done;
-            }
-            memcpy(res->bias_coef, S.L.T, sizeof(double) * S.L.nbt);
-        }
+        if ((ret = result_params(&S, res))) goto done;
         res->time_fit = wall_time() - t1;
     }
 
-    /* 4. the segmentation of every voxel */
+    /* 4. the segmentation of every voxel; the second registration needs the
+     * label map, and with resegment the first pass gives nothing else */
     t1 = wall_time();
-    if (S.o.pve && (label || pve))
+    if (second && !label && !(label = label_own = (float *)malloc(sizeof(float) * n)))
     {
-        if ((ret = pve_setup(&S, &P))) goto done;
-        if (res && P.ok)
+        ret = 2;
+        goto done;
+    }
+    if (second && S.o.resegment)
+        ret = segment_pass(&S, iy, &P, &H, NULL, label, NULL, NULL, NULL, res);
+    else
+        ret = segment_pass(&S, iy, &P, &H, prob, label, pve, corrected, bias, res);
+    if (ret) goto done;
+
+    /* 5. the deformation CAT computes from the segmentation */
+    if (second)
+    {
+        double t2 = wall_time();
+        CAT_VolShootInfo info2;
+        if (!y_out && !(y_out = y2_own = (float *)malloc(sizeof(float) * 3 * ntpl)))
         {
-            res->pve_done = 1;
-            for (k = 0; k < 3; k++) res->pve_mean[k] = P.m[k];
-            res->pve_gm_fit = P.m[1];
-            res->pve_sd = sqrt(P.v);
+            ret = 2;
+            goto done;
         }
-        if (S.o.verbose && P.ok)
-            printf("Partial volumes: CSF %.4g, GM %.4g, WM %.4g, SD %.4g\n", P.m[0], P.m[1], P.m[2],
-                   sqrt(P.v));
-        if (S.o.verbose && !P.ok) printf("Partial volumes: tissues not separated, skipped\n");
+        if (!iy_out && S.o.resegment && !(iy_out = iy2_own = (float *)malloc(sizeof(float) * 3 * n)))
+        {
+            ret = 2;
+            goto done;
+        }
+        if ((ret = deform_label(&S, label, Aff, deform_templates ? deform_templates : series, y_out,
+                                iy_out, jac_out, &info2)))
+            goto done;
+        if (S.o.verbose)
+            printf("Deformation: GM and WM of the label map onto the %s templates, %d iterations, "
+                   "Jacobian determinants %.3f .. %.3f (%.1f s)\n",
+                   deform_templates ? "given" : "six-class", info2.iterations, info2.det_min,
+                   info2.det_max, wall_time() - t2);
+        if (res)
+        {
+            res->deform = 1;
+            res->deform_shoot = info2;
+            res->time_deform = wall_time() - t2;
+        }
+        if (S.o.resegment)
+        {
+            /* the parameters and the segmentation once more, with the priors
+             * that deformation gives */
+            lattice_from_iy(&S, iy_out);
+            lattice_priors(&S);
+            if ((ret = estimate(&S, 8, 0))) goto done;
+            if (S.o.verbose)
+            {
+                printf("Resegmentation: log-likelihood per voxel %.6f\n", S.ll / (double)S.L.nm);
+                print_model(&S);
+            }
+            if (res && (ret = result_params(&S, res))) goto done;
+            free(P.dens);
+            free(P.frac);
+            free(H.dens);
+            free(H.frac);
+            memset(&P, 0, sizeof(P));
+            memset(&H, 0, sizeof(H));
+            if ((ret = segment_pass(&S, iy_out, &P, &H, prob, label, pve, corrected, bias, res)))
+                goto done;
+        }
     }
-    if (S.o.pve_head && (label || pve))
-    {
-        if ((ret = head_pve_setup(&S, &H))) goto done;
-        if (res) res->pve_head_done = H.ok;
-        if (S.o.verbose && !H.ok) printf("Partial volumes of the head: skipped\n");
-    }
-    ret = write_segmentation(&S, iy, &P, &H, prob, label, pve, corrected, bias, res);
     if (res)
     {
         res->time_write = wall_time() - t1;
         res->time_total = wall_time() - t0;
     }
     if (S.o.verbose && res)
-        printf("Time: filter %.1f, affine %.1f, estimation %.1f, segmentation %.1f, total %.1f s\n",
-               res->time_filter, res->time_affine, res->time_fit, res->time_write, res->time_total);
+        printf("Time: filter %.1f, affine %.1f, estimation %.1f, segmentation %.1f (deformation "
+               "%.1f), total %.1f s\n", res->time_filter, res->time_affine, res->time_fit,
+               res->time_write, res->time_deform, res->time_total);
 
 done:
     if (ret && res) CAT_UnifiedSegResultFree(res);
@@ -5920,7 +6076,51 @@ done:
     free(est_own);
     free(y_own);
     free(iy_own);
+    free(label_own);
+    free(y2_own);
+    free(iy2_own);
     return ret;
+}
+
+/**
+ * \brief Unified segmentation of one image with geodesic shooting.
+ *
+ * CAT_UnifiedSegEx() without deformation templates: the second registration
+ * (opts->deform) uses the GM and WM of the six-class templates.
+ *
+ * \param src       (in)  image on the input grid
+ * \param dims      (in)  input grid dimensions
+ * \param mat       (in)  input grid voxel-to-world matrix
+ * \param templates (in)  CAT_SHOOT_NTEMPLATES templates of CAT_USEG_NCLASSES
+ *                        volumes
+ * \param tdims     (in)  template dimensions
+ * \param tmat      (in)  template voxel-to-world matrix
+ * \param mask      (in)  optional (NULL): zero marks voxels without data
+ * \param affine    (in)  optional (NULL) input-to-template world mapping
+ * \param opts      (in)  settings; NULL uses CAT_UnifiedSegOptionsInit()
+ * \param prob      (out) optional (NULL), class posteriors times 255
+ * \param label     (out) optional (NULL): label map with partial volumes
+ * \param pve       (out) optional (NULL): fractions of the classes times 255
+ * \param corrected (out) optional (NULL): bias-corrected image
+ * \param bias      (out) optional (NULL): bias field
+ * \param y         (out) optional (NULL), tdims x 3: deformation
+ * \param iy        (out) optional (NULL), dims x 3: its inverse
+ * \param jac       (out) optional (NULL), tdims: Jacobian determinants
+ * \param res       (out) optional (NULL) parameters and summary
+ * \return as CAT_UnifiedSegEx()
+ */
+int
+CAT_UnifiedSeg(const float *src, const int dims[3], const double mat[16],
+               const float *const templates[CAT_SHOOT_NTEMPLATES],
+               const int tdims[3], const double tmat[16],
+               const unsigned char *mask, const double affine[16],
+               const CAT_UnifiedSegOpts *opts, unsigned char *prob,
+               float *label, unsigned char *pve, float *corrected,
+               float *bias, float *y, float *iy, float *jac,
+               CAT_UnifiedSegResult *res)
+{
+    return CAT_UnifiedSegEx(src, dims, mat, templates, tdims, tmat, NULL, mask, affine, opts, prob,
+                            label, pve, corrected, bias, y, iy, jac, res);
 }
 
 /* ======================================================================== */
@@ -6081,6 +6281,18 @@ CAT_UnifiedSegWriteJson(const char *file, const CAT_UnifiedSegResult *res,
     json_num(fp, "det_min", "%.6g", res->shoot.det_min, ", ");
     json_num(fp, "det_max", "%.6g", res->shoot.det_max, ", ");
     fprintf(fp, "\"hotspot_corrections\": %d},\n", res->shoot.hotspot_corrections);
+    fprintf(fp, "  \"deformation\": {\"from_label\": %s", res->deform ? "true" : "false");
+    if (res->deform)
+    {
+        fprintf(fp, ", \"iterations\": %d, \"level_iterations\": [%d, %d, %d, %d, %d], ",
+                res->deform_shoot.iterations, res->deform_shoot.level_iterations[0],
+                res->deform_shoot.level_iterations[1], res->deform_shoot.level_iterations[2],
+                res->deform_shoot.level_iterations[3], res->deform_shoot.level_iterations[4]);
+        json_num(fp, "det_min", "%.6g", res->deform_shoot.det_min, ", ");
+        json_num(fp, "det_max", "%.6g", res->deform_shoot.det_max, ", ");
+        fprintf(fp, "\"hotspot_corrections\": %d", res->deform_shoot.hotspot_corrections);
+    }
+    fprintf(fp, "},\n");
     for (k = 0; k < KB; k++) v[k] = opts->ngaus[k];
     fprintf(fp, "  \"options\": {\"ngaus\": ");
     json_array(fp, v, KB);
@@ -6106,13 +6318,18 @@ CAT_UnifiedSegWriteJson(const char *file, const CAT_UnifiedSegResult *res,
     fprintf(fp, "\"est_filtered\": %s, ", opts->est_filtered ? "true" : "false");
     json_num(fp, "biasfwhm", "%g", opts->biasfwhm, ", ");
     json_num(fp, "pve_mrf", "%g", opts->pve_mrf, ", ");
-    fprintf(fp, "\"pve_gm_vote\": %s, \"skullstripped\": %d, \"shoot_classes\": %d},\n",
+    fprintf(fp, "\"pve_gm_vote\": %s, \"skullstripped\": %d, \"shoot_classes\": %d, ",
             opts->pve_gm_vote ? "true" : "false", opts->skullstripped, opts->shoot_classes);
+    fprintf(fp, "\"deform\": %d, \"resegment\": %s, ", opts->deform,
+            opts->resegment ? "true" : "false");
+    json_num(fp, "deform_regstr", "%g", opts->deform_shoot.regstr, ", ");
+    json_num(fp, "deform_reg_scale", "%g", opts->deform_shoot.reg_scale, "},\n");
     fprintf(fp, "  \"time_s\": {");
     json_num(fp, "filter", "%.2f", res->time_filter, ", ");
     json_num(fp, "affine", "%.2f", res->time_affine, ", ");
     json_num(fp, "estimation", "%.2f", res->time_fit, ", ");
     json_num(fp, "segmentation", "%.2f", res->time_write, ", ");
+    json_num(fp, "deformation", "%.2f", res->time_deform, ", ");
     json_num(fp, "total", "%.2f", res->time_total, "}\n}\n");
     return fclose(fp) ? 1 : 0;
 }

@@ -238,6 +238,26 @@ typedef struct
                              the same either way */
     CAT_VolShootOpts shoot; /**< the shooting: regstr, reg_scale, lowres, ...
                                  (CAT_VolShootOptionsInit(), with regstr 0.5) */
+    int deform;         /**< where y, iy and jac come from.  1 (default): a
+                             second registration, CAT_VolShoot() of the GM and
+                             WM of the label map with deform_shoot onto the
+                             deformation templates (CAT's Template_*_GS; the
+                             GM and WM of the six-class series if none are
+                             given) -- what CAT computes from its own
+                             segmentation.  0: the registration of step 3,
+                             which matches the six class posteriors and
+                             compresses the cortical ribbon against white
+                             matter.  The segmentation is the same either
+                             way, unless resegment */
+    CAT_VolShootOpts deform_shoot; /**< settings of that registration: CAT's
+                                        (regstr 0.5, reg_scale 1) */
+    int resegment;      /**< 1: with deform, estimate the parameters once more
+                             and segment again with the priors deformed by the
+                             second registration; 0 (default): the priors of
+                             step 3.  Measured on seven images: no gain (label
+                             RMSE against CAT's p0 0.2639 -> 0.2643), lower
+                             likelihood, and CSF lost in atrophy -- that
+                             registration sees GM and WM only */
     int n_threads;      /**< worker threads; <= 0: the library default */
     int verbose;        /**< 1: stages and parameters, 2: every iteration */
 } CAT_UnifiedSegOpts;
@@ -320,11 +340,15 @@ typedef struct
                                                (0 unless a label map or the
                                                fractions were asked for) */
     CAT_VolShootInfo shoot;  /**< summary of the shooting */
+    int deform;              /**< y, iy and jac come from the second
+                                  registration (opts->deform) */
+    CAT_VolShootInfo deform_shoot; /**< its summary */
+    double time_deform;      /**< seconds of the second registration */
     double time_total;  /**< seconds, wall clock */
     double time_filter; /**< SANLM filter */
     double time_affine; /**< affine registration */
     double time_fit;    /**< estimation and shooting */
-    double time_write;  /**< final segmentation */
+    double time_write;  /**< final segmentation, time_deform included */
 } CAT_UnifiedSegResult;
 
 /**
@@ -374,6 +398,15 @@ void CAT_UnifiedSegResultFree(CAT_UnifiedSegResult *res);
  *    (cat_spm_preproc_write8.m), optionally with its MRF and with a cleanup
  *    of the brain classes, a label map with partial volumes, and the
  *    fractions of all six classes.
+ * 5. The deformation that y, iy and jac return (opts->deform, the default):
+ *    CAT_VolShoot() of the GM and WM of the label map with CAT's setting
+ *    (opts->deform_shoot) onto the GM and WM of the templates, or of the
+ *    deformation templates of CAT_UnifiedSegEx().  The coupled registration
+ *    of step 3 deforms the priors only: matching six classes through the
+ *    likelihoods of the mixture, it builds a band of contraction along the
+ *    cortex and is less regular than CAT's.  With opts->resegment the
+ *    parameters are estimated once more and every voxel segmented again
+ *    with the priors this deformation gives.
  *
  * Voxels that are zero or not finite carry no data: they take no part in
  * the estimation and get their prior as posterior, so defaced images can be
@@ -409,11 +442,14 @@ void CAT_UnifiedSegResultFree(CAT_UnifiedSegResult *res);
  * \param corrected (out) optional (NULL), dims: bias-corrected image
  * \param bias      (out) optional (NULL), dims: bias field (corrected / image)
  * \param y         (out) optional (NULL), tdims x 3: for every template voxel
- *                        the input voxel (0-based) it pulls from
+ *                        the input voxel (0-based) it pulls from (step 5, or
+ *                        the coupled registration without opts->deform)
  * \param iy        (out) optional (NULL), dims x 3: for every input voxel the
  *                        template voxel (0-based) it maps to
  * \param jac       (out) optional (NULL), tdims: Jacobian determinant of y in
- *                        voxel units
+ *                        voxel units; negative where the input grid is stored
+ *                        mirrored against the template grid (RAS against LAS),
+ *                        so take its absolute value for a volume change
  * \param res       (out) optional (NULL) parameters and summary; release with
  *                        CAT_UnifiedSegResultFree()
  * \return 0 on success, 1 on invalid input, 2 on memory failure, 3 if the
@@ -427,6 +463,34 @@ int CAT_UnifiedSeg(const float *src, const int dims[3], const double mat[16],
                    float *label, unsigned char *pve, float *corrected,
                    float *bias, float *y, float *iy, float *jac,
                    CAT_UnifiedSegResult *res);
+
+/**
+ * \brief CAT_UnifiedSeg() with the templates of the deformation.
+ *
+ * With opts->deform, y, iy and jac come from CAT_VolShoot() of the GM and WM
+ * of the label map onto these templates, with opts->deform_shoot.  CAT's
+ * Template_*_GS are the ones its shooting uses; the six-class series is
+ * smoother and gives a deformation further from CAT's.
+ *
+ * \param deform_templates (in) optional (NULL): CAT_SHOOT_NTEMPLATES
+ *                        templates, coarse to fine, on the grid of the
+ *                        six-class series (tdims, tmat), each with GM and WM
+ *                        as its first two volumes; NULL: the GM and WM of the
+ *                        six-class templates
+ *
+ * Every other parameter is that of CAT_UnifiedSeg().
+ *
+ * \return as CAT_UnifiedSeg()
+ */
+int CAT_UnifiedSegEx(const float *src, const int dims[3], const double mat[16],
+                     const float *const templates[CAT_SHOOT_NTEMPLATES],
+                     const int tdims[3], const double tmat[16],
+                     const float *const deform_templates[CAT_SHOOT_NTEMPLATES],
+                     const unsigned char *mask, const double affine[16],
+                     const CAT_UnifiedSegOpts *opts, unsigned char *prob,
+                     float *label, unsigned char *pve, float *corrected,
+                     float *bias, float *y, float *iy, float *jac,
+                     CAT_UnifiedSegResult *res);
 
 /**
  * \brief Write the parameters of a segmentation as JSON.
