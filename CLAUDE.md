@@ -2091,7 +2091,78 @@ all classes, 0.260 with 3 (worse on 6 of 6) and 0.277 with 2, which takes the CS
 0.183), IXI (0.254 against 0.245) and ADNI_005 (0.227 against 0.215). So it stays an option: the
 lever for the deformation is `regstr`, at roughly twice the shooting time (iterations 22 -> 56),
 and that has not been changed either. T1Prep does not use this `y`; it shoots its own GM and WM
-maps with `CAT_VolShoot`.
+maps with `CAT_VolShoot`. (These scores are for the coupled `y`, which is no longer the default;
+see the next section.)
+
+### The deformation that is returned: CAT's shooting of the label map (`deform`)
+
+`y`, `iy` and `jac` come by default from a second registration: `CAT_VolShoot()` of the GM and
+WM of the label map -- split as CAT splits its `p0` -- onto CAT's `Template_*_GS`, with CAT's
+setting (`deform_shoot`: `regstr` 0.5, `reg_scale` 1) and the affine matrix of the segmentation.
+The coupled registration still deforms the priors of the segmentation, so class maps, label and
+fractions are bit-identical either way (`test_two_stage_deformation`); `-deform 0`
+(`deform=False`) returns the coupled deformation as before. The CLI and `cat_surf.cli` take the
+`Template_*_GS` series beside a `Template_*_GS_6class` series (`-deform-template` to name one);
+the array API and `CAT_UnifiedSeg()` use the GM and WM of the six-class templates unless
+`deform_templates` / `CAT_UnifiedSegEx()` is given them -- which is worse, see below. It runs
+only when a deformation is asked for and adds about 13 s at 0.75 mm (HR075, six threads:
+19 -> 32 s). T1Prep asks for none.
+
+The coupled deformation had a band of contraction along the cortex: in MNI space the cortical
+ribbon shrank against the white matter beneath it, which CAT's deformation of the same brain does
+not do. Measured on the seven images with a CAT `p0` (HR075, IXI, ADNI_005, ADNI_067, the 7 T
+image, the motion scan, the averaged scan), with log J in the template's cortical ribbon (GM
+within 4 mm of CSF or background) minus that in deep white matter (more than 8 mm in), against
+CAT's own deformation (`CAT_VolShoot` of CAT's `p0` with CAT's setting and the same affine):
+
+| deformation | band minus CAT's | SD of log J | SD of its high-pass (4 mm) | r with CAT's log J |
+| --- | --- | --- | --- | --- |
+| CAT's | 0 | 0.163 | 0.094 | 1 |
+| **CAT's shooting of the label map (the default)** | **-0.001** | **0.164** | **0.093** | **0.865** |
+| coupled (`deform` 0) | -0.078 | 0.180 | 0.116 | 0.651 |
+| coupled, `reg_scale` 1 | -0.066 | 0.126 | 0.074 | 0.675 |
+
+The second registration needs CAT's templates. On the GM and WM of the six-class series --
+smoother, with a 17-20% lower gradient at level 4 and gyri locally shifted (r 0.97 in the brain,
+3.5% of the voxels more than 0.2 apart) -- it reached r 0.808 / 0.854 with CAT's log J on HR075 /
+IXI instead of 0.886 / 0.921, and a band of -0.056 / -0.073 instead of -0.019 / -0.039.
+
+Where the band of the coupled deformation comes from (HR075 and IXI, band against CAT's):
+
+- **Mostly the noise of the estimation** (`est_noise` 0.04): without it the band drops from
+  -0.092 / -0.105 to -0.028 / -0.020. The noise widens the Gaussians (HR075 WM SD 31 against 20),
+  but the registration evaluates them on the image without it; the partial volume model
+  compensates for that excess variance, the registration does not. Removing it from the
+  likelihoods of the registration alone left -0.053 with mixed segmentation (7 T RMSE 0.317 ->
+  0.325, IXI 0.208 -> 0.206); switching the noise off costs IXI CSF Dice 0.866 -> 0.850.
+- the six-class templates, about 0.03-0.04, and the class weights in the registration, about
+  0.03; `reg_scale` sets the amplitude, `regstr` 1 makes it worse (-0.099).
+- Not the cause, measured: likelihoods interpolated instead of point-sampled (-0.100), one
+  Gaussian for CSF (-0.076), the head classes merged on every level (no change), `shoot_classes`
+  2 or 3 (worse, and the segmentation too).
+
+So the deformation is computed the way CAT computes it, from the segmentation, rather than from
+the matching of six classes the segmentation needs.
+
+**Segmenting again with its priors does not help (`resegment`, off).** `-resegment` re-estimates
+the parameters and segments every voxel once more with the priors deformed by the second
+registration. Same seven images, against CAT's `p0` (mean Dice CSF / GM / WM, label RMSE in the
+brain):
+
+| priors | Dice | RMSE | RMSE better than the default |
+| --- | --- | --- | --- |
+| coupled registration (the default) | 0.779 / 0.907 / 0.942 | 0.2639 | |
+| CAT's shooting of the label map, `Template_*_GS` | 0.787 / 0.907 / 0.941 | 0.2643 | 4 of 7 |
+| the same on the six-class GM and WM | 0.788 / 0.908 / 0.941 | 0.2633 | 4 of 7 |
+
+The single images move in both directions by up to 0.02 (7 T 0.317 -> 0.299, averaged scan 0.240
+-> 0.232; motion scan 0.432 -> 0.453, ADNI_005 0.205 -> 0.212), the log-likelihood per voxel falls
+in 6 of 7 (IXI -5.10 -> -5.25), and the CSF goes: IXI 355 -> 304 ml, ADNI_005 527 -> 444 ml (CAT
+360 and 508). The second registration sees only GM and WM, so it does not fit the CSF outside the
+brain and the head classes the segmentation needs as well -- an atrophic brain gets the CSF prior
+of a younger one. The reference is not independent of the comparison either: CAT's `p0` comes
+with CAT's deformation, which the second registration is closer to, and still nothing is gained.
+A better-matched deformation is not a better prior for a six-class mixture.
 
 ### CAT-SPM's strategies, measured here and not adopted
 
