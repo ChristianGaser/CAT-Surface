@@ -177,6 +177,14 @@ def spherical_demon(source_surface,
     warped_sphere_vertices : ndarray, shape (V, 3), float64
     warped_sphere_faces    : ndarray, shape (F, 3), int32
         The deformed source sphere at the input source-sphere resolution.
+
+    Raises
+    ------
+    RuntimeError
+        If the registration fails; the reason is printed on stderr. Among
+        others: a surface with non-finite coordinates, a sphere of which more
+        than 5% of the triangles flip when it is projected onto a sphere (as
+        after a failed spherical inflation), or a warp that turns non-finite.
     """
     if not (1 <= n_steps <= WD.CAT_WARP_DEMONS_MAX_STEPS):
         raise ValueError(
