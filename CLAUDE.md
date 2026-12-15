@@ -1113,6 +1113,35 @@ Measured and not done:
   features computed on the full mesh and sampled onto each level (the pyramid point-samples the
   geometry: r 0.69-0.89 against that at the 162-vertex level): none repairs either hemisphere.
 
+### A failed inflation turned the warp NaN
+
+Three T1Prep hemispheres (a lesion-masked ATLAS scan, a motion-corrupted scan, an MP2RAGE)
+reached Spherical Demons with "spheres" whose inflation had failed: radius CV 0.24-0.42 around the
+vertex centroid (good spheres 0.004-0.058) and 43-49% of the triangles flipped once projected
+radially, i.e. a random orientation (32 good spheres of 16 hemispheres: at most 0.06%). The registration ran
+anyway. The level meshes resampled from such a sphere have coincident vertices (`min_angle` hit
+its 1e-6 clamp, so `reg_const` was 765625 and level 1 did not move), and carrying the level-1
+warp up to the full mesh interpolated in zero-area triangles, where bicpl's barycentric weights
+are 0/0: 10 NaN vertices. The heat-kernel smoothing spread them to every vertex within a few
+iterations, and the convergence test never fired -- every comparison with NaN is false, so
+`count_break` was reset -- so each level ran all 150 iterations on NaN, and the final inversion
+built a bintree over NaN points (one hemisphere was still running after 10 minutes).
+
+`CAT_WarpDemonsRegister()` now refuses a surface with non-finite coordinates and a sphere with
+more than 5% flipped triangles (`MAX_FOLDED_FRACTION`; the worst usable T1Prep spheres, without
+fold removal, reach ~0.6%) before it modifies anything or runs the rotation search, and stops at
+the first non-finite feature, similarity, level warp or output. With the input check disabled,
+the level-warp check alone stops the ATLAS hemisphere after level 1. On ERROR the output is an
+empty mesh, so the binding's `delete_object()` is safe. A good hemisphere (IXI199 lh, `-unfold`)
+is bit-identical.
+
+The inflation itself (`inflate_surface_and_smooth_fingers()`, `Lib/CAT_Surf.c`) still fails on
+such surfaces and reports success: each stage is centred on the vertex mean and inflated along
+rays from it, which needs that point inside the enclosed volume. On the three failures it lies
+outside from the first stage on (winding number 0; 1 at every stage on good hemispheres), so
+both sides of a fold move the same way and the mesh wraps onto one cap of the sphere.
+`CAT_Surf2Sphere` then only warns about the folded triangles.
+
 ## Head-motion correction (`CAT_VolRealign`, an mcflirt replacement)
 
 `CAT_VolRealign` (library `Include/CAT_Realign.h`, `cat_surf.vol_realign`,
