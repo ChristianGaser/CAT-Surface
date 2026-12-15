@@ -24,6 +24,7 @@
 #include "CAT_Resample.h"
 #include "CAT_Smooth.h"
 #include "CAT_Math.h"
+#include "CAT_SphereUntangle.h"
 
 #define SPHERE_RADIUS 100.0
 #define EXP_MAX_COMPOSITIONS 12
@@ -48,16 +49,6 @@
 /* The running warp is integrated by composing exp(v) with inverse direction,
  * matching the convention of the additive theta/phi update. */
 #define EXP_INVERSE 1
-
-/* An input sphere is refused when more than this fraction of its triangles
- * flips under the radial projection the registration applies to it (centred on
- * the vertex centroid). Measured that way, 32 T1Prep spheres (16 hemispheres,
- * before and after registration) have at most 0.06% flipped triangles, and
- * T1Prep 0.7.7's spheres without fold removal up to about 0.6%; three spheres
- * whose inflation failed (radius CV 0.24-0.42 around the centroid, against
- * 0.004-0.058) have 43-49%, i.e. a random orientation: projected onto the
- * sphere they are no map at all. */
-#define MAX_FOLDED_FRACTION 0.05
 
 /* Sphere sample points for the finite-difference gradient below.
  *
@@ -191,13 +182,13 @@ count_nonfinite(const double *v, int n)
  * \brief Check that a mesh can serve as a spherical parameterization.
  *
  * The registration centres every sphere on its vertex centroid and projects it
- * radially onto SPHERE_RADIUS. That is a map only if (nearly) every triangle
- * keeps its orientation. A surface whose spherical inflation failed has about
- * half of them flipped; its resampled pyramid levels then contain coincident
- * vertices and zero-area triangles, whose barycentric weights are 0/0, and the
- * warp turned NaN after the first level. Either orientation of the mesh is
- * accepted: the minority orientation counts as flipped. The mesh is not
- * modified, so a refused input is left as it was.
+ * radially onto SPHERE_RADIUS. That is a map only if it covers the sphere once
+ * and (nearly) every triangle keeps its orientation (CAT_SphereMapCheck()). A
+ * surface whose spherical inflation failed has about half of them flipped; its
+ * resampled pyramid levels then contain coincident vertices and zero-area
+ * triangles, whose barycentric weights are 0/0, and the warp turned NaN after
+ * the first level. The mesh is not modified, so a refused input is left as it
+ * was.
  *
  * \param sphere (in) mesh to check
  * \param name   (in) "source" or "template", for the message
@@ -206,72 +197,15 @@ count_nonfinite(const double *v, int n)
 static Status
 check_input_sphere(polygons_struct *sphere, const char *name)
 {
-    int i, t, n = sphere->n_points, n_pos = 0, n_neg = 0, n_tri = 0, n_bad;
-    double cx = 0.0, cy = 0.0, cz = 0.0, sr = 0.0, sr2 = 0.0, mean_r, cv, folded;
+    char reason[256];
 
-    if (n < 4 || sphere->n_items < 4) {
+    if (sphere->n_points < 4 || sphere->n_items < 4) {
         fprintf(stderr, "Spherical Demons: the %s sphere has no triangles.\n", name);
         return ERROR;
     }
-    n_bad = count_nonfinite_points(sphere);
-    if (n_bad > 0) {
-        fprintf(stderr, "Spherical Demons: the %s sphere has %d vertices with "
-                "non-finite coordinates.\n", name, n_bad);
-        return ERROR;
-    }
-
-    for (i = 0; i < n; i++) {
-        cx += Point_x(sphere->points[i]);
-        cy += Point_y(sphere->points[i]);
-        cz += Point_z(sphere->points[i]);
-    }
-    cx /= n; cy /= n; cz /= n;
-    for (i = 0; i < n; i++) {
-        double dx = Point_x(sphere->points[i]) - cx;
-        double dy = Point_y(sphere->points[i]) - cy;
-        double dz = Point_z(sphere->points[i]) - cz;
-        double r = sqrt(dx*dx + dy*dy + dz*dz);
-        sr += r; sr2 += r*r;
-    }
-    mean_r = sr / n;
-    cv = (mean_r > 0.0) ? sqrt(fmax(0.0, sr2/n - mean_r*mean_r)) / mean_r : 0.0;
-
-    for (t = 0; t < sphere->n_items; t++) {
-        double u[3][3], ex, ey, ez, fx, fy, fz, nx, ny, nz, s;
-        int k;
-
-        if (GET_OBJECT_SIZE(*sphere, t) != 3) continue;
-        for (k = 0; k < 3; k++) {
-            int idx = sphere->indices[POINT_INDEX(sphere->end_indices, t, k)];
-            double dx = Point_x(sphere->points[idx]) - cx;
-            double dy = Point_y(sphere->points[idx]) - cy;
-            double dz = Point_z(sphere->points[idx]) - cz;
-            double r = sqrt(dx*dx + dy*dy + dz*dz);
-            if (r < 1e-20) r = 1.0;
-            u[k][0] = dx/r; u[k][1] = dy/r; u[k][2] = dz/r;
-        }
-        ex = u[1][0] - u[0][0]; ey = u[1][1] - u[0][1]; ez = u[1][2] - u[0][2];
-        fx = u[2][0] - u[0][0]; fy = u[2][1] - u[0][1]; fz = u[2][2] - u[0][2];
-        nx = ey*fz - ez*fy; ny = ez*fx - ex*fz; nz = ex*fy - ey*fx;
-        s = nx*(u[0][0] + u[1][0] + u[2][0]) + ny*(u[0][1] + u[1][1] + u[2][1]) +
-            nz*(u[0][2] + u[1][2] + u[2][2]);
-        if (s > 0.0) n_pos++;
-        else if (s < 0.0) n_neg++;
-        n_tri++;
-    }
-    if (n_tri == 0) {
-        fprintf(stderr, "Spherical Demons: the %s sphere has no triangles.\n", name);
-        return ERROR;
-    }
-
-    folded = (double) (n_pos < n_neg ? n_pos : n_neg) / (double) n_tri;
-    if (folded > MAX_FOLDED_FRACTION) {
+    if (CAT_SphereMapCheck(sphere, NULL, NULL, reason, (int) sizeof(reason))) {
         fprintf(stderr, "Spherical Demons: the %s sphere is not a spherical map: "
-                "%.1f%% of its triangles flip when it is projected onto a sphere "
-                "(at most %.0f%% accepted), and its radius varies by %.0f%% "
-                "(SD/mean) around its centroid. Its spherical inflation has "
-                "probably failed.\n", name, 100.0*folded,
-                100.0*MAX_FOLDED_FRACTION, 100.0*cv);
+                "%s. Its spherical inflation has probably failed.\n", name, reason);
         return ERROR;
     }
     return OK;
@@ -1667,7 +1601,8 @@ report_warp_distortion(polygons_struct *orig, polygons_struct *warp)
  * \param opt               (in)  registration options (see CAT_WarpDemonsDefaults)
  * \return OK on success; ERROR (with a message on stderr) if the surface and
  *         sphere sizes are inconsistent, an input has non-finite coordinates, a
- *         sphere is not a spherical map (more than MAX_FOLDED_FRACTION of its
+ *         sphere is not a spherical map (CAT_SphereMapCheck(): it does not
+ *         cover the sphere once, or more than CAT_SPHERE_MAX_FOLDED of its
  *         triangles flip under radial projection, as after a failed inflation),
  *         or the warp turns non-finite. On ERROR \p warped_src_sphere is an
  *         empty mesh that can be passed to delete_polygons(), and a refused

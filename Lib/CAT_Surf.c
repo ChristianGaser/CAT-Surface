@@ -23,6 +23,8 @@
 #include <quadric.h>
 #include "CAT_Surf.h"
 #include "CAT_SafeAlloc.h"
+#include "CAT_SphereFlow.h"
+#include "CAT_SphereUntangle.h"
 
 /**
  * \brief Apply mixed boundary conditions to grid indices.
@@ -1331,21 +1333,20 @@ inflate_surface_and_smooth_fingers(polygons_struct *polygonsIn,
 }
 
 /**
- * \brief Multi-stage pipeline to convert a mesh into (increasingly smoothed/inflated) spherical form.
+ * \brief The stages of surf_to_sphere() from low smoothing to the sphere.
  *
- * Stages: low smooth → inflate → very inflate → high smooth → ellipsoid projection → optional areal smoothing.
- * \param polygons mesh to map onto a sphere, transformed in place.
- * \param stop_at stage index (1..5) controlling how far to proceed.
- * \param verbose print stage info and iteration scaling for large meshes.
+ * \param polygons (in/out) mesh, transformed in place
+ * \param stop_at  (in)     last stage
+ * \param surfarea (in)     area of the input surface, kept by the sphere
+ * \param verbose  (in)     print the stages
  */
-void
-surf_to_sphere(polygons_struct *polygons, int stop_at, int verbose)
+static void
+inflate_to_sphere(polygons_struct *polygons, int stop_at, double surfarea,
+                  int verbose)
 {
     BOOLEAN enableFingerSmoothing = 1;
-    int fingerSmoothingIters, arealSmoothingIters;
-    double surfarea, factor;
-    
-    surfarea = get_polygons_surface_area(polygons);
+    int fingerSmoothingIters = 0;
+    double factor;
 
     /* use more iterations for larger surfaces */
     if (polygons->n_items > 350000) {
@@ -1424,14 +1425,78 @@ surf_to_sphere(polygons_struct *polygons, int stop_at, int verbose)
         convert_ellipsoid_to_sphere_with_surface_area(polygons,
                                 surfarea);
     }
-  
+}
+
+/**
+ * \brief Areal smoothing of a sphere, the stages of surf_to_sphere() beyond 5.
+ *
+ * \param polygons (in/out) sphere, smoothed in place
+ * \param stop_at  (in)     last stage: 1000 iterations for every stage
+ *                          beyond 5
+ * \param surfarea (in)     area of the input surface, kept by the sphere
+ * \param verbose  (in)     print the stage
+ */
+static void
+areal_smooth_sphere(polygons_struct *polygons, int stop_at, double surfarea,
+                    int verbose)
+{
     if (stop_at > 5) {
       if (verbose) printf("Areal smoothing\n");
-        /* areal smoothing */
-        arealSmoothingIters = 1000*(stop_at - 5);
-        areal_smoothing(polygons, 1.0, arealSmoothingIters, 1, NULL, 1000);
+        areal_smoothing(polygons, 1.0, 1000*(stop_at - 5), 1, NULL, 1000);
         convert_ellipsoid_to_sphere_with_surface_area(polygons,
                                 surfarea);
+    }
+}
+
+/**
+ * \brief Multi-stage pipeline to convert a mesh into (increasingly smoothed/inflated) spherical form.
+ *
+ * Stages: low smooth → inflate → very inflate → high smooth → ellipsoid projection → optional areal smoothing.
+ *
+ * Every stage inflates radially from the vertex centroid, which folds a
+ * surface that is far from star-shaped back onto itself -- a hemisphere with
+ * a large lesion cavity, whose centroid lies in the cavity.  For stop_at 5 or
+ * more the result is therefore checked (CAT_SphereMapCheck()), and a sphere
+ * that does not cover itself once is made again from the input surface by
+ * flowing it to a sphere instead (CAT_SphereFlow()), projecting it and
+ * smoothing it as before.  A sphere that passes is the same as without the
+ * check.
+ *
+ * \param polygons mesh to map onto a sphere, transformed in place.
+ * \param stop_at stage index (1..5) controlling how far to proceed; every
+ *                stage beyond 5 adds 1000 iterations of areal smoothing.
+ * \param verbose print stage info and iteration scaling for large meshes.
+ */
+void
+surf_to_sphere(polygons_struct *polygons, int stop_at, int verbose)
+{
+    polygons_struct input;
+    double surfarea;
+    char reason[256];
+    int i;
+
+    surfarea = get_polygons_surface_area(polygons);
+    if (stop_at > 4)
+        copy_polygons(polygons, &input);
+
+    inflate_to_sphere(polygons, stop_at, surfarea, verbose);
+    areal_smooth_sphere(polygons, stop_at, surfarea, verbose);
+
+    if (stop_at > 4) {
+        if (CAT_SphereMapCheck(polygons, NULL, NULL, reason,
+                               (int)sizeof(reason)) != 0) {
+            fprintf(stderr, "The inflation did not give a spherical map "
+                    "(%s); flowing the surface to a sphere instead.\n",
+                    reason);
+            for (i = 0; i < polygons->n_points; i++)
+                polygons->points[i] = input.points[i];
+            /* the flow leaves its area centroid at the origin, which the
+               vertex mean of the compressed parts would pull away */
+            CAT_SphereFlow(polygons, verbose);
+            convert_ellipsoid_to_sphere_with_surface_area(polygons, surfarea);
+            areal_smooth_sphere(polygons, stop_at, surfarea, verbose);
+        }
+        delete_polygons(&input);
     }
 
     compute_polygon_normals(polygons);

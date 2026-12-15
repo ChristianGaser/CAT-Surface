@@ -1351,3 +1351,126 @@ done:
     free_ctx(&c, &p, &b);
     return ret;
 }
+
+/**
+ * \brief Check that a mesh is a spherical map: it covers the sphere once.
+ *
+ * Every triangle is projected radially from \p centre onto the unit sphere and
+ * its signed solid angle taken (Van Oosterom & Strackee).  Over a closed mesh
+ * the sum is 4 pi times the degree of the map: 1 for a sphere, folds or not,
+ * and 0 for a mesh that folds back onto itself, as a failed inflation leaves
+ * it.  The degree is taken in the sign of the majority of the triangles, so
+ * either orientation of the mesh is accepted.  A map is accepted if its degree
+ * is 1, at most CAT_SPHERE_MAX_FOLDED of its triangles are flipped and every
+ * vertex is finite.
+ *
+ * \param sphere     (in)  mesh to check, not modified
+ * \param centre     (in)  double[3], or NULL for the vertex centroid
+ * \param stats      (out) the measures, or NULL
+ * \param reason     (out) why the mesh is not a map (empty if it is), or NULL
+ * \param reason_len (in)  size of \p reason
+ * \return 0 if the mesh is a spherical map, 1 if not
+ */
+int CAT_SphereMapCheck(polygons_struct *sphere, const double *centre,
+                       CAT_SphereMapStats *stats, char *reason, int reason_len)
+{
+    CAT_SphereMapStats s;
+    double c[3] = {0.0, 0.0, 0.0}, sum_signed = 0.0, sum_abs = 0.0;
+    int i, k, t, n_pos = 0, n_neg = 0, n_finite = 0, bad = 1;
+    char buf[256];
+
+    memset(&s, 0, sizeof(s));
+    for (i = 0; i < sphere->n_points; i++)
+    {
+        double x = Point_x(sphere->points[i]), y = Point_y(sphere->points[i]);
+        double z = Point_z(sphere->points[i]);
+
+        if (!isfinite(x) || !isfinite(y) || !isfinite(z))
+        {
+            s.n_nonfinite++;
+            continue;
+        }
+        c[0] += x;
+        c[1] += y;
+        c[2] += z;
+        n_finite++;
+    }
+    if (centre != NULL)
+        for (k = 0; k < 3; k++)
+            c[k] = centre[k];
+    else if (n_finite > 0)
+        for (k = 0; k < 3; k++)
+            c[k] /= n_finite;
+
+    if (s.n_nonfinite == 0)
+        for (t = 0; t < sphere->n_items; t++)
+        {
+            double u[3][3], cr[3], trip, den, om;
+
+            if (GET_OBJECT_SIZE(*sphere, t) != 3)
+                continue;
+            for (k = 0; k < 3; k++)
+            {
+                int idx =
+                    sphere->indices[POINT_INDEX(sphere->end_indices, t, k)];
+                double dx = Point_x(sphere->points[idx]) - c[0];
+                double dy = Point_y(sphere->points[idx]) - c[1];
+                double dz = Point_z(sphere->points[idx]) - c[2];
+                double r = sqrt(dx * dx + dy * dy + dz * dz);
+
+                if (r < 1e-20)
+                    r = 1.0;
+                u[k][0] = dx / r;
+                u[k][1] = dy / r;
+                u[k][2] = dz / r;
+            }
+            cr[0] = u[1][1] * u[2][2] - u[1][2] * u[2][1];
+            cr[1] = u[1][2] * u[2][0] - u[1][0] * u[2][2];
+            cr[2] = u[1][0] * u[2][1] - u[1][1] * u[2][0];
+            trip = u[0][0] * cr[0] + u[0][1] * cr[1] + u[0][2] * cr[2];
+            den = 1.0 + dot(u[0], u[1], 3) + dot(u[1], u[2], 3) +
+                  dot(u[2], u[0], 3);
+            om = 2.0 * atan2(trip, den);
+            sum_signed += om;
+            sum_abs += fabs(om);
+            if (trip > 0.0)
+                n_pos++;
+            else if (trip < 0.0)
+                n_neg++;
+            s.n_triangles++;
+        }
+
+    if (s.n_triangles > 0)
+    {
+        s.folded = (double)(n_pos < n_neg ? n_pos : n_neg) / s.n_triangles;
+        s.degree = (n_pos >= n_neg ? 1.0 : -1.0) * sum_signed / (4.0 * PI);
+        s.coverage = sum_abs / (4.0 * PI);
+    }
+
+    if (s.n_nonfinite > 0)
+        snprintf(buf, sizeof(buf), "%d vertices have non-finite coordinates",
+                 s.n_nonfinite);
+    else if (s.n_triangles == 0)
+        snprintf(buf, sizeof(buf), "it has no triangles");
+    else if (fabs(s.degree - 1.0) > 0.01)
+        snprintf(buf, sizeof(buf),
+                 "it covers the sphere %.2f times instead of once "
+                 "(map degree), with %.1f%% of its triangles flipped",
+                 fabs(s.degree) < 0.005 ? 0.0 : s.degree, 100.0 * s.folded);
+    else if (s.folded > CAT_SPHERE_MAX_FOLDED)
+        snprintf(buf, sizeof(buf),
+                 "%.1f%% of its triangles are flipped "
+                 "(at most %.0f%% accepted)",
+                 100.0 * s.folded, 100.0 * CAT_SPHERE_MAX_FOLDED);
+    else
+    {
+        buf[0] = '\0';
+        bad = 0;
+    }
+
+    if (stats != NULL)
+        *stats = s;
+    if (reason != NULL && reason_len > 0)
+        snprintf(reason, (size_t)reason_len, "%s", buf);
+    return bad;
+}

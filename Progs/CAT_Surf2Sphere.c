@@ -20,6 +20,22 @@
 #include "CAT_SphereUntangle.h"
 #include "CAT_ArgvCheck.h"
 
+/* Whether the sphere is a map; prints why not to stderr. */
+static int
+is_spherical_map(polygons_struct *sphere, const char *input_file,
+                 const char *when)
+{
+    char reason[256];
+
+    if (CAT_SphereMapCheck(sphere, NULL, NULL, reason,
+                           (int)sizeof(reason)) == 0)
+        return 1;
+    fprintf(stderr, "Error: the sphere of %s is not a spherical map %s: "
+            "%s.\nNeither the inflation nor the flow that replaces it gave "
+            "a sphere. Nothing is written.\n", input_file, when, reason);
+    return 0;
+}
+
 int relax = 0;
 int keep_folds = 0;
 
@@ -58,7 +74,14 @@ Usage: %s [-relax] [-keep-folds] surface_file output_surface_file [stop_at] [ver
       The recommended stop_at value is 10 that corresponds to 5000 iterations.\n\n\
    -relax reduces the metric distortion of the sphere afterwards (see -help).\n\
    Folded triangles of the sphere are removed at the end unless -keep-folds\n\
-   is given.\n";
+   is given.\n\n\
+   For stop_at 5 or more the result is checked: it must cover the sphere\n\
+   exactly once, seen from its vertex centroid, with at most 5%% of its\n\
+   triangles flipped. An inflation that folded the surface back onto itself\n\
+   fails that test, as on a hemisphere whose centroid lies in a large lesion\n\
+   cavity; the sphere is then made again by flowing the surface to a sphere,\n\
+   which takes 10-30 s longer. If that fails as well, nothing is written and\n\
+   the exit status is 1.\n";
 
     fprintf(stderr, usage_str, executable);
 }
@@ -119,6 +142,13 @@ main(int argc, char *argv[])
 
     surf_to_sphere(polygons, stop_at, verbose);
 
+    /* surf_to_sphere() has already replaced a failed inflation by the flow;
+       the relaxation and the fold removal keep the degree of the map, so a
+       sphere that fails here is final: stop before spending time on it */
+    if (stop_at >= 5 &&
+        !is_spherical_map(polygons, input_file, "after the inflation"))
+        exit(EXIT_FAILURE);
+
     if (relax)
     {
         CAT_SphereRelaxOpts opts;
@@ -141,6 +171,11 @@ main(int argc, char *argv[])
     }
     if (relax || unfold)
         delete_polygons(&original);
+
+    if ((relax || unfold) &&
+        !is_spherical_map(polygons, input_file,
+                          "after the relaxation or fold removal"))
+        exit(EXIT_FAILURE);
 
     if(output_graphics_any_format(output_surface_file, format, 1,
             object_list, NULL) != OK)

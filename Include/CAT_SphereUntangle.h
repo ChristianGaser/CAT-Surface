@@ -50,6 +50,54 @@ extern "C"
     int CAT_SphereRemoveFolds(polygons_struct *surface, polygons_struct *sphere,
                               int verbose);
 
+/**
+ * Largest share of flipped triangles a spherical map may have.  98 spheres of
+ * the CAT12 and T1Prep inflation (68k-168k vertices) have at most 0.06%,
+ * T1Prep 0.7.7's spheres without fold removal up to about 0.6%, and spheres
+ * whose inflation failed 43-49%.
+ */
+#define CAT_SPHERE_MAX_FOLDED 0.05
+
+    /** \brief How a mesh maps onto the sphere around a centre. */
+    typedef struct
+    {
+        int n_nonfinite;  /**< vertices with a non-finite coordinate */
+        int n_triangles;  /**< triangles measured */
+        double folded;    /**< share of the triangles in the minority
+                               orientation, seen from the centre */
+        double degree;    /**< signed solid angle of all triangles over 4 pi,
+                               in the sign of the majority: 1 for a map that
+                               covers the sphere once, folds or not */
+        double coverage;  /**< unsigned solid angle over 4 pi: 1 without
+                               folds, more with them */
+    } CAT_SphereMapStats;
+
+    /**
+     * \brief Check that a mesh is a spherical map: it covers the sphere once.
+     *
+     * Every triangle is projected radially from \p centre onto the unit
+     * sphere and its signed solid angle taken.  The sum over a closed mesh is
+     * 4 pi times an integer, the degree of the map: 1 for a sphere, whatever
+     * its folds, and 0 for a mesh that folds back onto itself -- which is what
+     * a failed inflation leaves (both sides of a fold pushed onto one cap).
+     * Neither the metric relaxation nor the fold removal can change it.  A
+     * map is accepted if its degree is 1, at most CAT_SPHERE_MAX_FOLDED of
+     * its triangles are flipped and every vertex is finite.  Either
+     * orientation of the mesh is accepted: the minority counts as flipped.
+     * 98 good spheres have a degree of 1.0000, six failed ones 0.0000.
+     *
+     * \param sphere     (in)  mesh to check, not modified
+     * \param centre     (in)  double[3], or NULL for the vertex centroid
+     * \param stats      (out) the measures, or NULL
+     * \param reason     (out) why the mesh is not a map (empty if it is), or
+     *                         NULL
+     * \param reason_len (in)  size of \p reason
+     * \return 0 if the mesh is a spherical map, 1 if not
+     */
+    int CAT_SphereMapCheck(polygons_struct *sphere, const double *centre,
+                           CAT_SphereMapStats *stats, char *reason,
+                           int reason_len);
+
 #ifdef __cplusplus
 }
 #endif

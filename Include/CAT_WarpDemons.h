@@ -137,14 +137,11 @@ void CAT_WarpDemonsDefaults(CAT_WarpDemonsOptions *opt);
  * warp, so the elastic prior on the warp cannot shrink it back. The deformed
  * source sphere at full input resolution is returned.
  *
- * \param src               (in)  source cortical surface mesh
- * \param src_sphere        (in)  spherical parameterization of src
- * \param trg               (in)  template cortical surface mesh
- * \param trg_sphere        (in)  spherical parameterization of trg
  * Inputs are checked before anything runs: a surface with non-finite
- * coordinates, or a sphere of which more than 5% of the triangles flip when it
- * is projected radially onto a sphere (as after a failed spherical inflation),
- * is refused. The registration also stops at the first non-finite feature,
+ * coordinates, or a sphere that is not a spherical map (CAT_SphereMapCheck():
+ * it does not cover the sphere once, or more than CAT_SPHERE_MAX_FOLDED of its
+ * triangles flip when it is projected radially onto a sphere, as after a failed
+ * spherical inflation), is refused. The registration also stops at the first non-finite feature,
  * similarity or warp instead of iterating on NaN.
  *
  * \param src               (in)  source cortical surface mesh

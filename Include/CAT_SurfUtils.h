@@ -82,7 +82,14 @@ double get_area_of_points_normalized_to_sphere(polygons_struct *polygons,
 /**
  * \brief Multi-stage pipeline to convert a mesh into (increasingly smoothed/inflated) spherical form.
  *
- * \param stop_at stage index (1..5) controlling how far to proceed.
+ * For stop_at 5 or more the sphere is checked (CAT_SphereMapCheck()); if the
+ * radial inflation folded the surface back onto itself, the sphere is made
+ * again from the input surface by CAT_SphereFlow(), projected and smoothed as
+ * before.  A sphere that passes the check is unchanged by it.
+ *
+ * \param polygons mesh to map onto a sphere, transformed in place.
+ * \param stop_at stage index (1..5) controlling how far to proceed; every
+ *                stage beyond 5 adds 1000 iterations of areal smoothing.
  * \param verbose print stage info and iteration scaling for large meshes.
  */
 void surf_to_sphere(polygons_struct *polygons, int stop_at, int verbose);
