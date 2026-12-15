@@ -80,6 +80,7 @@ If you move logic from a program into the library, the program should become a t
  4) writes results.
 
 - When adding a new feature, first create a library module (`Include/CAT_<Feature>.h` + `Lib/CAT_<Feature>.c`), then write a slim CLI that calls it.
+- Every tool handles its arguments through `cat_parse_args()` (`Include/CAT_ArgvCheck.h`): it supplies a `CAT_Usage` (synopsis, description, `ArgvInfo` table) and gets the shared behaviour -- usage on stderr with exit 1 when called without arguments; the full help with every option and its default on stdout with exit 0 for `-help`, `-h` or `--help`; `-version`; and `NAME: message` plus the usage line for argument errors (`cat_usage_error()` for errors found later). Do not write a `usage()` function or list options in the description; `tests/test_cli_conventions.sh` checks every tool.
 - Each `Progs/CAT_*.c` usually depends on:
   - `libCAT` (core algorithms in `Lib/`)
   - `bicpl-surface` (polygons structs, mesh utilities, argument parsing)

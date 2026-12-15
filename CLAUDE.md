@@ -2448,15 +2448,33 @@ Weaknesses of the scheme itself, all CAT12's and all measured:
    write results.
 3. New feature → create `Include/CAT_Feature.h` + `Lib/CAT_Feature.c` first,
    then write the slim CLI.
-4. **Reject unknown options.** `ParseArgv()` leaves an argument it does not
-   recognize in `argv` instead of failing, so a mistyped or removed flag is
-   taken for a file name and the tool fails with a confusing message about that
-   "file" -- which is how the examples using the removed `-oriented-filter`
-   looked. Every tool therefore calls `cat_check_unknown_options()`
-   (`Include/CAT_ArgvCheck.h`) after `ParseArgv()`, or before the first
-   positional argument is read where there is no option table, and prints its
-   usage when that returns non-zero. A negative number is a value, not an
-   option, so `-1` and `-0.5` positional arguments keep working.
+4. **One command-line convention for every tool** (`Include/CAT_ArgvCheck.h`,
+   GNU / clig.dev style):
+
+   | call | output | stream | exit |
+   | --- | --- | --- | --- |
+   | no arguments | usage line, description, pointer to `-help` | stderr | 1 |
+   | `-help`, `-h`, `--help` | usage line, description, all options with defaults | stdout | 0 |
+   | `-version`, `--version` | `NAME (CAT-Surface) VERSION` | stdout | 0 |
+   | argument error | `NAME: message`, usage line, pointer to `-help` | stderr | 1 |
+
+   A tool describes itself with a `CAT_Usage` -- a synopsis, a description
+   (`%s` is the program name) and its `ArgvInfo` table -- and calls
+   `cat_parse_args(&argc, argv, &usage, min, max)` where it used to call
+   `ParseArgv()`, so defaults set before it show up in `-help`. Errors found
+   later go through `cat_usage_error()`. Never write a `usage()` function, an
+   option list in the description, or a default in an option's help text:
+   the option list and its `[default: ...]` values are generated from the
+   table. `tests/test_cli_conventions.sh` checks every tool in `make check`.
+   `-version` prints `PACKAGE_VERSION`, which `configure.ac` takes from
+   `cat_surface_cython/pyproject.toml`.
+
+   **Unknown options are rejected.** `ParseArgv()` leaves an argument it does
+   not recognize in `argv` instead of failing, so a mistyped or removed flag
+   would be taken for a file name -- which is how the examples using the
+   removed `-oriented-filter` failed. `cat_parse_args()` calls
+   `cat_check_unknown_options()` for that. A negative number is a value, not
+   an option, so `-1` and `-0.5` positional arguments keep working.
 5. **A library module never shares its file name with a CLI tool.** Every
    file name in `Lib/` and `Progs/` must be unique: `Lib/CAT_VolRealign.c`
    next to `Progs/CAT_VolRealign.c` was renamed to `Lib/CAT_Realign.c` for
