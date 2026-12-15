@@ -11,8 +11,8 @@ AM_CPPFLAGS = -I$(top_srcdir)/Include \
 # Included by the tests rather than compiled on their own.
 EXTRA_DIST = minunit.h math_subset.c
 
-check_PROGRAMS = test_math test_glmformula test_sheetness test_calc test_surfinfo test_pialprofile test_deform test_folding test_intersect test_annot test_morph test_resample test_nifti test_volaverage test_bspline test_volumereg test_volrealign test_bbreg test_sulc test_separate test_sphere_relax test_sphere_untangle test_demons test_readers test_hull test_spm_shoot test_cat12_utils test_volshoot test_unifiedseg test_ornlm
-TESTS = test_math test_glmformula test_sheetness test_calc test_surfinfo test_pialprofile test_deform test_folding test_intersect test_annot test_morph test_resample test_nifti test_volaverage test_bspline test_volumereg test_volrealign test_bbreg test_sulc test_separate test_sphere_relax test_sphere_untangle test_demons test_readers test_hull test_spm_shoot test_cat12_utils test_volshoot test_unifiedseg test_ornlm
+check_PROGRAMS = test_math test_glmformula test_sheetness test_calc test_surfinfo test_pialprofile test_deform test_folding test_intersect test_annot test_morph test_resample test_nifti test_volaverage test_bspline test_volumereg test_volrealign test_bbreg test_sulc test_separate test_sphere_relax test_sphere_untangle test_sphere_flow test_demons test_readers test_hull test_spm_shoot test_cat12_utils test_volshoot test_unifiedseg test_ornlm
+TESTS = test_math test_glmformula test_sheetness test_calc test_surfinfo test_pialprofile test_deform test_folding test_intersect test_annot test_morph test_resample test_nifti test_volaverage test_bspline test_volumereg test_volrealign test_bbreg test_sulc test_separate test_sphere_relax test_sphere_untangle test_sphere_flow test_demons test_readers test_hull test_spm_shoot test_cat12_utils test_volshoot test_unifiedseg test_ornlm
 
 test_math_SOURCES = test_math.c
 
@@ -65,6 +65,10 @@ test_sphere_relax_LDADD = $(top_builddir)/libCAT.la -lm
 test_sphere_untangle_SOURCES = test_sphere_untangle.c
 
 test_sphere_untangle_LDADD = $(top_builddir)/libCAT.la -lm
+
+test_sphere_flow_SOURCES = test_sphere_flow.c
+
+test_sphere_flow_LDADD = $(top_builddir)/libCAT.la -lm
 
 test_demons_SOURCES = test_demons.c
 

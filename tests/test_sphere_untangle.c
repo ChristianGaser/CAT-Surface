@@ -21,6 +21,12 @@
  * nothing outside the cap; a map without folds has to come back unchanged.
  * A surface with a handle, which no map unfolds, keeps the folds around it
  * without an error.
+ *
+ * The map check (CAT_SphereMapCheck) has to accept a sphere in either
+ * orientation and the creased map, whose few folds do not change its degree,
+ * and to refuse a sphere folded onto one of its caps (degree 0, as a failed
+ * inflation leaves it), a sphere with shuffled vertices, one seen from outside
+ * and one with a non-finite vertex.
  */
 
 #define RADIUS 100.0
@@ -319,6 +325,94 @@ test_untangle_rejects_mismatch(void)
     delete_polygons(&map);
 }
 
+/** \brief Map check: what is a spherical map and what is not. */
+static void
+test_map_check(void)
+{
+    polygons_struct map;
+    CAT_SphereMapStats st;
+    char reason[256], msg[512];
+    double outside[3] = {3.0 * RADIUS, 0.0, 0.0};
+    unsigned int state = 7;
+    int i;
+
+    /* a regular sphere covers itself once, nothing flipped */
+    make_sphere(&map);
+    MU_ASSERT("sphere: accepted",
+              CAT_SphereMapCheck(&map, NULL, &st, reason, sizeof(reason)) == 0);
+    MU_ASSERT("sphere: no reason", reason[0] == '\0');
+    MU_ASSERT("sphere: degree 1", fabs(st.degree - 1.0) < 1e-9);
+    MU_ASSERT("sphere: coverage 1", fabs(st.coverage - 1.0) < 1e-9);
+    MU_ASSERT("sphere: nothing flipped", st.folded == 0.0);
+    MU_ASSERT("sphere: all triangles", st.n_triangles == map.n_items);
+
+    /* seen from outside it does not cover the sphere at all */
+    MU_ASSERT("outside: refused",
+              CAT_SphereMapCheck(&map, outside, &st, NULL, 0) == 1);
+    MU_ASSERT("outside: degree 0", fabs(st.degree) < 1e-9);
+
+    /* mirrored: every triangle flipped, which is the other orientation */
+    for (i = 0; i < map.n_points; i++)
+        Point_x(map.points[i]) = -Point_x(map.points[i]);
+    MU_ASSERT("mirrored: accepted",
+              CAT_SphereMapCheck(&map, NULL, &st, NULL, 0) == 0);
+    MU_ASSERT("mirrored: degree 1", fabs(st.degree - 1.0) < 1e-9);
+    delete_polygons(&map);
+
+    /* folds that keep the degree: the creased cap */
+    make_sphere(&map);
+    crease(&map, 1.0);
+    CAT_SphereMapCheck(&map, NULL, &st, NULL, 0);
+    snprintf(msg, sizeof(msg), "crease: degree 1 (%g), folded %g, coverage %g",
+             st.degree, st.folded, st.coverage);
+    MU_ASSERT(msg, fabs(st.degree - 1.0) < 1e-6 && st.folded > 0.0 &&
+                   st.folded < CAT_SPHERE_MAX_FOLDED && st.coverage > 1.01);
+    MU_ASSERT("crease: accepted",
+              CAT_SphereMapCheck(&map, NULL, NULL, NULL, 0) == 0);
+    delete_polygons(&map);
+
+    /* the southern half folded onto the northern: covered +1 and -1 */
+    make_sphere(&map);
+    for (i = 0; i < map.n_points; i++)
+        Point_z(map.points[i]) = fabs(Point_z(map.points[i]));
+    MU_ASSERT("cap: refused",
+              CAT_SphereMapCheck(&map, NULL, &st, reason, sizeof(reason)) == 1);
+    snprintf(msg, sizeof(msg), "cap: degree 0 (%g), half flipped (%g)",
+             st.degree, st.folded);
+    MU_ASSERT(msg, fabs(st.degree) < 1e-6 && st.folded > 0.45);
+    MU_ASSERT("cap: the reason names the degree",
+              strstr(reason, "map degree") != NULL);
+    delete_polygons(&map);
+
+    /* shuffled vertices: a random orientation */
+    make_sphere(&map);
+    for (i = map.n_points - 1; i > 0; i--)
+    {
+        Point tmp;
+        int j;
+
+        state = state * 1103515245u + 12345u;
+        j = (int) ((state >> 8) % (unsigned int) (i + 1));
+        tmp = map.points[i];
+        map.points[i] = map.points[j];
+        map.points[j] = tmp;
+    }
+    MU_ASSERT("shuffled: refused",
+              CAT_SphereMapCheck(&map, NULL, &st, NULL, 0) == 1);
+    snprintf(msg, sizeof(msg), "shuffled: about half flipped (%g)", st.folded);
+    MU_ASSERT(msg, st.folded > 0.3);
+    delete_polygons(&map);
+
+    /* a non-finite vertex */
+    make_sphere(&map);
+    Point_y(map.points[17]) = NAN;
+    MU_ASSERT("NaN: refused",
+              CAT_SphereMapCheck(&map, NULL, &st, reason, sizeof(reason)) == 1);
+    MU_ASSERT("NaN: counted", st.n_nonfinite == 1);
+    MU_ASSERT("NaN: the reason says so", strstr(reason, "non-finite") != NULL);
+    delete_polygons(&map);
+}
+
 int main(void)
 {
     MU_RUN_TEST(test_untangle_crease);
@@ -326,6 +420,7 @@ int main(void)
     MU_RUN_TEST(test_untangle_keeps_foldfree_map);
     MU_RUN_TEST(test_untangle_handle);
     MU_RUN_TEST(test_untangle_rejects_mismatch);
+    MU_RUN_TEST(test_map_check);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
 }
