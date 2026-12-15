@@ -82,7 +82,9 @@ The following libraries have been modified from their original versions:
 - **bicpl-surface**: Based on bicpl-1.4.6, with all volume function dependencies
   removed (using NIfTI functions instead). ParseArgv.c added from minc-1.5.1;
   three of its error messages lacked their line feed, so the usage line that
-  CAT's tools print after them ran on in the same line.
+  CAT's tools print after them ran on in the same line. Its error messages
+  start with the program name (`NAME: ...`), as every other argument error
+  of the tools does.
 - **volume_io**: From minc-1.5.1, geometry and utility functions only.
   `Include/ParseArgv.h` has an include guard, since `CAT_ArgvCheck.h` includes
   it and so do the tools.

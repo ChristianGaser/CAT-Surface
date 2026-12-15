@@ -70,6 +70,36 @@ static void PrintUsage(ArgvInfo *argTable, int flags);
  *----------------------------------------------------------------------
  */
 
+/*
+ * Prefix an error message with the name of the program, as GNU tools do:
+ * the base name of argv[0] without libtool's "lt-" and a trailing ".exe".
+ * Nothing is printed when argv[0] is not the program name.
+ * (CAT-Surface modification.)
+ */
+static void
+print_program_prefix(char **argv, int flags)
+{
+   const char *name, *s;
+   size_t n;
+
+   if ((flags & ARGV_DONT_SKIP_FIRST_ARG) || argv == NULL || argv[0] == NULL)
+      return;
+   name = argv[0];
+   for (s = argv[0]; *s; s++) {
+      if (*s == '/' || *s == '\\') {
+         name = s + 1;
+      }
+   }
+   if (strncmp(name, "lt-", 3) == 0) {
+      name += 3;
+   }
+   n = strlen(name);
+   if (n > 4 && strcmp(name + n - 4, ".exe") == 0) {
+      n -= 4;
+   }
+   (void) fprintf(stderr, "%.*s: ", (int) n, name);
+}
+
 int
 ParseArgv(int *argcPtr,       /* Number of arguments in argv. Modified */
         char **argv,        /* Array of arguments. Modified */
@@ -97,6 +127,9 @@ ParseArgv(int *argcPtr,       /* Number of arguments in argv. Modified */
 
 /* Macro to optionally print errors */
 #define FPRINTF if (!(flags&ARGV_NO_PRINT)) (void) fprintf
+/* errors are prefixed with the program name (CAT-Surface) */
+#define ARGV_ERROR if (!(flags&ARGV_NO_PRINT)) \
+   print_program_prefix(argv, flags), (void) fprintf
 
    if (flags & ARGV_DONT_SKIP_FIRST_ARG) {
       srcIndex = dstIndex = 0;
@@ -142,7 +175,7 @@ ParseArgv(int *argcPtr,       /* Number of arguments in argv. Modified */
                continue;
             }
             if (matchPtr != NULL) {
-               FPRINTF(stderr, "ambiguous option \"%s\"\n", curArg);
+               ARGV_ERROR(stderr, "ambiguous option \"%s\"\n", curArg);
                return TRUE;
             }
             matchPtr = infoPtr;
@@ -156,7 +189,7 @@ ParseArgv(int *argcPtr,       /* Number of arguments in argv. Modified */
           */
 
          if (flags & ARGV_NO_LEFTOVERS) {
-            FPRINTF(stderr, "unrecognized argument \"%s\"\n", curArg);
+            ARGV_ERROR(stderr, "unrecognized argument \"%s\"\n", curArg);
          }
          argv[dstIndex] = curArg;
          dstIndex++;
@@ -184,7 +217,7 @@ ParseArgv(int *argcPtr,       /* Number of arguments in argv. Modified */
                *(((int *) infoPtr->dst)+i) =
                   strtol(argv[srcIndex], &endPtr, 0);
                if ((endPtr == argv[srcIndex]) || (*endPtr != 0)) {
-                  FPRINTF(stderr, 
+                  ARGV_ERROR(stderr, 
                   "expected integer argument for \"%s\" but got \"%s\"\n",
                           infoPtr->key, argv[srcIndex]);
                   return TRUE;
@@ -206,7 +239,7 @@ ParseArgv(int *argcPtr,       /* Number of arguments in argv. Modified */
                *(((long *) infoPtr->dst)+i) =
                   strtol(argv[srcIndex], &endPtr, 0);
                if ((endPtr == argv[srcIndex]) || (*endPtr != 0)) {
-                  FPRINTF(stderr, 
+                  ARGV_ERROR(stderr, 
                   "expected integer argument for \"%s\" but got \"%s\"\n",
                           infoPtr->key, argv[srcIndex]);
                   return TRUE;
@@ -245,7 +278,7 @@ ParseArgv(int *argcPtr,       /* Number of arguments in argv. Modified */
                *(((double *) infoPtr->dst)+i) =
                   strtod(argv[srcIndex], &endPtr);
                if ((endPtr == argv[srcIndex]) || (*endPtr != 0)) {
-                  FPRINTF(stderr, 
+                  ARGV_ERROR(stderr, 
        "expected floating-point argument for \"%s\" but got \"%s\"\n",
                           infoPtr->key, argv[srcIndex]);
                   return TRUE;
@@ -285,7 +318,7 @@ ParseArgv(int *argcPtr,       /* Number of arguments in argv. Modified */
          PrintUsage (argTable, flags);
          return TRUE;
       default:
-         FPRINTF(stderr, "bad argument type %d in ArgvInfo\n",
+         ARGV_ERROR(stderr, "bad argument type %d in ArgvInfo\n",
                  infoPtr->type);
          return TRUE;
       }
@@ -308,7 +341,7 @@ ParseArgv(int *argcPtr,       /* Number of arguments in argv. Modified */
    return FALSE;
 
  missingArg:
-   FPRINTF(stderr, "\"%s\" option requires an additional argument\n", curArg);
+   ARGV_ERROR(stderr, "\"%s\" option requires an additional argument\n", curArg);
    return TRUE;
 }
 
