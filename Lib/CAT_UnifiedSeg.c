@@ -23,6 +23,9 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <time.h>
+#if !defined(_WIN32) && !defined(_WIN64)
+#include <sys/time.h>
+#endif
 
 #include "CAT_UnifiedSeg.h"
 #include "CAT_Nlm.h"
@@ -67,15 +70,19 @@
 /* Small helpers                                                            */
 /* ======================================================================== */
 
+/* Wall-clock seconds, only for the timings that are reported.  gettimeofday()
+ * rather than clock_gettime(): glibc moved clock_gettime from librt into libc
+ * in 2.17 under a new symbol version, which would raise the glibc floor of the
+ * Linux binaries (see .github/glibc_compat.h). */
 static double
 wall_time(void)
 {
 #if defined(_WIN32) || defined(_WIN64)
     return (double)clock() / CLOCKS_PER_SEC;
 #else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (double)tv.tv_sec + 1e-6 * (double)tv.tv_usec;
 #endif
 }
 

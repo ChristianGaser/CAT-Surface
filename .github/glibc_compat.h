@@ -41,6 +41,10 @@
  * What remains is memcpy@GLIBC_2.14 (x86-64), and the workflow checks this
  * floor for every binary.
  *
+ * Not every symbol can be pinned this way: clock_gettime and the other clock_*
+ * functions moved from librt into libc in glibc 2.17, and libc has no older
+ * version of them to ask for. Use gettimeofday() for wall-clock timings.
+ *
  * Define CAT_NO_GLIBC_COMPAT to switch this off.
  */
 
