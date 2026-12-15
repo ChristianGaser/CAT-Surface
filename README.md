@@ -6,6 +6,41 @@ These tools are integral to the [CAT toolbox](https://github.com/ChristianGaser/
 
 The repository also contains additional third-party libraries (see `3rdparty/`) for mesh handling and image I/O, bundled to simplify compilation and avoid dependency issues. These packages are not maintained within this project but are bundled for convenience so that no extra downloads are needed during compilation.
 
+## Surface-based morphometry
+
+<p align="center">
+  <img src="docs/images/surface-cutaway.webp" width="640" alt="Cortical thickness in colour on the pial surface of a left hemisphere. The back half is cut open along a sagittal T1-weighted slice that shows the pial, central and white matter surfaces.">
+</p>
+<p align="center">
+  <sub>Cortical thickness &nbsp;1.8&nbsp;mm&nbsp;<img src="docs/images/colorbar.png" width="80" height="6" alt="colour scale from dark purple to light yellow">&nbsp;3.6&nbsp;mm
+  &nbsp;&middot;&nbsp; on the T1 slice: pial (blue), central (orange) and white matter surface (green)</sub>
+</p>
+
+Thickness and the central surface come from the tissue segmentation in one step.
+`CAT_VolThicknessPbt` estimates the thickness and the position within the cortex
+(projection-based thickness), `CAT_VolMarchingCubes` extracts the central surface
+from that position map with topology correction, `CAT_SurfDeform` refines it, and
+`CAT_Surf2PialWhite` places the pial and white matter surfaces. Folding is measured
+on the central surface:
+
+| Gyrification | Sulcal depth | Cortical complexity |
+| :---: | :---: | :---: |
+| <img src="docs/images/surface-gyrification.webp" width="240" alt="Gyrification on the left hemisphere"> | <img src="docs/images/surface-depth.webp" width="240" alt="Sulcal depth on the left hemisphere, deep sulci dark"> | <img src="docs/images/surface-fractaldimension.webp" width="240" alt="Cortical complexity (fractal dimension) on the left hemisphere"> |
+| <sub>low <img src="docs/images/colorbar.png" width="48" height="4" alt="colour scale"> high</sub><br>absolute mean curvature<br>`CAT_SurfCurvature` | <sub>deep <img src="docs/images/colorbar.png" width="48" height="4" alt="colour scale"> shallow</sub><br>distance to the convex hull<br>`CAT_SurfSulcusDepth` | <sub>low <img src="docs/images/colorbar.png" width="48" height="4" alt="colour scale"> high</sub><br>local fractal dimension<br>`CAT_SurfFractalDimension` |
+
+<p align="center">
+  <img src="docs/images/roi-surface.webp" width="400" alt="Left hemisphere with the regions of the Desikan-Killiany atlas on its cortical surface">
+</p>
+
+`CAT_Surf2Sphere` inflates each surface to a sphere and `CAT_SurfSphericalDemon`
+registers it to a template, so that atlases such as Desikan-Killiany (above) map onto
+every subject's own surface, and vertex-wise values can be resampled to a common
+template mesh for group statistics (`CAT_SurfResample`, `CAT_SurfResampleMulti`,
+`CAT_Surf2ROIMulti`).
+
+<sub>Figures from the [CAT website](https://neuro-jena.github.io/cat/#surface): CAT26
+results of one subject, smoothed on the surface with `CAT_SurfSmooth` (FWHM 5 mm for
+thickness, 15-20 mm for the folding measures).</sub>
 
 ## Build Instructions
 
