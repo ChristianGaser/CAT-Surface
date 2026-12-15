@@ -97,6 +97,10 @@ void compute_local_sharpness(polygons_struct *polygons, int n_neighbours[],
 /**
  * \brief Compute local convexity as projection of neighborhood vector onto normal.
  *
+ * The mean position of the neighbours relative to the vertex, projected onto
+ * the vertex normal. With outward normals it is negative on gyral crowns
+ * (convex) and positive in sulcal fundi (concave).
+ *
  * \param polygons     (in)  surface mesh
  * \param n_neighbours (in)  int[n_points]; neighbors per vertex
  * \param neighbours    (in)  int*[n_points]; neighbor vertex indices

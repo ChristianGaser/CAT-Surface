@@ -612,9 +612,11 @@ void compute_local_sharpness(polygons_struct *polygons, int n_neighbours[],
 /**
  * \brief Compute local convexity as projection of neighborhood vector onto normal.
  *
- * Measures whether the neighborhood of each vertex points outward (convex) or
- * inward (concave) relative to the surface normal. Positive convexity indicates
- * gyral (convex) regions; negative indicates sulcal (concave) regions.
+ * Measures whether the neighborhood of each vertex lies below (convex) or
+ * above (concave) the vertex along its normal. With outward normals, as CAT
+ * writes its surfaces, convexity is negative on gyral crowns (convex) and
+ * positive in sulcal fundi (concave): the neighbours of a convex vertex lie
+ * inward of it. On a sphere it is negative everywhere.
  *
  * Algorithm:
  *  1. Compute vertex normals for mesh
