@@ -452,6 +452,107 @@ def smooth_mesh(vertices, faces, int iterations=10,
 # ===================================================================
 # Sphere mapping  (mirrors CAT_Surf2Sphere)
 # ===================================================================
+class SphereMapError(RuntimeError):
+    """
+    A mesh that should be a spherical map is not one.
+
+    Raised by :func:`surf_to_sphere` when it did not produce a sphere that
+    covers itself exactly once (``CAT_SphereMapCheck``): the inflation folded
+    the surface back onto itself and the flow that then replaces it failed
+    too.  The attributes carry the measures of :func:`sphere_map_check`.
+
+    Attributes
+    ----------
+    degree : float
+        How often the mesh covers the sphere (1 for a spherical map, 0 for a
+        failed inflation).
+    folded : float
+        Share of flipped triangles.
+    coverage : float
+        Unsigned solid angle of all triangles over 4 pi.
+    n_nonfinite : int
+        Vertices with non-finite coordinates.
+    """
+
+    def __init__(self, message, degree=float("nan"), folded=float("nan"),
+                 coverage=float("nan"), n_nonfinite=0):
+        super().__init__(message)
+        self.degree = degree
+        self.folded = folded
+        self.coverage = coverage
+        self.n_nonfinite = n_nonfinite
+
+
+cdef dict _sphere_map_stats(polygons_struct *sphere, centre=None):
+    """Run CAT_SphereMapCheck and return its measures as a dict."""
+    cdef C.CAT_SphereMapStats st
+    cdef double c[3]
+    cdef double *cp = NULL
+    cdef char reason[256]
+    cdef int bad
+    if centre is not None:
+        cv = np.asarray(centre, dtype=np.float64).ravel()
+        if cv.shape[0] != 3:
+            raise ValueError("centre must have 3 coordinates")
+        c[0] = cv[0]
+        c[1] = cv[1]
+        c[2] = cv[2]
+        cp = c
+    bad = C.CAT_SphereMapCheck(sphere, cp, &st, reason, 256)
+    return {
+        "is_map": bad == 0,
+        "reason": reason.decode("utf-8", "replace"),
+        "degree": st.degree,
+        "folded": st.folded,
+        "coverage": st.coverage,
+        "n_nonfinite": st.n_nonfinite,
+        "n_triangles": st.n_triangles,
+    }
+
+
+cdef _require_sphere_map(polygons_struct *sphere, str when):
+    """Raise SphereMapError if the mesh is not a spherical map."""
+    stats = _sphere_map_stats(sphere)
+    if not stats["is_map"]:
+        raise SphereMapError(
+            "surf_to_sphere: the sphere is not a spherical map %s: %s. "
+            "Neither the inflation nor the flow that replaces it gave a "
+            "sphere."
+            % (when, stats["reason"]),
+            degree=stats["degree"], folded=stats["folded"],
+            coverage=stats["coverage"], n_nonfinite=stats["n_nonfinite"])
+
+
+def sphere_map_check(sphere_vertices, faces, centre=None):
+    """
+    Check that a mesh is a spherical map: it covers the sphere exactly once.
+
+    Every triangle is projected radially from ``centre`` onto the unit sphere
+    and its signed solid angle summed (``CAT_SphereMapCheck``).  Over a closed
+    mesh the sum is 4 pi times the degree of the map: 1 for a sphere, folds or
+    not, and 0 for a mesh folded onto one cap of the sphere, as a failed
+    inflation leaves it.  Either orientation of the mesh is accepted.  A mesh
+    is a map if its degree is 1, at most ``CAT_SPHERE_MAX_FOLDED`` (5%) of its
+    triangles are flipped and every vertex is finite.
+
+    Parameters
+    ----------
+    sphere_vertices : array_like, shape (V, 3)
+    faces           : array_like, shape (F, 3)
+    centre          : array_like of 3 floats, optional
+        Centre of the projection; default the vertex centroid.
+
+    Returns
+    -------
+    dict
+        ``is_map`` (bool), ``reason`` (str, empty for a map), ``degree``,
+        ``folded`` (share of flipped triangles), ``coverage`` (unsigned solid
+        angle over 4 pi), ``n_nonfinite``, ``n_triangles``.
+    """
+    cdef PolygonsMesh mesh = _ensure_mesh(sphere_vertices, faces)
+    return _sphere_map_stats(mesh.ptr(), centre)
+
+
 def surf_to_sphere(vertices, faces, int stop_at=5, bint verbose=False,
                    bint relax=False, bint remove_folds=True):
     """
@@ -482,6 +583,20 @@ def surf_to_sphere(vertices, faces, int stop_at=5, bint verbose=False,
     -------
     sphere_vertices : ndarray, shape (V, 3), float64
     sphere_faces    : ndarray, shape (F, 3), int32
+
+    Raises
+    ------
+    SphereMapError
+        For ``stop_at`` >= 5, if the result is not a spherical map
+        (:func:`sphere_map_check`).  An inflation that folds the surface back
+        onto itself (a hemisphere whose centroid lies in a large lesion
+        cavity) is replaced by a flow of the surface to a sphere first, so
+        this means that both failed.  Checked right after that, before
+        the relaxation and the fold removal, which cannot change the degree of
+        the map, and again at the end.  ``CAT_Surf2Sphere`` exits with status
+        1 and writes nothing in that case.
+    RuntimeError
+        If the relaxation or the fold removal fails.
     """
     cdef PolygonsMesh mesh = _ensure_mesh(vertices, faces)
     cdef PolygonsMesh original
@@ -492,6 +607,10 @@ def surf_to_sphere(vertices, faces, int stop_at=5, bint verbose=False,
     if relax or unfold:
         original = _ensure_mesh(vertices, faces)
     C.surf_to_sphere(mesh.ptr(), stop_at, 1 if verbose else 0)
+    # the relaxation and the fold removal keep the degree of the map, so a
+    # failed inflation is final: stop before spending time on it
+    if stop_at >= 5:
+        _require_sphere_map(mesh.ptr(), "after the inflation")
     if relax:
         C.CAT_SphereRelaxOptionsInit(&opts)
         opts.verbose = 1 if verbose else 0
@@ -500,6 +619,8 @@ def surf_to_sphere(vertices, faces, int stop_at=5, bint verbose=False,
     if unfold:
         if C.CAT_SphereRemoveFolds(original.ptr(), mesh.ptr(), 1 if verbose else 0) < 0:
             raise RuntimeError("CAT_SphereRemoveFolds failed")
+    if relax or unfold:
+        _require_sphere_map(mesh.ptr(), "after the relaxation or fold removal")
     return polygons_to_arrays(mesh)
 
 

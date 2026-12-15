@@ -438,6 +438,52 @@ def test_sphere_remove_folds():
           np.array_equal(np.asarray(plain), np.asarray(default)))
 
 
+def test_sphere_map_check():
+    section("sphere_map_check / SphereMapError")
+
+    v, f = _icosphere(4, 100.0)
+    st = cat_surf.sphere_map_check(v, f)
+    check("sphere is a map", st["is_map"] and st["reason"] == "",
+          st["reason"])
+    check("sphere covers itself once",
+          abs(st["degree"] - 1.0) < 1e-9 and st["folded"] == 0.0,
+          f"degree {st['degree']}, folded {st['folded']}")
+    mirrored = v * np.array([-1.0, 1.0, 1.0])
+    check("either orientation is accepted",
+          cat_surf.sphere_map_check(mirrored, f)["is_map"])
+    st = cat_surf.sphere_map_check(v, f, centre=[300.0, 0.0, 0.0])
+    check("seen from outside it is no map",
+          not st["is_map"] and abs(st["degree"]) < 1e-9)
+
+    # the southern half folded onto the northern, as a failed inflation
+    # leaves a sphere: every point of the cap covered once each way
+    cap = v.copy()
+    cap[:, 2] = np.abs(cap[:, 2])
+    st = cat_surf.sphere_map_check(cap, f)
+    check("folded onto a cap: no map, degree 0",
+          not st["is_map"] and abs(st["degree"]) < 1e-6
+          and st["folded"] > 0.45 and "map degree" in st["reason"],
+          st["reason"])
+    bad = v.copy()
+    bad[17, 1] = np.nan
+    st = cat_surf.sphere_map_check(bad, f)
+    check("non-finite vertex: no map",
+          not st["is_map"] and st["n_nonfinite"] == 1, st["reason"])
+
+    # the exception surf_to_sphere raises for a failed inflation is a
+    # RuntimeError carrying the measures; inflating a real surface fails
+    # where no synthetic one does, so only the class is checked here
+    err = cat_surf.SphereMapError("x", degree=0.0, folded=0.4, coverage=0.2)
+    check("SphereMapError is a RuntimeError",
+          isinstance(err, RuntimeError) and err.degree == 0.0
+          and err.folded == 0.4 and err.coverage == 0.2)
+    e, ef = _icosphere(4, 1.0)
+    sv, sf = cat_surf.surf_to_sphere(e * np.array([80.0, 45.0, 30.0]), ef,
+                                     stop_at=6)
+    check("surf_to_sphere output is a map",
+          cat_surf.sphere_map_check(sv, sf)["is_map"])
+
+
 def test_fix_self_intersect_reference():
     section("Self-intersection repair with a reference")
 
@@ -1713,6 +1759,7 @@ def main():
                  test_barrier_gate_scales_with_thickness, test_barrier_reference,
                  test_surf_to_sphere_relax,
                  test_sphere_remove_folds,
+                 test_sphere_map_check,
                  test_fix_self_intersect_reference, test_pbt_front_ends_agree,
                  test_option_no_ops,
                  test_surf_info, test_vol_calc, test_box_morph,

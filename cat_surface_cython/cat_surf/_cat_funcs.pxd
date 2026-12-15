@@ -793,6 +793,17 @@ cdef extern from "CAT_SphereUntangle.h":
     int  CAT_SphereRemoveFolds(polygons_struct *surface, polygons_struct *sphere,
                                int verbose)
 
+    ctypedef struct CAT_SphereMapStats:
+        int    n_nonfinite
+        int    n_triangles
+        double folded
+        double degree
+        double coverage
+
+    int  CAT_SphereMapCheck(polygons_struct *sphere, const double *centre,
+                            CAT_SphereMapStats *stats, char *reason,
+                            int reason_len)
+
 
 # ---------------------------------------------------------------------------
 # CAT_Realign.h — Head-motion correction (mcflirt replacement, CAT_VolRealign)

@@ -171,7 +171,10 @@ def surf2sphere(surface_file, output_file, stop_at=5, verbose=False,
 
     Maps a surface to a sphere using iterative inflation; ``relax=True`` is
     ``-relax``, the FreeSurfer-style metric relaxation afterwards, and
-    ``remove_folds=False`` is ``-keep-folds``.
+    ``remove_folds=False`` is ``-keep-folds``.  Raises
+    :class:`cat_surf.SphereMapError` and writes nothing if neither the
+    inflation nor the flow that replaces a failed one produced a spherical
+    map (``stop_at`` >= 5), where the binary exits with status 1.
     """
     v, f = read_surface(surface_file)
     sv, sf = _surf_to_sphere(v, f, stop_at=stop_at, verbose=verbose,
