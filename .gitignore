@@ -38,6 +38,7 @@ Progs/CAT_[A-Za-z0-9_]*
 tests/test*
 tests/*.o, *.log, *.trs
 !tests/*.[ch]
+!tests/*.sh
 !tests/Makefile.am
 docs/doxygen/
 cat_surface_cython/cat_surf/_*.c

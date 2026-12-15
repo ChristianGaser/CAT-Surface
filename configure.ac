@@ -1,4 +1,8 @@
-AC_INIT([Cortex Analysis Tools],[1.0],[Christian Gaser <christian.gaser@uni-jena.de>])
+dnl The version is that of the release, kept in one place: the cat-surf
+dnl package. The tools print it with -version.
+AC_INIT([Cortex Analysis Tools],
+        m4_esyscmd_s([v=`sed -n 's/^version *= *"\(.*\)"$/\1/p' cat_surface_cython/pyproject.toml 2>/dev/null`; echo "${v:-unknown}"]),
+        [Christian Gaser <christian.gaser@uni-jena.de>])
 AM_INIT_AUTOMAKE([foreign subdir-objects])
 
 AC_CONFIG_HEADERS([config.h])
