@@ -124,7 +124,7 @@ int main(int argc, char *argv[])
     }
 
     /* Parse optional flags */
-    cat_parse_args(&argc, argv, &usage, 5, -1);
+    cat_parse_args(&argc, argv, &usage, 5, 5);
 
     initialize_argument_processing(argc, argv);
 

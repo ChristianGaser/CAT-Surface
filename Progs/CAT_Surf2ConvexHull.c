@@ -34,7 +34,7 @@ main(int argc, char *argv[])
     object_struct  **object_list;
     polygons_struct  *polygons, *sphere, *convex;
   
-    cat_parse_args(&argc, argv, &usage, 3, -1);
+    cat_parse_args(&argc, argv, &usage, 3, 3);
 
     initialize_argument_processing(argc, argv);
     get_string_argument(NULL, &input_file);

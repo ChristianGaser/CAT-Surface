@@ -83,8 +83,8 @@ int main(int argc, char *argv[])
     double voxelsize[3];
     nifti_image *seg_ptr, *data_ptr;
     
-    /* Parse arguments; positional arguments after the output are ignored */
-    cat_parse_args(&argc, argv, &usage, 3, -1);
+    /* Parse arguments */
+    cat_parse_args(&argc, argv, &usage, 3, 3);
     
     /* Get filenames */
     pve_file = argv[1];

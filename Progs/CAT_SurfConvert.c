@@ -33,7 +33,7 @@ main(int argc, char *argv[])
     polygons_struct    *polygons;
     signed char      *done_flags;
 
-    cat_parse_args(&argc, argv, &usage, 2, -1);
+    cat_parse_args(&argc, argv, &usage, 2, 2);
 
     initialize_argument_processing(argc, argv);
     get_string_argument(NULL, &input_file);

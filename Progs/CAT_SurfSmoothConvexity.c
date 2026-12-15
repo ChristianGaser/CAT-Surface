@@ -32,8 +32,9 @@
 static const char synopsis[] = "surface_file output_surface_file [fwhm]";
 
 static const char description[] = "\
-Diffusion smoothing of surface points w.r.t. neg. convexity.\n\
-fwhm defaults to 25.\n";
+Diffusion smoothing of surface points weighted by the negative convexity\n\
+(see CAT_SurfConvexity), i.e. on gyral crowns, where the convexity is\n\
+negative. fwhm defaults to 25.\n";
 
 static const CAT_Usage usage = { synopsis, description, NULL };
 
@@ -49,7 +50,7 @@ main(int argc, char *argv[])
     polygons_struct *polygons, *smoothed_polygons;
     double *convexity, min, max, fwhm;
 
-    cat_parse_args(&argc, argv, &usage, 2, -1);
+    cat_parse_args(&argc, argv, &usage, 2, 3);
 
     initialize_argument_processing(argc, argv);
     get_string_argument(NULL, &input_file);

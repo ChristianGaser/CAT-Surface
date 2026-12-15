@@ -40,7 +40,7 @@ main(int argc, char** argv)
     FILE *fp;
     File_formats format;
 
-    cat_parse_args(&argc, argv, &usage, 2, -1);
+    cat_parse_args(&argc, argv, &usage, 2, 2);
 
     initialize_argument_processing(argc, argv);
     get_string_argument(NULL, &surface_file);

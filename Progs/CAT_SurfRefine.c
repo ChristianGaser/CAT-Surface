@@ -33,7 +33,7 @@ int  main(
     Point              *length_points;
     double             max_length, weight_curvatures;
 
-    cat_parse_args(&argc, argv, &usage, 3, -1);
+    cat_parse_args(&argc, argv, &usage, 3, 4);
 
     initialize_argument_processing( argc, argv );
     get_string_argument( NULL, &input_filename );

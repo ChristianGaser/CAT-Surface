@@ -70,7 +70,7 @@ main(int argc, char *argv[])
     Point       pts2[MAX_POINTS_PER_POLYGON];
     int         *n_polys;
 
-    cat_parse_args(&argc, argv, &usage, 3, -1);
+    cat_parse_args(&argc, argv, &usage, 3, 3);
 
     initialize_argument_processing(argc, argv);
     get_string_argument(NULL, &object_file);

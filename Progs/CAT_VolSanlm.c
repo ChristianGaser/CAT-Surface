@@ -69,8 +69,7 @@ int main(int argc, char *argv[])
     double voxelsize[3];
     nifti_image *nii_ptr;
     
-    /* positional arguments after the output are ignored */
-    cat_parse_args(&argc, argv, &usage, 1, -1);
+    cat_parse_args(&argc, argv, &usage, 1, 2);
     
     infile  = argv[1];
 

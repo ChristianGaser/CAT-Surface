@@ -88,7 +88,7 @@ main(int argc, char *argv[])
     nifti_image *nii_ptr;
 
     /* get the arguments from the command line */
-    cat_parse_args(&argc, argv, &usage, 3, -1);
+    cat_parse_args(&argc, argv, &usage, 3, 3);
 
     initialize_argument_processing(argc, argv);
     get_string_argument(NULL, &volume_file);

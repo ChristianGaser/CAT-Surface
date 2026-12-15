@@ -156,7 +156,7 @@ main(int argc, char *argv[])
     char *label_arr[] = {"CSF", "GM", "WM"};
 
     /* Get arguments */
-    cat_parse_args(&argc, argv, &usage, 1, -1);
+    cat_parse_args(&argc, argv, &usage, 1, 2);
     if (!label_filename)
         cat_usage_error(argv[0], &usage, "-label is required");
 

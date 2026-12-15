@@ -68,10 +68,15 @@ main(int argc, char *argv[])
 
     /* two surfaces and the output, or one surface and the output with
        -thickness */
-    cat_parse_args(&argc, argv, &usage, 2, -1);
-    if ((argc < 4) && (thickness_file == NULL))
+    cat_parse_args(&argc, argv, &usage, 2, 3);
+    if ((argc != 4) && (thickness_file == NULL))
         cat_usage_error(argv[0], &usage,
-                        "expected at least 3 arguments without -thickness, got %d",
+                        "expected 3 arguments without -thickness, got %d",
+                        argc - 1);
+    if ((argc != 3) && (thickness_file != NULL))
+        cat_usage_error(argv[0], &usage,
+                        "expected 2 arguments with -thickness"
+                        " (surface_file output_values_file), got %d",
                         argc - 1);
 
     initialize_argument_processing(argc, argv);

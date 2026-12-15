@@ -104,7 +104,7 @@ int main(int argc, char *argv[])
     Status status;
 
     // Parse options and check the number of positional arguments
-    cat_parse_args(&argc, argv, &usage, 4, -1);
+    cat_parse_args(&argc, argv, &usage, 4, 6);
 
     initialize_argument_processing(argc, argv);
     get_string_argument(NULL, &surface_file);

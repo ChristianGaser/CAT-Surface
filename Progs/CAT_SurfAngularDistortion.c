@@ -116,7 +116,7 @@ main(int argc, char *argv[])
     double         *ad_values;
     int          *n_polys;
 
-    cat_parse_args(&argc, argv, &usage, 3, -1);
+    cat_parse_args(&argc, argv, &usage, 3, 3);
 
     initialize_argument_processing(argc, argv);
     get_string_argument(NULL, &object_file);

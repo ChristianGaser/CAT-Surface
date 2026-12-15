@@ -32,7 +32,7 @@ main(int argc, char *argv[])
     polygons_struct    *polygons;
     double         *sharpness;
 
-    cat_parse_args(&argc, argv, &usage, 2, -1);
+    cat_parse_args(&argc, argv, &usage, 2, 2);
 
     initialize_argument_processing(argc, argv);
     get_string_argument(NULL, &object_file);

@@ -52,7 +52,7 @@ main(int argc, char *argv[])
     Point        points[MAX_POINTS_PER_POLYGON];
     signed char      *point_done;
 
-    cat_parse_args(&argc, argv, &usage, 1, -1);
+    cat_parse_args(&argc, argv, &usage, 1, 2);
 
     initialize_argument_processing(argc, argv);
     get_string_argument(NULL, &surface_file);

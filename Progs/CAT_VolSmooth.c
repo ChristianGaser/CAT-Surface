@@ -60,12 +60,11 @@ main(int argc, char *argv[])
     nifti_image *nii_ptr;
 
     /* Get arguments: the output name can only be derived from the input
-       where dirname() and basename() exist, elsewhere it is required.
-       Positional arguments after the output are ignored. */
+       where dirname() and basename() exist, elsewhere it is required. */
 #if !defined(_WIN32) && !defined(_WIN64)
-    cat_parse_args(&argc, argv, &usage, 1, -1);
+    cat_parse_args(&argc, argv, &usage, 1, 2);
 #else
-    cat_parse_args(&argc, argv, &usage, 2, -1);
+    cat_parse_args(&argc, argv, &usage, 2, 2);
 #endif
 
     infile = argv[1];

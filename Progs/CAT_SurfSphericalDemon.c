@@ -130,8 +130,8 @@ int main(int argc, char *argv[])
     object_struct **src_objects;
     CAT_WarpDemonsOptions opt;
 
-    /* every input is an option; other arguments are ignored */
-    cat_parse_args(&argc, argv, &usage, 0, -1);
+    /* every input is an option */
+    cat_parse_args(&argc, argv, &usage, 0, 0);
     if (src_file == NULL)
         cat_usage_error(argv[0], &usage, "-i is required");
     if (src_sphere_file == NULL)

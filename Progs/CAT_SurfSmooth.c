@@ -42,7 +42,7 @@ main(int argc, char *argv[])
     double *values, *mask, fwhm;
     BOOLEAN values_present, mask_present;
 
-    cat_parse_args(&argc, argv, &usage, 3, -1);
+    cat_parse_args(&argc, argv, &usage, 3, 5);
 
     initialize_argument_processing(argc, argv);
     get_string_argument(NULL, &input_file);

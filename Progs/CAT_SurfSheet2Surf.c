@@ -38,7 +38,7 @@ main(int argc, char *argv[])
     object_struct    **objects;
     double         *values;
 
-    cat_parse_args(&argc, argv, &usage, 3, -1);
+    cat_parse_args(&argc, argv, &usage, 3, 4);
 
     initialize_argument_processing(argc, argv);
     get_string_argument(NULL, &surface_file);

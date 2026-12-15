@@ -46,7 +46,7 @@ main(int argc, char *argv[])
     polygons_struct    *polygons, *polygons2;
     double         max_hd = 0, *hd;
 
-    cat_parse_args(&argc, argv, &usage, 3, -1);
+    cat_parse_args(&argc, argv, &usage, 3, 3);
 
     initialize_argument_processing(argc, argv);
     get_string_argument(NULL, &object_file);

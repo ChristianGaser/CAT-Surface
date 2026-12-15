@@ -46,7 +46,11 @@ static const char description[] = "\
 Maps a surface to a flat sheet image. If values_file is not specified\n\
 then mean curvature is used as color. In this case you have to define\n\
 surface_file.  Sheet image will be saved as binary PGM-file (default\n\
-size 512 x 256).\n";
+size 512 x 256).\n\
+\n\
+Without -sphere the surface, or the values, must belong to a mesh of the\n\
+tetrahedral sphere, such as CAT_SurfResampleSpherical writes; any other\n\
+mesh needs its sphere.\n";
 
 static const CAT_Usage usage = { synopsis, description, argTable };
 
@@ -55,15 +59,17 @@ main(int argc, char *argv[])
 {
     char         *output_surface_file;
     File_formats format;
-    polygons_struct    *polygons, *sphere;
-    int          i, n_objects, x, y;
+    polygons_struct    *polygons, *sphere = NULL;
+    int          i, n_objects = 0, n_sphere_objects = 0;
     int          n_values;
     int          *n_neighbours, **neighbours;
     double       *values, *data, mn, mx, distance;
     Point        centre;
-    object_struct    **objects, *object;
+    object_struct    **objects = NULL, **sphere_objects = NULL;
+    object_struct    *object = NULL, *tetra_object;
+    int          same_topology;
 
-    cat_parse_args(&argc, argv, &usage, 1, -1);
+    cat_parse_args(&argc, argv, &usage, 1, 1);
     if (values_file != NULL && surface_file != NULL)
         cat_usage_error(argv[0], &usage, "-surf and -values exclude each other");
     if (values_file == NULL && surface_file == NULL)
@@ -73,10 +79,15 @@ main(int argc, char *argv[])
     get_string_argument(NULL, &output_surface_file);
 
     if (sphere_file != NULL) {
-        if (input_graphics_any_format(sphere_file, &format, &n_objects, &objects) != OK)
+        if (input_graphics_any_format(sphere_file, &format, &n_sphere_objects,
+                                      &sphere_objects) != OK)
             exit(EXIT_FAILURE);
+        if (n_sphere_objects != 1 || get_object_type(sphere_objects[0]) != POLYGONS) {
+            fprintf(stderr, "%s must contain 1 polygon object.\n", sphere_file);
+            exit(EXIT_FAILURE);
+        }
         /* get a pointer to the sphere */
-        sphere = get_polygons_ptr(objects[0]);
+        sphere = get_polygons_ptr(sphere_objects[0]);
     } 
 
     if (surface_file != NULL) {
@@ -86,11 +97,38 @@ main(int argc, char *argv[])
 
         /* check that the surface file contains a polyhedron */
         if (n_objects != 1 || get_object_type(objects[0]) != POLYGONS) {
-            printf("Surface file must contain 1 polygon object.\n");
+            fprintf(stderr, "%s must contain 1 polygon object.\n", surface_file);
             exit(EXIT_FAILURE);
         }
         /* get a pointer to the surface */
         polygons = get_polygons_ptr(objects[0]);
+        if (sphere != NULL && sphere->n_points != polygons->n_points) {
+            fprintf(stderr, "%s has %d vertices, but the sphere %d.\n",
+                    surface_file, polygons->n_points, sphere->n_points);
+            exit(EXIT_FAILURE);
+        }
+        /* without a sphere map_sphere_values_to_sheet() takes a tetrahedral
+           one of the same size, which only fits a surface with its
+           connectivity, vertex for vertex: a mesh of the same size from
+           another tool, such as fsaverage, has its vertices in another order */
+        if (sphere == NULL) {
+            same_topology = 0;
+            if (is_this_tetrahedral_topology(polygons)) {
+                tetra_object = create_object(POLYGONS);
+                fill_Point(centre, 0.0, 0.0, 0.0);
+                create_tetrahedral_sphere(&centre, 1.0, 1.0, 1.0,
+                                          polygons->n_items,
+                                          get_polygons_ptr(tetra_object));
+                same_topology = polygons_are_same_topology(polygons,
+                                          get_polygons_ptr(tetra_object));
+                delete_object(tetra_object);
+            }
+            if (!same_topology) {
+                fprintf(stderr, "%s is not a mesh of a tetrahedral sphere:"
+                        " give its sphere with -sphere.\n", surface_file);
+                exit(EXIT_FAILURE);
+            }
+        }
     }
     
     if (values_file == NULL) {
@@ -107,13 +145,25 @@ main(int argc, char *argv[])
         if (input_values_any_format(values_file, &n_values, &values) != OK)
             exit(EXIT_FAILURE);
         if (sphere_file == NULL) {
-            /* if no surface_file and sphere_file is given then create tetra */
+            /* without a sphere the values must belong to a tetrahedral
+               sphere, which is created with their number of vertices */
             object = create_object(POLYGONS);
             polygons = get_polygons_ptr(object);
             fill_Point(centre, 0.0, 0.0, 0.0);
             create_tetrahedral_sphere(&centre, 1.0, 1.0, 1.0, (2 * (n_values-2)),
-                  sphere);   
-        } 
+                  polygons);
+            if (polygons->n_points != n_values) {
+                fprintf(stderr, "%s has %d values, which is not the vertex count"
+                        " of a tetrahedral sphere: give the sphere with -sphere.\n",
+                        values_file, n_values);
+                exit(EXIT_FAILURE);
+            }
+            sphere = polygons;
+        } else if (sphere->n_points != n_values) {
+            fprintf(stderr, "%s has %d values, but the sphere %d vertices.\n",
+                    values_file, n_values, sphere->n_points);
+            exit(EXIT_FAILURE);
+        }
     }
     data = (double *) malloc(sizeof(double) * sz_map[0] * sz_map[1]);
     
@@ -139,7 +189,12 @@ main(int argc, char *argv[])
         delete_polygon_point_neighbours(polygons, n_neighbours,
                     neighbours, NULL, NULL);
     }
-    delete_object_list(n_objects, objects);
+    if (n_objects > 0)
+        delete_object_list(n_objects, objects);
+    if (n_sphere_objects > 0)
+        delete_object_list(n_sphere_objects, sphere_objects);
+    if (object != NULL)
+        delete_object(object);
     free(data);
 
     if (values_file == NULL)

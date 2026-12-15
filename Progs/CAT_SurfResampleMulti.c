@@ -274,8 +274,8 @@ int main(int argc, char *argv[])
     int i, j, n_objects;
     double **vals_per_unit = NULL;
 
-    /* positional arguments are not used and, as before, ignored */
-    cat_parse_args(&argc, argv, &usage, 0, -1);
+    /* every input is an option */
+    cat_parse_args(&argc, argv, &usage, 0, 0);
 
     if (g_unit_error[0])
         cat_usage_error(argv[0], &usage, "%s", g_unit_error);

@@ -20,7 +20,9 @@ static const char synopsis[] = "surface_file output_values_file";
 static const char description[] = "\
 Computes the convexity of a surface at every vertex, the mean position of its\n\
 neighbours relative to the vertex projected onto the vertex normal, and writes\n\
-it to output_values_file.\n";
+it to output_values_file. For a surface with outward normals, as CAT writes\n\
+them, it is negative on gyral crowns (convex) and positive in sulcal fundi\n\
+(concave).\n";
 
 static const CAT_Usage usage = { synopsis, description, NULL };
   
@@ -34,7 +36,7 @@ main(int argc, char *argv[])
     polygons_struct    *polygons;
     double         *convexity;
 
-    cat_parse_args(&argc, argv, &usage, 2, -1);
+    cat_parse_args(&argc, argv, &usage, 2, 2);
 
     initialize_argument_processing(argc, argv);
     get_string_argument(NULL, &object_file);

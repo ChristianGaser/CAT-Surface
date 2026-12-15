@@ -51,7 +51,7 @@ main(int argc, char *argv[])
     double *area_values, radius;
 
     /* Call ParseArgv */
-    cat_parse_args(&argc, argv, &usage, 2, -1);
+    cat_parse_args(&argc, argv, &usage, 2, 3);
 
     initialize_argument_processing(argc, argv);
     get_string_argument(NULL, &object_file);

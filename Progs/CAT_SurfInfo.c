@@ -70,7 +70,7 @@ main(int argc, char *argv[])
     gifti_darray_info *darrays = NULL;
     int n_darrays = 0;
 
-    cat_parse_args(&argc, argv, &usage, 1, -1);
+    cat_parse_args(&argc, argv, &usage, 1, 1);
 
     initialize_argument_processing(argc, argv);
     get_string_argument(NULL, &surface_file);

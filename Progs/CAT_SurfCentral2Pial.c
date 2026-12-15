@@ -65,7 +65,7 @@ main(int argc, char *argv[])
     object_struct **object_list, **objects_out;
 
     /* get the arguments from the command line */
-    cat_parse_args(&argc, argv, &usage, 3, -1);
+    cat_parse_args(&argc, argv, &usage, 3, 4);
 
     initialize_argument_processing(argc, argv);
     get_string_argument(NULL, &src_file);

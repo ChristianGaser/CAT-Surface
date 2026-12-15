@@ -52,9 +52,8 @@ main(int argc, char *argv[])
     object_struct  **object_list;
     polygons_struct  *polygons, *polygons_orig;
 
-    /* get the arguments from the command line; positional arguments after
-       the output are ignored */
-    cat_parse_args(&argc, argv, &usage, 2, -1);
+    /* get the arguments from the command line */
+    cat_parse_args(&argc, argv, &usage, 2, 2);
 
     initialize_argument_processing(argc, argv);
     get_string_argument(NULL, &input_file);

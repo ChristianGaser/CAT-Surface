@@ -230,7 +230,7 @@ static ArgvInfo argTable[] = {
 
     {NULL, ARGV_END, NULL, NULL, NULL}};
 
-static const char synopsis[] = "[options] <input.nii> <output_GMT.nii> <output_PPM.nii> [<output_WMD.nii> <output_CSD.nii>]";
+static const char synopsis[] = "[options] <input.nii> [<output_GMT.nii> <output_PPM.nii> [<output_WMD.nii> <output_CSD.nii>]]";
 
 static const char description[] = "\
 Projection-based cortical thickness and percentage position mapping (PPM)\n\
@@ -242,8 +242,9 @@ from a PVE label image (CSF=1, GM=2, WM=3), after:\n\
 \n\
 The input is a PVE label image; GMT (thickness, in mm) and PPM (relative\n\
 position in the cortical ribbon, 0 at the pial boundary and 1 in the white\n\
-matter) are always written. The distance maps are written as well when the\n\
-two optional output names are given.\n\
+matter) are always written, next to the input as gmt_<input> and\n\
+ppm_<input> when no output names are given. The distance maps are written\n\
+as well when the two further output names are given.\n\
 \n\
 The steps are:\n\
 \n\
@@ -330,7 +331,15 @@ int main(int argc, char *argv[])
         oriented_cutoff = lib.oriented_cutoff;
     }
 
-    cat_parse_args(&argc, argv, &usage, 1, -1);
+    cat_parse_args(&argc, argv, &usage, 1, 5);
+
+    /* the outputs come in pairs: GMT and PPM, then WMD and CSD */
+    if (argc == 3 || argc == 5)
+        cat_usage_error(argv[0], &usage, "expected 1, 3 or 5 arguments, got %d",
+                        argc - 1);
+    if (barrier_ref_only && argc > 2)
+        cat_usage_error(argv[0], &usage,
+                        "-barrier-ref-only takes the input image alone");
 
     char *infile = argv[1];
 
@@ -365,8 +374,8 @@ int main(int argc, char *argv[])
         free(dir);
         free(base);
 #else
-        fprintf(stderr, "\nUsage: %s input.nii GMT.nii PPM.nii\n\n", argv[0]);
-        return (1);
+        cat_usage_error(argv[0], &usage,
+                        "the output names are required on this system");
 #endif
     }
 

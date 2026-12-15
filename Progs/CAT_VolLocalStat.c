@@ -171,8 +171,8 @@ main(int argc, char *argv[])
     float *guide = NULL, *sheetness = NULL, *normal = NULL;
     nifti_image *guide_ptr = NULL;
 
-    /* Parse arguments; positional arguments after the output are ignored */
-    cat_parse_args(&argc, argv, &usage, 1, -1);
+    /* Parse arguments */
+    cat_parse_args(&argc, argv, &usage, 1, 2);
 
     infile = argv[1];
 

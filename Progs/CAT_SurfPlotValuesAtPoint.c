@@ -36,7 +36,7 @@ main(int argc, char *argv[])
     Point point;
     char line[256];
 
-    cat_parse_args(&argc, argv, &usage, 4, -1);
+    cat_parse_args(&argc, argv, &usage, 5, -1);
 
     initialize_argument_processing(argc, argv);
     get_string_argument(NULL, &object_file);

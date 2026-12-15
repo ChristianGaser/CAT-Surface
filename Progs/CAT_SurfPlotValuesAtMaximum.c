@@ -7,6 +7,7 @@
  *
  */
 
+#include <math.h>
 #include <bicpl.h>
 
 #include "CAT_SurfaceIO.h"
@@ -23,12 +24,11 @@ int
 main(int argc, char *argv[])
 {
     char         *values_file, *input_file, *output_surface_file;
-    FILE         *infp, *outfp;
-    File_formats     format;
-    int          n_files, n_values, i, j, max_index;
-    double           output_value, *values, max_value;
+    FILE         *outfp;
+    int          n_files, n_values, i, max_index;
+    double           *values, max_value;
 
-    cat_parse_args(&argc, argv, &usage, 2, -1);
+    cat_parse_args(&argc, argv, &usage, 3, -1);
 
     initialize_argument_processing(argc, argv);
     get_string_argument(NULL, &values_file);
@@ -41,13 +41,20 @@ main(int argc, char *argv[])
 
     n_files = argc - 3;
     
-    // find index of maximum
-    max_value = -1e10;
+    /* find the index of the maximum; values that are not a number never
+       compare greater, so they are skipped */
+    max_index = -1;
+    max_value = 0.0;
     for (i = 0; i < n_values; i++) {
-        if (values[i] > max_value) {
+        if (max_index < 0 ? !isnan(values[i]) : values[i] > max_value) {
             max_value = values[i];
             max_index = i;
         }
+    }
+    free(values);
+    if (max_index < 0) {
+        fprintf(stderr, "%s holds no value that is a number.\n", values_file);
+        exit(EXIT_FAILURE);
     }
   
     fprintf(stderr, "Maximum value of %3.2f found at line %d.\n",
@@ -58,13 +65,18 @@ main(int argc, char *argv[])
     for (i = 0; i < n_files; i++) {
         get_string_argument(NULL, &input_file);
         if (input_values_any_format(input_file, &n_values, &values) != OK) {
-            fprintf(stderr, "Cannot read values in %s.\n", values_file);
+            fprintf(stderr, "Cannot read values in %s.\n", input_file);
+            exit(EXIT_FAILURE);
+        }
+        if (n_values <= max_index) {
+            fprintf(stderr, "%s has %d values, too few for the maximum at"
+                    " line %d.\n", input_file, n_values, max_index);
             exit(EXIT_FAILURE);
         }
         if ((fprintf(outfp, " %g", values[max_index] ) <= 0) ||
             (fprintf(outfp, "\n" ) <= 0))
             exit(EXIT_FAILURE);
-
+        free(values);
     }
 
     fclose(outfp);
