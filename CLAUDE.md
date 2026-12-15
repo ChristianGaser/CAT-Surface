@@ -1118,8 +1118,8 @@ Measured and not done:
 Three T1Prep hemispheres (a lesion-masked ATLAS scan, a motion-corrupted scan, an MP2RAGE)
 reached Spherical Demons with "spheres" whose inflation had failed: radius CV 0.24-0.42 around the
 vertex centroid (good spheres 0.004-0.058) and 43-49% of the triangles flipped once projected
-radially, i.e. a random orientation (32 good spheres of 16 hemispheres: at most 0.06%). The registration ran
-anyway. The level meshes resampled from such a sphere have coincident vertices (`min_angle` hit
+radially, i.e. a random orientation (32 good spheres of 16 hemispheres: at most 0.06%). The
+registration ran anyway. The level meshes resampled from such a sphere have coincident vertices (`min_angle` hit
 its 1e-6 clamp, so `reg_const` was 765625 and level 1 did not move), and carrying the level-1
 warp up to the full mesh interpolated in zero-area triangles, where bicpl's barycentric weights
 are 0/0: 10 NaN vertices. The heat-kernel smoothing spread them to every vertex within a few
@@ -1127,20 +1127,104 @@ iterations, and the convergence test never fired -- every comparison with NaN is
 `count_break` was reset -- so each level ran all 150 iterations on NaN, and the final inversion
 built a bintree over NaN points (one hemisphere was still running after 10 minutes).
 
-`CAT_WarpDemonsRegister()` now refuses a surface with non-finite coordinates and a sphere with
-more than 5% flipped triangles (`MAX_FOLDED_FRACTION`; the worst usable T1Prep spheres, without
-fold removal, reach ~0.6%) before it modifies anything or runs the rotation search, and stops at
-the first non-finite feature, similarity, level warp or output. With the input check disabled,
-the level-warp check alone stops the ATLAS hemisphere after level 1. On ERROR the output is an
-empty mesh, so the binding's `delete_object()` is safe. A good hemisphere (IXI199 lh, `-unfold`)
-is bit-identical.
+`CAT_WarpDemonsRegister()` now refuses a surface with non-finite coordinates and a sphere that
+is not a spherical map (`CAT_SphereMapCheck()`, below) before it modifies anything or runs the
+rotation search, and stops at the first non-finite feature, similarity, level warp or output.
+With the input check disabled, the level-warp check alone stops the ATLAS hemisphere after level
+1. On ERROR the output is an empty mesh, so the binding's `delete_object()` is safe. A good
+hemisphere (IXI199 lh, `-unfold`) is bit-identical.
 
-The inflation itself (`inflate_surface_and_smooth_fingers()`, `Lib/CAT_Surf.c`) still fails on
-such surfaces and reports success: each stage is centred on the vertex mean and inflated along
-rays from it, which needs that point inside the enclosed volume. On the three failures it lies
-outside from the first stage on (winding number 0; 1 at every stage on good hemispheres), so
-both sides of a fold move the same way and the mesh wraps onto one cap of the sphere.
-`CAT_Surf2Sphere` then only warns about the folded triangles.
+**Why the inflation fails.** `inflate_surface_and_smooth_fingers()` (`Lib/CAT_Surf.c`) centres
+every stage on the vertex mean and inflates along rays from it, which needs a surface that is
+star-shaped around that point. ATLAS is a brain -- a hemisphere with a large lesion cavity around
+the Sylvian fissure -- and its vertex mean lies in the cavity (winding number 0 from the first
+stage on; 1 at every stage on good hemispheres), so the mesh ends folded back onto itself. The
+other two are no longer brain-shaped (gaps and see-through holes from a failed segmentation) and
+are not what the fix is tuned for. A centroid outside is not sufficient for failure: rods bent by
+up to 320 deg and thick bowls, whose centroid also lies outside, inflate correctly, so there is no
+synthetic failure for `surf_to_sphere()` to be tested with.
+
+**Centring on a point inside the surface does not fix it**, measured: the vertex mean where it is
+inside, otherwise the deepest interior point, gives ATLAS degree 1 but 14.5% of its triangles
+flipped, and the fold removal leaves 43068 bad triangles; CATHY reaches degree 1 at the ellipsoid
+(15.9% flipped) and loses it again in the areal smoothing (degree 0, 23.9%); sub-054 stays at
+degree 0 (43%). The volume centroid reduced the flipped share (ATLAS 51 -> 2.7%, but 43 -> 13%
+and 49 -> 22% on the other two) and changed good spheres.
+
+**The failure is detected (`CAT_SphereMapCheck()`, `Include/CAT_SphereUntangle.h`).** Every
+triangle is projected radially from the vertex centroid and its signed solid angle summed (Van
+Oosterom-Strackee); over a closed mesh that is 4 pi times the degree of the map, taken in the
+sign of the majority of the triangles. A spherical map has degree 1 whatever its folds; a sphere
+folded back onto itself has degree 0. Accepted: degree 1, at most `CAT_SPHERE_MAX_FOLDED` (5%)
+of the triangles flipped, every vertex finite. Calibration, 98 good spheres from the CAT12 and
+T1Prep inflation (68k-168k vertices) against the 6 failed ones (the three above and their
+reruns):
+
+| | degree | flipped | unsigned coverage |
+| --- | --- | --- | --- |
+| good | 1.0000 (all) | 0-0.06% | 1.0000 |
+| failed | 0.0000 (all) | 43-49% | 0.003-0.31 |
+
+Right after the inflation, before `-relax`, the three failures have degree 0 too, with 28-49% of
+the triangles flipped (ATLAS 27.7%, unsigned coverage 1.30). The check costs 20 ms on 300k
+triangles.
+
+**... and repaired by a flow (`CAT_SphereFlow()`, `Include/CAT_SphereFlow.h`).** For `stop_at`
+>= 5 `surf_to_sphere()` checks its result, and a sphere that does not cover itself once is made
+again from the input surface: implicit steps (M_t + delta L) x_{t+1} = M_t x_t with L the graph
+Laplacian of the mesh (uniform weights, fixed) and M_t the lumped vertex areas of the current
+surface, after every step centred on the area centroid and scaled to an area of 4 pi -- the
+conformalized mean curvature flow of Kazhdan, Solomon & Ben-Chen (2012) with uniform instead of
+cotangent weights. It needs no centre and no star-shaped surface. delta 0.2; it stops at a radius
+variation (SD/mean) below 2% or when that has not improved by 1% for 10 steps, at most 60 steps;
+Jacobi-PCG to 1e-3, the three coordinates on three threads. The result is projected and areally
+smoothed as before, and `-relax` and the fold removal follow in `CAT_Surf2Sphere`. A sphere that
+passes the check is untouched: on the 16 hemispheres of `~/Dropbox/T1/surf` (`-relax`, `stop_at`
+6) no fallback ran and the coordinates are bit-identical (15.4-22.1 s).
+
+On ATLAS `CAT_Surf2Sphere -relax` now takes 25 s and gives degree 1, no folded triangle, SD of
+the log2 area ratio 0.742. sub-054 fails after the flow as well (18.1% flipped, exit 1 after 6 s);
+CATHY now passes (7 s, no fold), although its surface is broken and its registration is
+meaningless. Choices that were measured:
+
+- **Uniform, not cotangent weights**: the same quality, 33 instead of 89 s on ATLAS (flow and
+  areal smoothing in a harness).
+- **Areal smoothing after the flow.** The flow is conformal-like and crushes what lies behind
+  narrow necks. SD of the log2 area ratio, `stop_at` 6 without `-relax` -- normal sphere / flow /
+  flow and areal smoothing: IXI 0.854 / 1.738 / 1.329, HR075 0.788 / 1.660 / 1.261, ATLAS
+  -- / 2.919 / 1.869. With `-relax` and fold removal the flow alone is the less distorted one on
+  good hemispheres (IXI 0.373 / 0.366 / 0.381, HR075 0.410 / 0.373 / 0.434, ADNI_067 rh 0.375 /
+  0.354 / 0.379, yv98 0.389 / 0.463 / 0.612), but not on ATLAS (0.849 against 0.716), and there
+  the flow alone registered the temporal lobe 10-20 deg away, with a depth correlation of 0.34
+  where the smoothed sphere reaches 0.67. One failing brain decides this.
+
+The flow was also forced on four good hemispheres and both spheres registered to the 32k
+template (Spherical Demons `-unfold`); distance between the registrations (median / p90 / share
+of the area beyond 5 deg) and the correlation of the depth potential (1/0.0015), mapped to the
+template, with the template's:
+
+| hemisphere | flow + areal vs normal | depth r normal / flow + areal |
+| --- | --- | --- |
+| IXI199 lh | 0.55 / 1.56 deg / 0.8% | 0.877 / 0.870 |
+| HR075 lh | 0.35 / 1.20 deg / 0.0% | 0.861 / 0.861 |
+| ADNI_067 rh | 0.27 / 0.67 deg / 0.0% | 0.877 / 0.875 |
+| yv98 lh | 1.74 / 5.76 deg / 13% | 0.855 / 0.856 |
+
+For scale, FreeSurfer's sphere.reg and MSMSulc differ by 1.9 deg. yv98 ends in another optimum of
+the same fit: the cingulate fits better (0.716 against 0.648), the temporal and parietal lobes
+worse (0.843 / 0.786 against 0.858 / 0.808). The registered ATLAS sphere has a depth correlation
+of 0.570 (good hemispheres 0.85-0.88): occipital 0.893, cingulate 0.843, insula 0.797, temporal
+0.667, frontal and parietal, where the lesion is, 0.42.
+
+`CAT_Surf2Sphere` checks the result of `surf_to_sphere()` and stops if the flow failed too: exit
+status 1, nothing written, before the relaxation, which like the fold removal keeps the degree. It
+checks again at the end. `cat_surf.surf_to_sphere` raises `cat_surf.SphereMapError` (a
+`RuntimeError` with `degree`, `folded`, `coverage`) at the same points; `cat_surf.sphere_map_check`
+returns the measures. T1Prep (`_inflate_to_sphere`) skips the registration, the atlas labels, the
+fMRIPrep cortex mask and the fsLR spheres of such a hemisphere with a warning instead of retrying,
+and reports the degree as `sphere_map_<hemi>`. `tests/test_sphere_flow.c` flows a thick bowl
+(degree 0 seen from its centroid) to a fold-free sphere; the fallback inside `surf_to_sphere()` is
+not reached by any synthetic mesh.
 
 ## Head-motion correction (`CAT_VolRealign`, an mcflirt replacement)
 
