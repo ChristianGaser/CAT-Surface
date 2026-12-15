@@ -384,6 +384,7 @@ noinst_HEADERS = \
     3rdparty/spm_shoot/shoot_invdef.h \
     3rdparty/spm_shoot/bsplines.h \
     Include/CAT_Realign.h \
+    Include/CAT_SphereFlow.h \
     Include/CAT_SphereRelax.h \
     Include/CAT_SphereUntangle.h \
     Include/CAT_Deform.h \
@@ -481,6 +482,7 @@ libCAT_la_SOURCES = \
     Lib/CAT_BBReg.c \
     Lib/CAT_VolumeReg.c \
     Lib/CAT_Realign.c \
+    Lib/CAT_SphereFlow.c \
     Lib/CAT_SphereRelax.c \
     Lib/CAT_SphereUntangle.c \
     Lib/CAT_Cat12Utils.c \
