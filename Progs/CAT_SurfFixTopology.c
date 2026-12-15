@@ -25,7 +25,7 @@ int holes = 0;
 int handles = 0;
 
 /* the argument table */
-ArgvInfo argTable[] = {
+static ArgvInfo argTable[] = {
   { "-bw", ARGV_INT, (char *) 1, 
   (char *) &bw,
   "Bandwidth of coefficients for spherical harmonic expansion." },
@@ -52,15 +52,12 @@ ArgvInfo argTable[] = {
   { NULL, ARGV_END, NULL, NULL, NULL }
 };
 
-void
-usage(char *executable)
-{
-    static char *usage_str = "\n\
-Usage: %s surface_file sphere_file output_surface_file\n\
-Correct the topology of a brain surface.\n\n\n";
+static const char synopsis[] = "[options] surface_file sphere_file output_surface_file";
 
-     fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+Correct the topology of a brain surface.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 
 int
@@ -72,30 +69,14 @@ main(int argc, char *argv[])
     polygons_struct    *surface, *sphere;
     object_struct    **surf_objects, **sphere_objects, **objects;
 
-    /* Call ParseArgv */
-    if (ParseArgv(&argc, argv, argTable, 0) || argc != 4) {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    cat_parse_args(&argc, argv, &usage, 3, 3);
+    if (handles == 1 && holes == 1)
+        cat_usage_error(argv[0], &usage, "use either -fill or -cut, not both");
 
     initialize_argument_processing(argc, argv);
-
-    if (!get_string_argument(NULL, &surface_file) ||
-      !get_string_argument(NULL, &sphere_file) ||
-      !get_string_argument(NULL, &output_surface_file)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    get_string_argument(NULL, &surface_file);
+    get_string_argument(NULL, &sphere_file);
+    get_string_argument(NULL, &output_surface_file);
 
     if (input_graphics_any_format(surface_file, &format,
                     &n_objects, &surf_objects) != OK)
@@ -104,12 +85,6 @@ main(int argc, char *argv[])
     /* check that the surface file contains a polyhedron */
     if (n_objects != 1 || get_object_type(surf_objects[0]) != POLYGONS) {
         fprintf(stderr,"Surface file must contain 1 polygons object.\n");
-        exit(EXIT_FAILURE);
-    }
-
-    /* check that the surface file contains a polyhedron */
-    if (handles== 1 && holes==1) {
-        fprintf(stderr,"Use either -holes or -handles as option.\n");
         exit(EXIT_FAILURE);
     }
 

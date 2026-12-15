@@ -18,15 +18,12 @@
 #include "CAT_ConvexHull.h"
 #include "CAT_ArgvCheck.h"
 
-void
-usage(char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s surface_file sphere_file output_surface_file \n\n\
-   Extracts a convex hull of the surface.\n";
+static const char synopsis[] = "surface_file sphere_file output_surface_file";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+Extracts a convex hull of the surface.\n";
+
+static const CAT_Usage usage = { synopsis, description, NULL };
 
 int
 main(int argc, char *argv[])
@@ -37,21 +34,12 @@ main(int argc, char *argv[])
     object_struct  **object_list;
     polygons_struct  *polygons, *sphere, *convex;
   
-    initialize_argument_processing(argc, argv);
+    cat_parse_args(&argc, argv, &usage, 3, -1);
 
-    /* an argument that looks like an option is a typo: the tool takes
-       only positional arguments, so it would be read as a file name */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-    if (!get_string_argument(NULL, &input_file) ||
-      !get_string_argument(NULL, &sphere_file) ||
-      !get_string_argument(NULL, &output_surface_file)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    initialize_argument_processing(argc, argv);
+    get_string_argument(NULL, &input_file);
+    get_string_argument(NULL, &sphere_file);
+    get_string_argument(NULL, &output_surface_file);
 
     if (input_graphics_any_format(input_file, &format, &n_objects,
                     &object_list) != OK || n_objects != 1 ||
@@ -64,7 +52,7 @@ main(int argc, char *argv[])
     if (input_graphics_any_format(sphere_file, &format, &n_objects,
                     &object_list) != OK || n_objects != 1 ||
       get_object_type(object_list[0]) != POLYGONS) {
-        fprintf(stderr, "Error reading %s.\n", input_file);
+        fprintf(stderr, "Error reading %s.\n", sphere_file);
         exit(EXIT_FAILURE);
     }
     sphere = get_polygons_ptr(object_list[0]);

@@ -16,16 +16,14 @@
 
 #define BINTREE_FACTOR 0.5
   
-void
-usage(char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s surface_file  input.pgm output_values_file [0|1]\n\n\
-   Maps an PGM-image to a surface. The output is saved as texture values.\n\n\
-   Optionally linear interpolation can be skipped with a 0 as 4th argument\n\n";
+static const char synopsis[] = "surface_file input.pgm output_values_file [0|1]";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+Maps an PGM-image to a surface. The output is saved as texture values.\n\
+\n\
+Optionally linear interpolation can be skipped with a 0 as 4th argument\n";
+
+static const CAT_Usage usage = { synopsis, description, NULL };
 
 int
 main(int argc, char *argv[])
@@ -40,23 +38,16 @@ main(int argc, char *argv[])
     object_struct    **objects;
     double         *values;
 
+    cat_parse_args(&argc, argv, &usage, 3, -1);
+
     initialize_argument_processing(argc, argv);
+    get_string_argument(NULL, &surface_file);
+    get_string_argument(NULL, &input_file);
+    get_string_argument(NULL, &output_surface_file);
 
-    /* an argument that looks like an option is a typo: the tool takes
-       only positional arguments, so it would be read as a file name */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-    if (!get_string_argument(NULL, &surface_file) ||
-      !get_string_argument(NULL, &input_file) ||
-      !get_string_argument(NULL, &output_surface_file)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    get_int_argument(1, &interpolate);
+    /* interpolation is on (1) when the 4th argument is left out */
+    if (!get_int_argument(1, &interpolate) && argc > 4)
+        cat_usage_error(argv[0], &usage, "the 4th argument must be an integer (0 or 1), not \"%s\"", argv[4]);
 
     if (input_graphics_any_format(surface_file, &format,
                     &n_objects, &objects) != OK)

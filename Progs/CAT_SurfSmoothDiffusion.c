@@ -43,16 +43,14 @@ static ArgvInfo argTable[] = {
    {NULL, ARGV_END, NULL, NULL, NULL}
 };
 
-void
-usage(char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s [options] surface_file output_file\n\n\
-   Diffusion smoothing of values or surface points using heat kernel.\n\
-   If values are defined with the values option then values will be\n\
-   smoothed, otherwise only surface points.\n\n";
-    fprintf(stderr, usage_str, executable);
-}
+static const char synopsis[] = "[options] surface_file output_file";
+
+static const char description[] = "\
+Diffusion smoothing of values or surface points using heat kernel.\n\
+If values are defined with the values option then values will be\n\
+smoothed, otherwise only surface points.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 int
 main(int argc, char *argv[])
@@ -65,30 +63,13 @@ main(int argc, char *argv[])
     double       distance, *values, *mask;
     BOOLEAN      values_present, mask_present;
 
-    /* get the arguments from the command line */
-    if (ParseArgv(&argc, argv, argTable, 0)) {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    /* get the arguments from the command line; positional arguments after
+       the output are ignored */
+    cat_parse_args(&argc, argv, &usage, 2, -1);
 
     initialize_argument_processing(argc, argv);
-
-    if (!get_string_argument(NULL, &input_file) ||
-      !get_string_argument(NULL, &output_surface_file)) {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    get_string_argument(NULL, &input_file);
+    get_string_argument(NULL, &output_surface_file);
 
     values_present = (values_file != NULL);
     mask_present   = (mask_file   != NULL);

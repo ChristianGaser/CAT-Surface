@@ -12,20 +12,16 @@
 #include "CAT_SurfaceIO.h"
 #include "CAT_ArgvCheck.h"
 
-void
-usage(char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s  input.ext output.ext\n\n\
-  The surface format will be recognized by the file extension:\n\
-     .gii - gifti object\n\
-     .obj - BIC object\n\
-     .off - Geomview OOGL\n\
-  or otherwise Freesurfer\n\
-     \n\n";
+static const char synopsis[] = "input.ext output.ext";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+The surface format will be recognized by the file extension:\n\
+   .gii - gifti object\n\
+   .obj - BIC object\n\
+   .off - Geomview OOGL\n\
+or otherwise Freesurfer\n";
+
+static const CAT_Usage usage = { synopsis, description, NULL };
 
 int
 main(int argc, char *argv[])
@@ -37,20 +33,11 @@ main(int argc, char *argv[])
     polygons_struct    *polygons;
     signed char      *done_flags;
 
-    initialize_argument_processing(argc, argv);
+    cat_parse_args(&argc, argv, &usage, 2, -1);
 
-    /* an argument that looks like an option is a typo: the tool takes
-       only positional arguments, so it would be read as a file name */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-    if (!get_string_argument(NULL, &input_file) ||
-      !get_string_argument(NULL, &output_surface_file)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    initialize_argument_processing(argc, argv);
+    get_string_argument(NULL, &input_file);
+    get_string_argument(NULL, &output_surface_file);
 
     if (input_graphics_any_format(input_file, &format,
                     &n_objects, &objects) != OK)

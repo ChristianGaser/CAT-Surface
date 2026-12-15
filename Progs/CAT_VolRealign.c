@@ -38,7 +38,9 @@ static ArgvInfo argTable[] = {
     {"-in", ARGV_STRING, (char *)1, (char *)&in_file,
      "4D series to motion-correct (required)."},
     {"-out", ARGV_STRING, (char *)1, (char *)&out_base,
-     "Output base name; default <in>_mcf.  The other outputs append to it."},
+     "Output base name; default <in>_mcf.  The other outputs append to it; the\n\
+     realigned series (trilinear) is written to <out> itself, with .nii.gz\n\
+     appended to a base without .nii/.nii.gz."},
     {"-o", ARGV_STRING, (char *)1, (char *)&out_base,
      "Same as -out."},
     {"-reffile", ARGV_STRING, (char *)1, (char *)&ref_file,
@@ -46,15 +48,20 @@ static ArgvInfo argTable[] = {
     {"-r", ARGV_STRING, (char *)1, (char *)&ref_file,
      "Same as -reffile."},
     {"-refvol", ARGV_INT, (char *)1, (char *)&opts.refvol,
-     "Reference volume of the series (0-based) without -reffile; default nt/2."},
+     "Reference volume of the series (0-based) without -reffile; a negative\n\
+     value means the middle volume, nt/2."},
     {"-mats", ARGV_CONSTANT, (char *)1, (char *)&save_mats,
-     "Write the transforms to <out>.mat/MAT_%04d (FSL convention)."},
+     "Write the transforms volume -> reference to <out>.mat/MAT_%04d (FSL\n\
+     convention)."},
     {"-plots", ARGV_CONSTANT, (char *)1, (char *)&save_plots,
-     "Write the motion parameters to <out>.par."},
+     "Write the motion parameters, rx ry rz (rad) tx ty tz (mm), to <out>.par."},
     {"-rmsabs", ARGV_CONSTANT, (char *)1, (char *)&save_rms_abs,
-     "Write the RMS displacement from the reference to <out>_abs.rms."},
+     "Write the RMS displacement from the reference to <out>_abs.rms and its\n\
+     mean to <out>_abs_mean.rms."},
     {"-rmsrel", ARGV_CONSTANT, (char *)1, (char *)&save_rms_rel,
-     "Write the RMS displacement between volumes to <out>_rel.rms."},
+     "Write the RMS displacement between volumes to <out>_rel.rms and its mean\n\
+     to <out>_rel_mean.rms."},
+    {NULL, ARGV_HELP, NULL, NULL, "Options beyond mcflirt's:"},
     {"-levels", ARGV_INT, (char *)1, (char *)&opts.reg.n_levels,
      "Gaussian pyramid levels of the registration."},
     {"-iter", ARGV_INT, (char *)1, (char *)&opts.reg.max_iter,
@@ -62,40 +69,25 @@ static ArgvInfo argTable[] = {
     {"-sat", ARGV_FLOAT, (char *)1, (char *)&opts.reg.sat_k,
      "Tukey saturation multiplier."},
     {"-no-iscale", ARGV_CONSTANT, (char *)1, (char *)&no_iscale,
-     "Do not estimate a global intensity scale per volume."},
+     "Do not estimate a global intensity scale per volume; keep it at 1."},
     {"-verbose", ARGV_CONSTANT, (char *)1, (char *)&opts.verbose,
      "Print the estimate of every volume."},
     {NULL, ARGV_END, NULL, NULL, NULL}};
 
-static void
-usage(const char *executable)
-{
-    CAT_VolRealignOpts d;
+static const char synopsis[] = "-in <series> [-out <base>] [-reffile <ref> | -refvol <n>] [options]";
 
-    CAT_VolRealignOptionsInit(&d);
-    fprintf(stderr,
-            "\nUsage: %s -in <series> [-out <base>] [-reffile <ref> | -refvol <n>]\n"
-            "          [-mats] [-plots] [-rmsabs] [-rmsrel] [options]\n\n"
-            "Head-motion correction of a 4D series with mcflirt's command line and\n"
-            "outputs, for the options fMRIPrep's head-motion workflow uses:\n\n"
-            "    %s -in bold.nii.gz -out bold_mcf.nii.gz -reffile boldref.nii.gz \\\n"
-            "        -mats -plots -rmsabs -rmsrel\n\n"
-            "Every volume is registered rigidly to the reference (robust Gauss-Newton\n"
-            "with a global intensity scale), outward from the middle volume.  Outputs,\n"
-            "named by appending to the -out base as mcflirt does:\n"
-            "  <out>                realigned series (trilinear; .nii.gz appended to a\n"
-            "                       base without .nii/.nii.gz)\n"
-            "  <out>.mat/MAT_%%04d   volume -> reference, FSL convention   (-mats)\n"
-            "  <out>.par            rx ry rz (rad) tx ty tz (mm)           (-plots)\n"
-            "  <out>_abs.rms        RMS displacement from the reference    (-rmsabs)\n"
-            "  <out>_rel.rms        RMS displacement between volumes       (-rmsrel)\n"
-            "  <out>_abs_mean.rms, <out>_rel_mean.rms  their means\n\n"
-            "Options beyond mcflirt's (defaults in brackets):\n"
-            "  -levels <n>   pyramid levels [%d]   -iter <n>  iterations per level [%d]\n"
-            "  -sat <k>      Tukey multiplier [%g]  -no-iscale  keep the intensity scale at 1\n"
-            "  -verbose      print the estimate of every volume\n\n",
-            executable, executable, d.reg.n_levels, d.reg.max_iter, d.reg.sat_k);
-}
+static const char description[] = "\
+Head-motion correction of a 4D series with mcflirt's command line and\n\
+outputs, for the options fMRIPrep's head-motion workflow uses:\n\
+\n\
+    %s -in bold.nii.gz -out bold_mcf.nii.gz \\\n\
+        -reffile boldref.nii.gz -mats -plots -rmsabs -rmsrel\n\
+\n\
+Every volume is registered rigidly to the reference (robust Gauss-Newton\n\
+with a global intensity scale), outward from the middle volume.  The outputs\n\
+are named by appending to the -out base, as mcflirt does.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 /* <in> without .nii/.nii.gz, plus _mcf: mcflirt's default output base */
 static char *
@@ -124,13 +116,9 @@ main(int argc, char *argv[])
     char *base, image[4096];
 
     CAT_VolRealignOptionsInit(&opts);
-    if (ParseArgv(&argc, argv, argTable, 0) || argc != 1 || !in_file)
-    {
-        /* a leftover that looks like an option is a typo or a removed flag */
-        cat_check_unknown_options(argc, argv, argv[0]);
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    cat_parse_args(&argc, argv, &usage, 0, 0);
+    if (!in_file)
+        cat_usage_error(argv[0], &usage, "-in is required");
     opts.reg.iscale = !no_iscale;
     base = out_base ? out_base : default_base(in_file);
 

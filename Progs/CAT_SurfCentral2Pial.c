@@ -29,23 +29,27 @@ static ArgvInfo argTable[] = {
   {"-weight", ARGV_FLOAT, (char *) TRUE, (char *) &weight,
    "Weight between equi-volume model (1.0) and original data (0.0)."},
   {"-check_intersect", ARGV_CONSTANT, (char *) TRUE, (char *) &check_intersect,
-   "Correct self intersections"},
+   "Correct self intersections."},
   {"-verbose", ARGV_CONSTANT, (char *) TRUE, (char *) &verbose,
      "Be verbose."},
    {NULL, ARGV_END, NULL, NULL, NULL}
 };
 
-void
-usage(char *executable)
-{
-    static char *usage_str = "\n\
-Usage: %s  surface_file thickness_file output_surface_file [extent]\n\
-Estimate pial or white surface from central surface using cortical thickness values. In order to estimate the pial surface an extent of 0.5 (default) should be used, while an extent of -0.5 results in the estimation of the white matter surface.\n\
-The equi-volume model optionally allows to correct the position of the surface around gyri and sulci. The area of the inner (white) and outer (pial) surface is used for this correction.\n\
-Furthermore, you can weight the extent of equi-volume correction which is helpful to correct the initial central surface in CAT12 in highly folded areas with high mean curvature.\n\n";
+static const char synopsis[] = "[options] surface_file thickness_file output_surface_file [extent]";
 
-     fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+Estimate pial or white surface from central surface using cortical thickness\n\
+values. In order to estimate the pial surface an extent of 0.5 (default)\n\
+should be used, while an extent of -0.5 results in the estimation of the\n\
+white matter surface.\n\
+The equi-volume model optionally allows to correct the position of the\n\
+surface around gyri and sulci. The area of the inner (white) and outer\n\
+(pial) surface is used for this correction.\n\
+Furthermore, you can weight the extent of equi-volume correction which is\n\
+helpful to correct the initial central surface in CAT12 in highly folded\n\
+areas with high mean curvature.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 int
 main(int argc, char *argv[])
@@ -61,32 +65,15 @@ main(int argc, char *argv[])
     object_struct **object_list, **objects_out;
 
     /* get the arguments from the command line */
-    if (ParseArgv(&argc, argv, argTable, 0)) {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    cat_parse_args(&argc, argv, &usage, 3, -1);
 
     initialize_argument_processing(argc, argv);
-    
-    if (!get_string_argument( NULL, &src_file) ||
-      !get_string_argument( NULL, &values_file) ||
-      !get_string_argument( NULL, &out_file)) {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    get_string_argument(NULL, &src_file);
+    get_string_argument(NULL, &values_file);
+    get_string_argument(NULL, &out_file);
 
-    get_real_argument(0.5, &extent);
+    if (!get_real_argument(0.5, &extent) && argc > 4)
+        cat_usage_error(argv[0], &usage, "extent must be a number, not \"%s\"", argv[4]);
     
     if (input_graphics_any_format(src_file, &format, &n_objects,
                     &object_list) != OK)

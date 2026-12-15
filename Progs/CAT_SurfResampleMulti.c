@@ -55,6 +55,9 @@ static char    *g_out = NULL;
 static double   g_fwhm_default = 0.0;   /* NEW: global default FWHM */
 static int      g_areal = 0;            /* sum-preserving interpolation */
 
+/* the first error in a -unit argument, reported after parsing */
+static char     g_unit_error[512] = "";
+
 /* ------------------ helpers ------------------ */
 
 static void trim(char *s)
@@ -89,7 +92,8 @@ static int parse_unit_kv(char *arg, unit_t *u)
         trim(tok);
         char *eq = strchr(tok, '=');
         if (!eq) {
-            fprintf(stderr, "Bad -unit token: '%s'\n", tok);
+            snprintf(g_unit_error, sizeof(g_unit_error),
+                     "Bad -unit token: '%s'", tok);
             free(buf);
             return 0;
         }
@@ -104,7 +108,8 @@ static int parse_unit_kv(char *arg, unit_t *u)
         else if (!strcmp(key, "mask"))       u->mask       = strdup0(val);
         else if (!strcmp(key, "fwhm"))       u->fwhm       = atof(val);
         else {
-            fprintf(stderr, "Unknown key in -unit: '%s'\n", key);
+            snprintf(g_unit_error, sizeof(g_unit_error),
+                     "Unknown key in -unit: '%s'", key);
             free(buf);
             return 0;
         }
@@ -115,52 +120,39 @@ static int parse_unit_kv(char *arg, unit_t *u)
     free(buf);
 
     if (!u->surf || !u->src_sphere || !u->trg_sphere) {
-        fprintf(stderr, "unit is missing one of: surf, src_sphere, trg_sphere\n");
+        snprintf(g_unit_error, sizeof(g_unit_error),
+                 "unit is missing one of: surf, src_sphere, trg_sphere");
         return 0;
     }
 
     return 1;
 }
 
-/* ARGV_FUNC to push one unit */
+/* ARGV_FUNC to push one unit. ParseArgv() consumes the key=value list when
+   the handler returns non-zero; an error is kept in g_unit_error and reported
+   by main() after parsing, so that a bad unit is not skipped silently. */
 static int add_unit_cb(char *dst, char *key, char *nextArg)
 {
     (void)dst; (void)key;
     if (!nextArg) {
-        fprintf(stderr, "-unit requires a key=value list.\n");
-        return 1;
+        if (!g_unit_error[0])
+            snprintf(g_unit_error, sizeof(g_unit_error),
+                     "-unit requires a key=value list.");
+        return 0;
     }
+    if (g_unit_error[0])
+        return 1;
 
     g_units = (unit_t *) realloc(g_units, sizeof(unit_t) * (g_nunits + 1));
     if (!g_units) {
         fprintf(stderr, "Out of memory.\n");
-        return 1;
+        exit(EXIT_FAILURE);
     }
     memset(&g_units[g_nunits], 0, sizeof(unit_t));
 
-    if (!parse_unit_kv(nextArg, &g_units[g_nunits])) {
-        return 1;
-    }
-
-    g_nunits++;
-    return 0;
-}
-
-static void usage(const char *p)
-{
-    fprintf(stderr,
-      "\nUsage:\n"
-      "  %s \\\n"
-      "     -unit surf=...,src_sphere=...,trg_sphere=...,vals=...,mask=...,fwhm=... \\\n"
-      "     [-unit ...] \\\n"
-      "     [-fwhm <float>] \\\n"
-    "     [-areal] \\\n"
-      "     -out combined.gii\n\n"
-      "Repeat -unit as many times as you like (LH, RH, Cerebellum, ...).\n"
-      "Per-unit fwhm overrides global -fwhm; if a unit omits fwhm, it takes the global value.\n"
-      "All units are resampled independently (own target spheres), smoothed (optional),\n"
-      "then concatenated and written as one GIfTI with values.\n\n",
-      p);
+    if (parse_unit_kv(nextArg, &g_units[g_nunits]))
+        g_nunits++;
+    return 1;
 }
 
 /* Concatenate many polygons + values */
@@ -244,19 +236,35 @@ static object_struct **concat_many(object_struct **objs, double **vals, int nobj
 
 static ArgvInfo argTable[] = {
     { "-unit", ARGV_FUNC,  (char *)add_unit_cb, NULL,
-      "Add a unit: surf=...,src_sphere=...,trg_sphere=...,vals=...,mask=...,fwhm=..." },
+      "Add a unit:\n\
+      surf=...,src_sphere=...,trg_sphere=...,\n\
+        vals=...,mask=...,fwhm=..." },
 
     { "-fwhm", ARGV_FLOAT, (char *)1, (char *)&g_fwhm_default,
-      "Global default FWHM for smoothing (applies to units without fwhm=). Default 0.0 (off)." },
+      "Global default FWHM for smoothing (applies to units without fwhm=);\n\
+      0 means no smoothing." },
 
     { "-out",  ARGV_STRING, (char *)1, (char *)&g_out,
-      "Combined output GIfTI (.gii)" },
+      "Combined output GIfTI (.gii) or .dat file" },
 
-        { "-areal", ARGV_CONSTANT, (char *)TRUE, (char *)&g_areal,
-            "Use areal (sum-preserving) interpolation for values." },
+    { "-areal", ARGV_CONSTANT, (char *)TRUE, (char *)&g_areal,
+      "Use areal (sum-preserving) interpolation for values." },
 
     { NULL, ARGV_END, NULL, NULL, NULL }
 };
+
+static const char synopsis[] = "\
+-unit surf=...,src_sphere=...,trg_sphere=...,vals=...,mask=...,fwhm=... \
+[-unit ...] [-fwhm <float>] [-areal] -out combined.gii";
+
+static const char description[] = "\
+Repeat -unit as many times as you like (LH, RH, Cerebellum, ...).\n\
+Per-unit fwhm overrides global -fwhm; if a unit omits fwhm, it takes the\n\
+global value.\n\
+All units are resampled independently (own target spheres), smoothed\n\
+(optional), then concatenated and written as one GIfTI with values.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 /* ------------------ main ------------------ */
 
@@ -266,30 +274,18 @@ int main(int argc, char *argv[])
     int i, j, n_objects;
     double **vals_per_unit = NULL;
 
-    initialize_argument_processing(argc, argv);
+    /* positional arguments are not used and, as before, ignored */
+    cat_parse_args(&argc, argv, &usage, 0, -1);
 
-    if (ParseArgv(&argc, argv, argTable, 0)) {
-        usage(argv[0]);
-        return EXIT_FAILURE;
-    }
+    if (g_unit_error[0])
+        cat_usage_error(argv[0], &usage, "%s", g_unit_error);
+    if (g_nunits < 1)
+        cat_usage_error(argv[0], &usage, "-unit is required");
+    if (!g_out)
+        cat_usage_error(argv[0], &usage, "-out is required");
 
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        return EXIT_FAILURE;
-    }
-
-    if (g_nunits < 1 || !g_out) {
-        usage(argv[0]);
-        return EXIT_FAILURE;
-    }
-
-    if (filename_extension_matches(g_out, "gii")==0 && filename_extension_matches(g_out, "dat")==0) {
-        fprintf(stderr, "Output must be a .gii or .dat file.\n");
-        return EXIT_FAILURE;
-    }
+    if (filename_extension_matches(g_out, "gii")==0 && filename_extension_matches(g_out, "dat")==0)
+        cat_usage_error(argv[0], &usage, "Output must be a .gii or .dat file.");
 
     /* Apply global default FWHM where per-unit not specified */
     for (i = 0; i < g_nunits; i++) {

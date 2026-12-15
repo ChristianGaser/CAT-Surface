@@ -14,6 +14,15 @@
 #include "CAT_Surf.h"
 #include "CAT_SurfaceIO.h"
 #include "CAT_ArgvCheck.h"
+
+static const char synopsis[] = "surface_file output_surface_file [n_iters]";
+
+static const char description[] = "\
+Areal smoothing of a surface, weighted by the local triangle areas, with\n\
+n_iters iterations (default 4000). The result is projected onto a sphere\n\
+with the surface area of the input surface.\n";
+
+static const CAT_Usage usage = { synopsis, description, NULL };
   
 int
 main(int argc, char *argv[])
@@ -26,21 +35,14 @@ main(int argc, char *argv[])
     polygons_struct    *polygons;
     double         surface_area, *area_values;
 
+    cat_parse_args(&argc, argv, &usage, 2, -1);
+
     initialize_argument_processing(argc, argv);
+    get_string_argument(NULL, &object_filename);
+    get_string_argument(NULL, &output_filename);
 
-    /* an argument that looks like an option is a typo: the tool takes
-       only positional arguments, so it would be read as a file name */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        printf("Usage: %s  surface_file output_surface_file [n_iters]\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-    if(!get_string_argument(NULL, &object_filename) || (!get_string_argument(NULL, &output_filename))) {
-        printf("Usage: %s  surface_file output_surface_file [n_iters]\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    get_int_argument(4000, &n_iters);
+    if (!get_int_argument(4000, &n_iters) && argc > 3)
+        cat_usage_error(argv[0], &usage, "n_iters must be an integer, not \"%s\"", argv[3]);
   
     if(input_graphics_any_format(object_filename, &format, &n_objects, &objects) != OK)
         exit(EXIT_FAILURE);

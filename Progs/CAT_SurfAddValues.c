@@ -25,15 +25,14 @@
 #include "CAT_SurfaceIO.h"
 #include "CAT_ArgvCheck.h"
 
-void
-usage(char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s  surface_file values_file output_surface_file.gii\n\n";
+static const char synopsis[] = "surface_file values_file output_surface_file.gii";
 
-    fprintf(stderr, usage_str, executable);
-}
-  
+static const char description[] = "\
+Adds the values of values_file to the surface and saves the surface with\n\
+its values in GIFTI format.\n";
+
+static const CAT_Usage usage = { synopsis, description, NULL };
+
 int
 main(int argc, char *argv[])
 {
@@ -45,21 +44,12 @@ main(int argc, char *argv[])
     File_formats     format;
     object_struct    **object_list;
 
-    initialize_argument_processing(argc, argv);
+    cat_parse_args(&argc, argv, &usage, 3, -1);
 
-    /* an argument that looks like an option is a typo: the tool takes
-       only positional arguments, so it would be read as a file name */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-    if (!get_string_argument( NULL, &src_file) ||
-      !get_string_argument( NULL, &values_file) ||
-      !get_string_argument( NULL, &dest_file)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    initialize_argument_processing(argc, argv);
+    get_string_argument(NULL, &src_file);
+    get_string_argument(NULL, &values_file);
+    get_string_argument(NULL, &dest_file);
 
     if (filename_extension_matches(dest_file, "gii") != 1) {
         fprintf(stderr,"Only gifti output format allowed (use .gii as extension).\n");

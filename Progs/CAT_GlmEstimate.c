@@ -17,68 +17,72 @@
 
 #define VERBOSE 0
 
-void
-usage(char *executable)
-{
-    char *usage_str = "\n\
-NAME\n\
-    CAT_GlmEstimate - estimation of a General Linear Model (GLM)\n\n\
-SYNOPSIS\n\
-    CAT_GlmEstimate file1_grp1 file2_grp1 ... + file1_grp2 file2_grp2 ... : covariate_file \n\
-    CAT_GlmEstimate scan1 scan2 ... scanX -formula \"~ group.csv + age.csv\"\n\n\
-DESCRIPTION\n\
-    CAT_GlmEstimate estimates the beta parameters for the GLM and\n\
-    writes the resulting parameter estimates for each column of the\n\
-    design matrix to the current working directory.  The files are\n\
-    named beta_xxxx, where xxxx are numbered according to the\n\
-    corresponding column of the design matrix.  Additionally the\n\
-    residual mean square is saved in a file ResMS (as used by SPM12).\n\
-\n\
-    The input files can either be surface data in freesurfer-format,\n\
-    gifti-format (using .gii) or ascii-format (using .txt), or NIfTI\n\
-    volumes (using .nii or .nii.gz).  Surface results are always saved\n\
-    in gifti-format (.gii) and volume results in NIfTI-format (.nii).\n\
-    All input files must be of the same kind and have identical\n\
-    dimensions.\n\
-    The basic model at each element of the input files is of the form\n\
-    Y = X*B + e, for data Y, design matrix X, (unknown) parameters B, and\n\
-    residual errors e. The errors are assumed to have normal distribution.\n\
-\n\
-    The design matrix can be defined in two ways:\n\
-\n\
-    1) Positionally: groups are separated by '+' and each covariate is\n\
-       introduced with ':' followed by a file of one value per scan.\n\
-\n\
-    2) With an R-style model formula via -formula.  The scans are listed\n\
-       first, then a formula whose right-hand side names one file per\n\
-       variable (one value per scan).  Numeric files become covariates,\n\
-       text files become factors; factor(file) forces a factor and\n\
-       poly(file,d) adds an orthogonal polynomial of degree d (as in R).\n\
-       The operators '+', ':' and '*' are supported, and a leading '0'\n\
-       or '-1' drops the intercept.  Examples:\n\
-         -formula \"~ group.csv\"                    group comparison\n\
-         -formula \"~ age.csv\"                      regression\n\
-         -formula \"~ group.csv * age.csv\"          group x covariate\n\
-         -formula \"~ group.csv * sex.csv * site.csv\"  three-way ANOVA\n\
-         -formula \"~ poly(age.csv,2)\"              quadratic trend\n\
-\n\
-    Formula limitations: '*' and ':' cannot be mixed within a single\n\
-    term (e.g. a:b*c); only treatment contrasts (with intercept) and\n\
-    cell-means coding (leading '0'/'-1') are supported - there is no\n\
-    spline, I(), nesting ('/') or '%%in%%'.  Each variable file must\n\
-    hold exactly one value per scan and is matched to the scans by\n\
-    row order.\n\
-\n\
-    The following files are written:\n\
-    beta_xxxx   - parameter estimates, numbered according to the\n\
-                  corresponding column of the design matrix.\n\
-    ResMS   - residual mean square (as used by SPM12).\n\n\
-    These files can be used with glm_mat to calculate different contrasts\n\
-    of factor levels.\n";
+static char *formula = NULL;
 
-    fprintf(stderr, "%s", usage_str);
-}
+static ArgvInfo argTable[] = {
+    {"-formula", ARGV_STRING, (char *) 1, (char *) &formula,
+     "R-style model formula, e.g. \"~ group.csv + age.csv\" (see above)."},
+    {NULL, ARGV_END, NULL, NULL, NULL}
+};
 
+static const char synopsis[] = "\
+file1_grp1 file2_grp1 ... + file1_grp2 file2_grp2 ... : covariate_file\n\
+scan1 scan2 ... scanX -formula \"~ group.csv + age.csv\"";
+
+static const char description[] = "\
+Estimation of a General Linear Model (GLM).\n\
+\n\
+%s estimates the beta parameters for the GLM and\n\
+writes the resulting parameter estimates for each column of the\n\
+design matrix to the current working directory.  The files are\n\
+named beta_xxxx, where xxxx are numbered according to the\n\
+corresponding column of the design matrix.  Additionally the\n\
+residual mean square is saved in a file ResMS (as used by SPM12).\n\
+\n\
+The input files can either be surface data in freesurfer-format,\n\
+gifti-format (using .gii) or ascii-format (using .txt), or NIfTI\n\
+volumes (using .nii or .nii.gz).  Surface results are always saved\n\
+in gifti-format (.gii) and volume results in NIfTI-format (.nii).\n\
+All input files must be of the same kind and have identical\n\
+dimensions.\n\
+The basic model at each element of the input files is of the form\n\
+Y = X*B + e, for data Y, design matrix X, (unknown) parameters B, and\n\
+residual errors e. The errors are assumed to have normal distribution.\n\
+\n\
+The design matrix can be defined in two ways:\n\
+\n\
+1) Positionally: groups are separated by '+' and each covariate is\n\
+   introduced with ':' followed by a file of one value per scan.\n\
+\n\
+2) With an R-style model formula via -formula.  The scans are listed\n\
+   first, then a formula whose right-hand side names one file per\n\
+   variable (one value per scan).  Numeric files become covariates,\n\
+   text files become factors; factor(file) forces a factor and\n\
+   poly(file,d) adds an orthogonal polynomial of degree d (as in R).\n\
+   The operators '+', ':' and '*' are supported, and a leading '0'\n\
+   or '-1' drops the intercept.  Examples:\n\
+     -formula \"~ group.csv\"                    group comparison\n\
+     -formula \"~ age.csv\"                      regression\n\
+     -formula \"~ group.csv * age.csv\"          group x covariate\n\
+     -formula \"~ group.csv * sex.csv * site.csv\"  three-way ANOVA\n\
+     -formula \"~ poly(age.csv,2)\"              quadratic trend\n\
+\n\
+Formula limitations: '*' and ':' cannot be mixed within a single\n\
+term (e.g. a:b*c); only treatment contrasts (with intercept) and\n\
+cell-means coding (leading '0'/'-1') are supported - there is no\n\
+spline, I(), nesting ('/') or '%%in%%'.  Each variable file must\n\
+hold exactly one value per scan and is matched to the scans by\n\
+row order.\n\
+\n\
+The following files are written:\n\
+beta_xxxx   - parameter estimates, numbered according to the\n\
+              corresponding column of the design matrix.\n\
+ResMS       - residual mean square (as used by SPM12).\n\
+\n\
+These files can be used with glm_mat to calculate different contrasts\n\
+of factor levels.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 /* ----------------------------------------------------------------------- */
 /*  helpers to abstract surface vs. volume I/O */
@@ -404,81 +408,17 @@ estimate_formula(char **scan_files, int n_subj, const char *formula)
 int
 main(int argc, char *argv[])
 {
-    char **infiles, **scan_files, *formula = NULL;
-    int  i, a, n_scan, rc;
+    char **infiles;
+    int  rc;
+
+    /* -formula and its value are taken out; what is left are the scans,
+       with the '+' and ':' of the positional design */
+    cat_parse_args(&argc, argv, &usage, 1, -1);
 
     initialize_argument_processing(argc, argv);
 
-    if (argc < 2) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* This tool parses its arguments by hand, so -help has to be caught here;
-       otherwise it is taken for an input file name. */
-    for (i = 1; i < argc; i++) {
-        if (equal_strings(argv[i], "-help") || equal_strings(argv[i], "-h")) {
-            usage(argv[0]);
-            exit(EXIT_SUCCESS);
-        }
-    }
-
-    /* An argument that looks like an option is a typo or a removed flag; this
-       parser would take it for a scan file. -formula and its value are its own,
-       so they are hidden from the check, and -help exits above. */
-    {
-        char **args = (char **)malloc(sizeof(char *) * (size_t)argc);
-        int n_args = 0;
-
-        if (!args) {
-            fprintf(stderr, "Memory allocation error\n");
-            exit(EXIT_FAILURE);
-        }
-        args[n_args++] = argv[0];
-        for (i = 1; i < argc; i++) {
-            if (equal_strings(argv[i], "-formula")) {
-                i++;                 /* the formula string, not an option */
-                continue;
-            }
-            args[n_args++] = argv[i];
-        }
-        if (cat_check_unknown_options(n_args, args, argv[0])) {
-            free(args);
-            usage(argv[0]);
-            exit(EXIT_FAILURE);
-        }
-        free(args);
-    }
-
-    /* look for the -formula option */
-    for (i = 1; i < argc; i++) {
-        if (equal_strings(argv[i], "-formula")) {
-            if (i+1 >= argc) {
-                usage(argv[0]);
-                exit(EXIT_FAILURE);
-            }
-            formula = argv[i+1];
-            break;
-        }
-    }
-
     if (formula != NULL) {
-        /* remaining positional arguments are the scan files */
-        ALLOC(scan_files, argc);
-        n_scan = 0;
-        for (a = 1; a < argc; a++) {
-            if (equal_strings(argv[a], "-formula")) {
-                a++;                 /* skip the formula string */
-                continue;
-            }
-            scan_files[n_scan++] = argv[a];
-        }
-        if (n_scan == 0) {
-            fprintf(stderr, "No scan files specified.\n");
-            exit(EXIT_FAILURE);
-        }
-        rc = estimate_formula(scan_files, n_scan, formula);
-        FREE(scan_files);
+        rc = estimate_formula(&argv[1], argc - 1, formula);
         return rc ? EXIT_FAILURE : EXIT_SUCCESS;
     }
 

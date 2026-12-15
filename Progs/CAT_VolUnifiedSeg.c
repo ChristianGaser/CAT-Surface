@@ -47,6 +47,7 @@ static int no_pve = 0;
 static int verbose2 = 0;
 
 static ArgvInfo argTable[] = {
+    {NULL, ARGV_HELP, NULL, NULL, "Outputs (at least one):"},
     {"-prob", ARGV_STRING, (char *)1, (char *)&prob_file,
      "Write the six class maps (GM, WM, CSF, bone, soft tissue, air) as one 4-D file."},
     {"-label", ARGV_STRING, (char *)1, (char *)&label_file,
@@ -65,6 +66,7 @@ static ArgvInfo argTable[] = {
      "Write the Jacobian determinant of the deformation (template grid)."},
     {"-params", ARGV_STRING, (char *)1, (char *)&params_file,
      "Write the estimated parameters and a summary of the run as JSON."},
+    {NULL, ARGV_HELP, NULL, NULL, "Options:"},
     {"-sanlm", ARGV_CONSTANT, (char *)1, (char *)&opts.sanlm,
      "Segment the image denoised with the SANLM filter; the parameters are still\n\t\t\testimated from the image as it came."},
     {"-sanlm-strength", ARGV_FLOAT, (char *)1, (char *)&opts.sanlm_strength,
@@ -80,7 +82,8 @@ static ArgvInfo argTable[] = {
     {"-ornlm", ARGV_CONSTANT, (char *)1, (char *)&opts.ornlm,
      "Segment the image denoised with the noise-adaptive ORNLM filter (default)."},
     {"-no-ornlm", ARGV_CONSTANT, (char *)0, (char *)&opts.ornlm,
-     "Segment the image as it is."},
+     "Segment the image as it is; switch the filter off for unmasked R1 or\n"
+     "MP2RAGE images, whose background it takes for tissue."},
     {"-skullstripped", ARGV_INT, (char *)1, (char *)&opts.skullstripped,
      "Skull-stripped image: brain classes alone where it holds data and none\n\t\t\toutside the brain.  -1: decided from the image, 0: never, 1: always."},
     {"-ornlm-strength", ARGV_FLOAT, (char *)1, (char *)&opts.ornlm_strength,
@@ -92,13 +95,14 @@ static ArgvInfo argTable[] = {
     {"-noise-seed", ARGV_INT, (char *)1, (char *)&opts.noise_seed,
      "Seed of the added noise."},
     {"-ngaus", ARGV_INT, (char *)CAT_USEG_NCLASSES, (char *)opts.ngaus,
-     "Gaussians per class (six values)."},
+     "Gaussians per class (six values: GM, WM, CSF, bone, soft tissue, air)."},
     {"-samp", ARGV_FLOAT, (char *)1, (char *)&opts.samp,
      "Distance in mm between the voxels the parameters are estimated from."},
     {"-bias-model", ARGV_STRING, (char *)1, (char *)&bias_model_name,
      "Basis functions of the bias field: spline (cubic B-splines) or dct (as SPM)."},
     {"-biasfwhm", ARGV_FLOAT, (char *)1, (char *)&opts.biasfwhm,
-     "Smoothness of the bias field as a FWHM in mm; 0: no bias correction."},
+     "Smoothness of the bias field as a FWHM in mm (>= 2 samp); 0: no bias\n"
+     "correction."},
     {"-biasreg", ARGV_FLOAT, (char *)1, (char *)&opts.biasreg,
      "Regularisation of the bias field."},
     {"-wp-reg", ARGV_FLOAT, (char *)1, (char *)&opts.wp_reg,
@@ -108,9 +112,10 @@ static ArgvInfo argTable[] = {
     {"-tpl-first", ARGV_INT, (char *)1, (char *)&opts.tpl_first,
      "Template of the coarsest shooting levels: levels below this index use it\n\t\t\tinstead of their own."},
     {"-tpl-affine", ARGV_INT, (char *)1, (char *)&opts.tpl_affine,
-     "Template the affine registration uses."},
+     "Template (0-4) the affine registration uses; 0 is very smooth and lets\n"
+     "the layers of the head slip."},
     {"-shoot-classes", ARGV_INT, (char *)1, (char *)&opts.shoot_classes,
-     "Classes the last shooting level matches each by itself, the others as one:\n\t\t\t0 all six, 2 grey and white matter, 3 CSF as well."},
+     "Classes the last shooting level matches each by itself, the others as one:\n\t\t\t0 all six, 2 grey and white matter (as CAT_VolShoot; an image with its\n\t\t\tskull then loses outer CSF), 3 CSF as well."},
     {"-affine-weight", ARGV_INT, (char *)1, (char *)&opts.affine_weight,
      "1: weight the voxels of the affine registration by their class, brain\n\t\t\tfirst; 0: all alike."},
     {"-affreg", ARGV_STRING, (char *)1, (char *)&affreg_name,
@@ -130,7 +135,7 @@ static ArgvInfo argTable[] = {
     {"-no-pve", ARGV_CONSTANT, (char *)1, (char *)&no_pve,
      "No partial volume model: the label is the posterior mean."},
     {"-pve-gm-tol", ARGV_FLOAT, (char *)1, (char *)&opts.pve_gm_tol,
-     "The intensity of pure grey matter of the partial volume model is held against\n\t\t\tan estimate from where grey matter lies; if they differ by more than this\n\t\t\tshare of the way from CSF to white matter, the estimate replaces it.\n\t\t\t0: only report the estimate, negative: do not compute it."},
+     "The intensity of pure grey matter of the partial volume model is held against\n\t\t\tan estimate from where grey matter lies; if they differ by more than this\n\t\t\tshare of the way from CSF to white matter, the estimate replaces it.\n\t\t\t0: never by this test (with -pve-gm-vote 0: only report the estimate),\n\t\t\tnegative: do not compute it, and no vote."},
     {"-pve-gm-vote", ARGV_INT, (char *)1, (char *)&opts.pve_gm_vote,
      "1: the intensity of pure grey matter is the middle of three estimates\n\t\t\t(model, spatial, histogram of the brain); 0: the model's."},
     {"-pve-mrf", ARGV_FLOAT, (char *)1, (char *)&opts.pve_mrf,
@@ -146,9 +151,9 @@ static ArgvInfo argTable[] = {
     {"-nits", ARGV_INT, (char *)1, (char *)&opts.shoot.nits,
      "Shooting: maximum number of Gauss-Newton iterations."},
     {"-deform", ARGV_INT, (char *)1, (char *)&opts.deform,
-     "1: -y, -iy and -jac come from a second registration, CAT's shooting of the\n\t\t\tGM and WM of the label map; 0: from the registration of\n\t\t\tthe segmentation itself."},
+     "1: -y, -iy and -jac come from a second registration, CAT's shooting\n\t\t\t(-deform-regstr, -deform-reg-scale) of the GM and WM of the label map;\n\t\t\t0: from the registration of the segmentation itself, which matches six\n\t\t\tclasses and is less regular."},
     {"-deform-template", ARGV_STRING, (char *)1, (char *)&deform_tpl_file,
-     "Template_0 (or all five, comma-separated) of the second registration, GM\n\t\t\tand WM first; default: Template_*_GS next to\n\t\t\tTemplate_*_GS_6class, else the six-class series."},
+     "Template_0 of the second registration (a series by _0_, or all five,\n\t\t\tcomma-separated), GM and WM first; default: the Template_*_GS series\n\t\t\tnext to a Template_*_GS_6class series, else the GM and WM of the\n\t\t\tsix-class templates."},
     {"-deform-regstr", ARGV_FLOAT, (char *)1, (char *)&opts.deform_shoot.regstr,
      "Second registration: 1 runs every scheduled iteration."},
     {"-deform-reg-scale", ARGV_FLOAT, (char *)1, (char *)&opts.deform_shoot.reg_scale,
@@ -156,140 +161,37 @@ static ArgvInfo argTable[] = {
     {"-resegment", ARGV_CONSTANT, (char *)1, (char *)&opts.resegment,
      "Estimate the parameters once more and segment again with the priors\n\t\t\tdeformed by the second registration."},
     {"-threads", ARGV_INT, (char *)1, (char *)&opts.n_threads,
-     "Number of worker threads (default: the library's)."},
+     "Number of worker threads; 0 or less: the library's default."},
     {"-verbose", ARGV_CONSTANT, (char *)1, (char *)&opts.verbose,
      "Print the stages and the estimated parameters."},
     {"-debug", ARGV_CONSTANT, (char *)1, (char *)&verbose2,
      "Print every iteration."},
     {NULL, ARGV_END, NULL, NULL, NULL}};
 
-static void
-usage(const char *executable)
-{
-    CAT_UnifiedSegOpts d;
+static const char synopsis[] =
+    "[options] <image> <Template_0> [<Template_1> .. <Template_4>]";
 
-    CAT_UnifiedSegOptionsInit(&d);
-    fprintf(stderr,
-            "\nUsage: %s [options] <image> <Template_0> [<Template_1> .. <Template_4>]\n\n"
-            "Unified segmentation with geodesic shooting.  The image is classified into\n"
-            "the six classes of a shooting template series -- GM, WM, CSF, bone, soft\n"
-            "tissue, air -- with the model of SPM's unified segmentation: a mixture of\n"
-            "Gaussians per class, a smooth bias field, and the templates as priors, which\n"
-            "are deformed onto the image by geodesic shooting on a grid of increasing\n"
-            "resolution:\n\n"
-            "    %s -prob c_sub.nii -label p0_sub.nii -params sub_seg8.json \\\n"
-            "        sub.nii Template_0_GS.nii\n\n"
-            "A single template whose name contains _0_ names the series: the other four\n"
-            "replace that with _1_ .. _4_.  Every template holds the six classes.\n"
-            "Voxels that are zero or not finite carry no data and get their prior, so\n"
-            "defaced images can be segmented.  A skull-stripped image is recognised and\n"
-            "segmented with the brain classes alone (-skullstripped).\n\n"
-            "Outputs (at least one):\n"
-            "  -prob <file>       the six class maps, 4-D\n"
-            "  -label <file>      label map with partial volumes (0, CSF 1, GM 2, WM 3)\n"
-            "  -pve <file>        fractions of the six classes, 4-D (bone, soft tissue\n"
-            "                     and air: their posteriors unless -pve-head)\n"
-            "  -corrected <file>  bias-corrected image\n"
-            "  -bias <file>       bias field\n"
-            "  -y <file>          deformation, SPM's y_ format (template grid)\n"
-            "  -iy <file>         inverse deformation (image grid)\n"
-            "  -jac <file>        Jacobian determinants (template grid)\n"
-            "  -params <file>     estimated parameters and summary, JSON\n\n"
-            "Options (defaults in brackets):\n"
-            "  -sanlm             segment the SANLM-filtered image (parameters are\n"
-            "                     estimated from the image as it came)\n"
-            "  -sanlm-strength <f>  strength of the filter [%g]\n"
-            "  -rician            Rician noise model of the filter\n"
-            "  -no-ornlm          do not denoise.  By default the image that is\n"
-            "                     segmented is denoised by the ORNLM filter whose\n"
-            "                     strength follows the noise (switch it off for\n"
-            "                     unmasked R1 or MP2RAGE images, whose background it\n"
-            "                     takes for tissue)\n"
-            "  -ornlm-strength <f>  strength of that filter [%g]\n"
-            "  -skullstripped <n> brain classes alone where the image holds data and\n"
-            "                     none outside the brain: -1 decided from the image,\n"
-            "                     0 never, 1 always [%d]\n"
-            "  -no-est-filtered   register and estimate from the image as it came, and\n"
-            "                     not from the filtered one\n"
-            "  -noise <f>         register the image and estimate the parameters with\n"
-            "                     noise added up to this fraction of its intensity\n"
-            "                     range; the segmentation is computed without it [%g]\n"
-            "  -est-noise <f>     add noise of this share of the white matter intensity\n"
-            "                     to the samples of the estimation, Rician for a\n"
-            "                     magnitude image; <0: 0.04 where the estimation uses\n"
-            "                     the filtered image, none otherwise [%g]\n"
-            "  -noise-seed <n>    seed of the added noise [%u]\n"
-            "  -box <mm>          estimate inside the box of the templates plus this\n"
-            "                     margin; negative: the whole image [%g]\n"
-            "  -ngaus <6 values>  Gaussians per class [%d %d %d %d %d %d]\n"
-            "  -samp <mm>         distance of the voxels used for estimation [%g]\n"
-            "  -bias-model <name> spline or dct (SPM's basis) [%s]\n"
-            "  -biasfwhm <mm>     smoothness of the bias field (>= 2 samp); 0: none [%g]\n"
-            "  -biasreg <f>       regularisation of the bias field [%g]\n"
-            "  -wp-reg <f>        holds the class weights near 1/6; 0: free as SPM [%g]\n"
-            "  -tol <f>           stopping criterion of the EM steps [%g]\n"
-            "  -tpl-affine <n>    template (0-4) of the affine registration; 0 is very\n"
-            "                     smooth and lets the layers of the head slip [%d]\n"
-            "  -affine-weight <n> 1: the affine registration weights the voxels by\n"
-            "                     their class, brain first; 0: all alike [%d]\n"
-            "  -tpl-first <n>     shooting levels below this index use this template\n"
-            "                     instead of their own [%d]\n"
-            "  -shoot-classes <n> classes the last shooting level matches each by\n"
-            "                     itself, the others as one: 0 all six, 2 grey and\n"
-            "                     white matter (as CAT_VolShoot; an image with its\n"
-            "                     skull then loses outer CSF), 3 CSF as well [%d]\n"
-            "  -affreg <name>     mni, eastern, subj, rigid or none [mni]\n"
-            "  -affine <file>     4x4 image-to-template world matrix, a starting point\n"
-            "  -affine-refine     refine that matrix only\n"
-            "  -affine-fixed      use that matrix as it is\n"
-            "  -mask <file>       zero marks voxels without data\n"
-            "  -mrf <f>           Markov random field cleanup of the class maps [%g]\n"
-            "  -cleanup <n>       SPM's cleanup of the brain classes: 0 off, 1 light,\n"
-            "                     2 thorough, 3 light and CAT-SPM's cleanup of thin\n"
-            "                     structures [%d]\n"
-            "  -no-pve            label map without the partial volume model\n"
-            "  -pve-gm-tol <f>    replace the intensity of pure grey matter by a spatial\n"
-            "                     estimate if they differ by more than this share of the\n"
-            "                     way from CSF to white matter; 0: never by this test\n"
-            "                     (with -pve-gm-vote 0: report only), <0: off, and no\n"
-            "                     vote [%g]\n"
-            "  -pve-gm-vote <n>   1: pure grey matter is the middle of three estimates\n"
-            "                     (model, spatial, histogram of the brain); 0: the\n"
-            "                     model's [%d]\n"
-            "  -pve-mrf <f>       Markov random field in the partial volume model: > 0\n"
-            "                     its weight, < 0 a weight from the noise up to that\n"
-            "                     value, 0 off [%g]\n"
-            "  -pve-head          partial volume model of bone, soft tissue and air too\n"
-            "  -regstr <v>        shooting: 1 all iterations, (0,1) early level switch [%g]\n"
-            "  -reg-scale <f>     shooting: factor on the regularisation [%g]\n"
-            "  -lowres <mm>       shooting: coarsest resolution [%g]\n"
-            "  -nits <n>          shooting: maximum Gauss-Newton iterations [%d]\n"
-            "  -deform <n>        1: -y, -iy and -jac from a second registration, CAT's\n"
-            "                     shooting (regstr, reg_scale below) of the GM and WM of\n"
-            "                     the label map; 0: from the registration of the\n"
-            "                     segmentation, which matches six classes and is less\n"
-            "                     regular [%d]\n"
-            "  -deform-template <file>  Template_0 of the second registration (a series\n"
-            "                     by _0_, or five comma-separated files), GM and WM\n"
-            "                     first; default: the Template_*_GS series next to a\n"
-            "                     Template_*_GS_6class series, else the GM and WM of\n"
-            "                     the six-class templates\n"
-            "  -deform-regstr <v> second registration: regstr [%g]\n"
-            "  -deform-reg-scale <f>  second registration: reg_scale [%g]\n"
-            "  -resegment         estimate and segment once more with the priors that\n"
-            "                     the second registration deforms\n"
-            "  -threads <n>       worker threads\n"
-            "  -verbose           print stages and parameters\n"
-            "  -debug             print every iteration\n\n",
-            executable, executable, d.sanlm_strength, d.ornlm_strength, d.skullstripped, d.noise,
-            d.est_noise,
-            d.noise_seed, d.box, d.ngaus[0], d.ngaus[1], d.ngaus[2], d.ngaus[3], d.ngaus[4],
-            d.ngaus[5], d.samp, (d.bias_model == CAT_USEG_BIAS_DCT) ? "dct" : "spline",
-            d.biasfwhm, d.biasreg, d.wp_reg, d.tol, d.tpl_affine, d.affine_weight, d.tpl_first,
-            d.shoot_classes, d.mrf, d.cleanup, d.pve_gm_tol, d.pve_gm_vote, d.pve_mrf, d.shoot.regstr,
-            d.shoot.reg_scale, d.shoot.lowres, d.shoot.nits, d.deform, d.deform_shoot.regstr,
-            d.deform_shoot.reg_scale);
-}
+static const char description[] = "\
+Unified segmentation with geodesic shooting.  The image is classified into\n\
+the six classes of a shooting template series -- GM, WM, CSF, bone, soft\n\
+tissue, air -- with the model of SPM's unified segmentation: a mixture of\n\
+Gaussians per class, a smooth bias field, and the templates as priors, which\n\
+are deformed onto the image by geodesic shooting on a grid of increasing\n\
+resolution:\n\
+\n\
+    %s -prob c_sub.nii -label p0_sub.nii -params sub_seg8.json \\\n\
+        sub.nii Template_0_GS_6class.nii\n\
+\n\
+A single template whose name contains _0_ names the series: the other four\n\
+replace that with _1_ .. _4_.  Every template holds the six classes.\n\
+Voxels that are zero or not finite carry no data and get their prior, so\n\
+defaced images can be segmented.  A skull-stripped image is recognised and\n\
+segmented with the brain classes alone (-skullstripped).\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
+
+/* names of -affreg, indexed by CAT_USEG_AFFREG_* */
+static const char *const affreg_names[] = {"none", "mni", "eastern", "subj", "rigid"};
 
 /* sto_xyz of a header as a row-major double matrix */
 static void
@@ -491,10 +393,9 @@ write_deformation(const char *file, const float *vox, const int dims[3],
 static int
 parse_affreg(const char *name)
 {
-    static const char *names[] = {"none", "mni", "eastern", "subj", "rigid"};
     int i;
     for (i = 0; i < 5; i++)
-        if (!strcmp(name, names[i])) return i;
+        if (!strcmp(name, affreg_names[i])) return i;
     return -1;
 }
 
@@ -513,61 +414,37 @@ main(int argc, char *argv[])
     size_t n, nt, i;
 
     CAT_UnifiedSegOptionsInit(&opts);
-    if (ParseArgv(&argc, argv, argTable, 0) ||
-        cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-    if (!(argc == 3 || argc == 2 + CAT_SHOOT_NTEMPLATES) ||
-        (!prob_file && !label_file && !pve_file && !corrected_file && !bias_file &&
-         !y_file && !iy_file && !jac_file && !params_file))
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    /* the library's names, so that -help shows them as defaults */
+    affreg_name = (char *)affreg_names[opts.affreg];
+    bias_model_name = (opts.bias_model == CAT_USEG_BIAS_DCT) ? "dct" : "spline";
+    cat_parse_args(&argc, argv, &usage, 2, 1 + CAT_SHOOT_NTEMPLATES);
+    if (argc != 3 && argc != 2 + CAT_SHOOT_NTEMPLATES)
+        cat_usage_error(argv[0], &usage,
+                        "expected the image and Template_0 or all %d templates,"
+                        " got %d arguments", CAT_SHOOT_NTEMPLATES, argc - 1);
+    if (!prob_file && !label_file && !pve_file && !corrected_file && !bias_file &&
+        !y_file && !iy_file && !jac_file && !params_file)
+        cat_usage_error(argv[0], &usage,
+                        "at least one output is required (-prob, -label, -pve,"
+                        " -corrected, -bias, -y, -iy, -jac or -params)");
     if (verbose2) opts.verbose = 2;
     if (no_pve) opts.pve = 0;
     if (opts.cleanup < 0 || opts.cleanup > 3)
-    {
-        fprintf(stderr, "Error: -cleanup must be 0, 1, 2 or 3.\n");
-        exit(EXIT_FAILURE);
-    }
+        cat_usage_error(argv[0], &usage, "-cleanup must be 0, 1, 2 or 3");
     if (opts.deform < 0 || opts.deform > 1)
-    {
-        fprintf(stderr, "Error: -deform must be 0 or 1.\n");
-        exit(EXIT_FAILURE);
-    }
+        cat_usage_error(argv[0], &usage, "-deform must be 0 or 1");
     if (opts.resegment && !opts.deform)
-    {
-        fprintf(stderr, "Error: -resegment needs -deform 1.\n");
-        exit(EXIT_FAILURE);
-    }
+        cat_usage_error(argv[0], &usage, "-resegment needs -deform 1");
     if (opts.shoot_classes < 0 || opts.shoot_classes > 6)
-    {
-        fprintf(stderr, "Error: -shoot-classes must be 0 to 6.\n");
-        exit(EXIT_FAILURE);
-    }
-    if (affreg_name && (opts.affreg = parse_affreg(affreg_name)) < 0)
-    {
-        fprintf(stderr, "Error: unknown -affreg %s.\n", affreg_name);
-        exit(EXIT_FAILURE);
-    }
-    if (bias_model_name)
-    {
-        if (!strcmp(bias_model_name, "dct")) opts.bias_model = CAT_USEG_BIAS_DCT;
-        else if (!strcmp(bias_model_name, "spline")) opts.bias_model = CAT_USEG_BIAS_SPLINE;
-        else
-        {
-            fprintf(stderr, "Error: unknown -bias-model %s.\n", bias_model_name);
-            exit(EXIT_FAILURE);
-        }
-    }
+        cat_usage_error(argv[0], &usage, "-shoot-classes must be 0 to 6");
+    if ((opts.affreg = parse_affreg(affreg_name)) < 0)
+        cat_usage_error(argv[0], &usage, "unknown -affreg %s", affreg_name);
+    if (!strcmp(bias_model_name, "dct")) opts.bias_model = CAT_USEG_BIAS_DCT;
+    else if (!strcmp(bias_model_name, "spline")) opts.bias_model = CAT_USEG_BIAS_SPLINE;
+    else cat_usage_error(argv[0], &usage, "unknown -bias-model %s", bias_model_name);
     if ((affine_fixed || affine_refine) && !affine_file)
-    {
-        fprintf(stderr, "Error: -affine-fixed and -affine-refine need -affine.\n");
-        exit(EXIT_FAILURE);
-    }
+        cat_usage_error(argv[0], &usage,
+                        "-affine-fixed and -affine-refine need -affine");
     opts.affine_mode = affine_fixed ? CAT_USEG_AFFINE_FIXED
                                     : (affine_refine ? CAT_USEG_AFFINE_REFINE : CAT_USEG_AFFINE_ESTIMATE);
 

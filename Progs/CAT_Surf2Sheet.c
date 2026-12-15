@@ -40,18 +40,15 @@ static ArgvInfo argTable[] = {
    {NULL, ARGV_END, NULL, NULL, NULL}
 };
 
-void
-usage(char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s -surf surface_file|-values values_file [-sphere sphere_file] output.pgm\n\n\
-   Maps a surface to a flat sheet image. If values_file is not specified\n\
-   then mean curvature is used as color. In this case you have to define\n\
-   surface_file.  Sheet image will be saved as binary PGM-file (default\n\
-   size 512 x 256).\n\n";
+static const char synopsis[] = "-surf surface_file|-values values_file [-sphere sphere_file] output.pgm";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+Maps a surface to a flat sheet image. If values_file is not specified\n\
+then mean curvature is used as color. In this case you have to define\n\
+surface_file.  Sheet image will be saved as binary PGM-file (default\n\
+size 512 x 256).\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 int
 main(int argc, char *argv[])
@@ -66,31 +63,14 @@ main(int argc, char *argv[])
     Point        centre;
     object_struct    **objects, *object;
 
-    if (ParseArgv(&argc, argv, argTable, 0) ||
-      (values_file != NULL && surface_file != NULL) ||
-      (values_file == NULL && surface_file == NULL)) {
-        fprintf(stderr, "Either surface or value file must be defined.\n");
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        fprintf(stderr, "Either surface or value file must be defined.\n");
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    cat_parse_args(&argc, argv, &usage, 1, -1);
+    if (values_file != NULL && surface_file != NULL)
+        cat_usage_error(argv[0], &usage, "-surf and -values exclude each other");
+    if (values_file == NULL && surface_file == NULL)
+        cat_usage_error(argv[0], &usage, "either -surf or -values is required");
 
     initialize_argument_processing(argc, argv);
-
-    if (!get_string_argument(NULL, &output_surface_file)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    get_string_argument(NULL, &output_surface_file);
 
     if (sphere_file != NULL) {
         if (input_graphics_any_format(sphere_file, &format, &n_objects, &objects) != OK)

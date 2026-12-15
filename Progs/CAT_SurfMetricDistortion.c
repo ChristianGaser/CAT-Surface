@@ -25,7 +25,7 @@ BOOLEAN Global = 0; /* by default, calculate the local metric distortion */
 int NumPts = 0; /* by default, use all points */
 
 /* the argument table */
-ArgvInfo argTable[] = {
+static ArgvInfo argTable[] = {
   { "-energy", ARGV_CONSTANT, (char *) 1,
   (char *) &Energy,
   "Calculate metric distortion using energy (Fischl)." },
@@ -34,21 +34,18 @@ ArgvInfo argTable[] = {
   "Calculate global metric distortion (Dijkstra algorithm, slow)." },
   { "-random", ARGV_INT, (char *) 1,
   (char *) &NumPts,
-  "Use a random subset of the points [0=all]." },
+  "Use a random subset of this many points (0 = all)." },
   { NULL, ARGV_END, NULL, NULL, NULL }
 };
 
 
-void
-usage(char *executable)
-{
-    char *usage_str =
-"\nUsage: %s [options] surface_file sphere_file output_values_file\n\n\
-  Calculate the metric distortion between a brain surface and its\n\
-  spherical map.  Results are saved in the text file output_surface_file.\n\n";
+static const char synopsis[] = "[options] surface_file sphere_file output_values_file";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+Calculate the metric distortion between a brain surface and its\n\
+spherical map.  Results are saved in the text file output_values_file.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 void
 dijkstra_dist(polygons_struct *polygons, int *n_neighbours, int **neighbours,
@@ -175,28 +172,12 @@ main(int argc, char** argv)
     progress_struct progress;
 
 
-    if (ParseArgv(&argc, argv, argTable, 0) || (argc < 4)) {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    cat_parse_args(&argc, argv, &usage, 3, -1);
 
     initialize_argument_processing(argc, argv);
-    if (!get_string_argument(NULL, &in_file) ||
-      !get_string_argument(NULL, &map_file) ||
-      !get_string_argument(NULL, &out_file)) {
-        fprintf(stderr, "\nUsage: %s [options] object_file sphericalmap_file output_surface_file\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    get_string_argument(NULL, &in_file);
+    get_string_argument(NULL, &map_file);
+    get_string_argument(NULL, &out_file);
 
     if (input_graphics_any_format(in_file, &format, &n_objects,
                     &objects) != OK) {

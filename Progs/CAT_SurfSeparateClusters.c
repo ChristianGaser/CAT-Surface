@@ -37,22 +37,24 @@ static ArgvInfo argTable[] = {
      {NULL, ARGV_END, NULL, NULL, NULL}
 };
 
-static void usage(const char *executable)
-{
-    (void) fprintf(stderr,
-    "\nUsage: %s [-label labels] [-surface prefix] [-which k]\n"
-    "          surface_file values_file\n\n"
-    "Finds the clusters of a surface map: the vertices with a value > 0 that are\n"
-    "connected along mesh edges.  They are numbered by size, 1 being the largest;\n"
-    "clusters of equal size keep the order of their lowest vertex index.\n\n"
-    "-label writes the cluster number of every vertex, 0 outside the clusters, so\n"
-    "the result stays in register with the input surface.  -surface writes the\n"
-    "polygons whose vertices all belong to a cluster as a surface of their own; a\n"
-    "cluster without such a polygon has no surface and is skipped.\n\n"
-    "All positional arguments are inputs, for example\n"
-    "     %s -label lh.clusters.txt -surface lh.cluster lh.central.gii lh.tmap.txt\n"
-    "     %s -help\n\n", executable, executable, executable);
-}
+static const char synopsis[] = "\
+[-label labels] [-surface prefix] [-which k] surface_file values_file";
+
+static const char description[] = "\
+Finds the clusters of a surface map: the vertices with a value > 0 that are\n\
+connected along mesh edges.  They are numbered by size, 1 being the largest;\n\
+clusters of equal size keep the order of their lowest vertex index.\n\
+\n\
+-label writes the cluster number of every vertex, 0 outside the clusters, so\n\
+the result stays in register with the input surface.  -surface writes the\n\
+polygons whose vertices all belong to a cluster as a surface of their own; a\n\
+cluster without such a polygon has no surface and is skipped.\n\
+\n\
+All positional arguments are inputs, for example\n\
+     %s -label lh.clusters.txt -surface lh.cluster \\\n\
+         lh.central.gii lh.tmap.txt\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 int main(int argc, char *argv[])
 {
@@ -64,32 +66,17 @@ int main(int argc, char *argv[])
     object_struct **object_list, **cluster_objects;
     polygons_struct *polygons, *cluster;
 
-    if (ParseArgv(&argc, argv, argTable, 0)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]) || (argc != 3)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    cat_parse_args(&argc, argv, &usage, 2, 2);
 
     surface_file = argv[1];
     values_file = argv[2];
 
-    if ((label_file == NULL) && (surface_prefix == NULL)) {
-        (void) fprintf(stderr,
-        "Error: No output requested. Write the cluster numbers with -label and the\n"
-        "cluster surfaces with -surface.\n");
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-    if (which < 0) {
-        (void) fprintf(stderr, "Error: -which must be 0 (all clusters) or a cluster number.\n");
-        exit(EXIT_FAILURE);
-    }
+    if ((label_file == NULL) && (surface_prefix == NULL))
+        cat_usage_error(argv[0], &usage,
+        "No output requested. Write the cluster numbers with -label and the\n"
+        "cluster surfaces with -surface.");
+    if (which < 0)
+        cat_usage_error(argv[0], &usage, "-which must be 0 (all clusters) or a cluster number.");
 
     if (input_graphics_any_format(surface_file, &format, &n_objects,
                                   &object_list) != OK ||

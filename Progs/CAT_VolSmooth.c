@@ -29,31 +29,25 @@ ArgvInfo argTable[] = {
     {"-fwhm", ARGV_FLOAT, (char *) 1, (char *) &fwhm, 
              "FWHM in mm."},
     {"-mask", ARGV_CONSTANT, (char *) 1, (char *) &use_mask,
-             "Use masked smoothing (default no masking)."},
+             "Use masked smoothing."},
     {"-v", ARGV_CONSTANT, (char *) 1, (char *) &verbose,
              "Be verbose."},
      {NULL, ARGV_END, NULL, NULL, NULL}
 };
 
 
-static void usage(char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s [options] <in.nii> [<out.nii>]\n\
-\n\
-    Smooth a volume with an isotropic Gaussian of -fwhm mm.  The output is\n\
-    written next to the input with an s<fwhm> prefix when no output name is\n\
-    given.\n\
-\n\
-    Every option is listed with its default under 'Command-specific options'\n\
-    above.\n\
+static const char synopsis[] = "[options] <in.nii> [<out.nii>]";
+
+static const char description[] = "\
+Smooth a volume with an isotropic Gaussian of -fwhm mm.  The output is\n\
+written next to the input with an s<fwhm> prefix when no output name is\n\
+given.\n\
 \n\
 Examples:\n\
     %s -fwhm 8 in.nii out.nii\n\
-    %s -fwhm 4 -mask in.nii\n\n";
+    %s -fwhm 4 -mask in.nii\n";
 
-    fprintf(stderr, usage_str, executable, executable, executable);
-}
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 /* Main program */
 int
@@ -65,24 +59,14 @@ main(int argc, char *argv[])
     double voxelsize[3], s[3];
     nifti_image *nii_ptr;
 
-    /* Get arguments */
+    /* Get arguments: the output name can only be derived from the input
+       where dirname() and basename() exist, elsewhere it is required.
+       Positional arguments after the output are ignored. */
 #if !defined(_WIN32) && !defined(_WIN64)
-    if (ParseArgv(&argc, argv, argTable, 0) ||(argc < 2)) {
+    cat_parse_args(&argc, argv, &usage, 1, -1);
 #else
-    if (ParseArgv(&argc, argv, argTable, 0) ||(argc < 3)) {
+    cat_parse_args(&argc, argv, &usage, 2, -1);
 #endif
-        usage(argv[0]);
-        (void) fprintf(stderr, "     %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0])) {
-        usage(argv[0]);
-        (void) fprintf(stderr, "     %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
 
     infile = argv[1];
     
@@ -126,6 +110,8 @@ main(int argc, char *argv[])
                 free(dir);
                 free(base);
             }
+        #else
+            cat_usage_error(argv[0], &usage, "give exactly <in.nii> and <out.nii> on this platform");
         #endif
     }
 

@@ -51,6 +51,15 @@ static ArgvInfo argTable[] = {
     {NULL, ARGV_END, NULL, NULL, NULL}
 };
 
+static const char synopsis[] = "[options] in1.gii ... inN.gii out.gii";
+
+static const char description[] = "\
+Average values/textures (and meshes) from resampled GIFTI mesh\n\
+files.  Only GIFTI files that contain both a surface mesh and\n\
+texture (SHAPE) data arrays are accepted.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
+
 /* ================================================================== */
 /* main                                                                */
 /* ================================================================== */
@@ -63,41 +72,8 @@ main(int argc, char *argv[])
     object_struct *out_object;
     FILE *fid;
 
-    /* ---- parse arguments ---- */
-    if (ParseArgv(&argc, argv, argTable, 0) || (argc < 3)) {
-        fprintf(stderr,
-            "\nUsage: %s [options] in1.gii ... inN.gii out.gii\n\n"
-            "Average values/textures (and meshes) from resampled GIFTI mesh\n"
-            "files.  Only GIFTI files that contain both a surface mesh and\n"
-            "texture (SHAPE) data arrays are accepted.\n\n"
-            "Options:\n"
-            "  -std <file>         Write standard deviation of values.\n"
-            "  -zscore <file.csv>  Write filenames and z-scores as CSV.\n"
-            "  -zscore-txt <file>  Write z-scores as plain text.\n"
-            "  -v                  Verbose output.\n\n"
-            "  %s -help\n\n",
-            argv[0], argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        fprintf(stderr,
-            "\nUsage: %s [options] in1.gii ... inN.gii out.gii\n\n"
-            "Average values/textures (and meshes) from resampled GIFTI mesh\n"
-            "files.  Only GIFTI files that contain both a surface mesh and\n"
-            "texture (SHAPE) data arrays are accepted.\n\n"
-            "Options:\n"
-            "  -std <file>         Write standard deviation of values.\n"
-            "  -zscore <file.csv>  Write filenames and z-scores as CSV.\n"
-            "  -zscore-txt <file>  Write z-scores as plain text.\n"
-            "  -v                  Verbose output.\n\n"
-            "  %s -help\n\n",
-            argv[0], argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    /* ---- parse arguments: at least one input and the output ---- */
+    cat_parse_args(&argc, argv, &usage, 2, -1);
 
     nfiles  = argc - 2;
     infiles = &argv[1];

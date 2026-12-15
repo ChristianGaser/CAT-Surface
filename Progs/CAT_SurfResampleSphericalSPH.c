@@ -27,23 +27,19 @@ ArgvInfo argTable[] = {
   "Bandwidth of coefficients for spherical harmonic expansion." },
   { "-lim", ARGV_INT, (char *) 1, 
   (char *) &bandwidth_limited,
-  "Limit bandwidth of spherical harmonic expansion." },
+  "Limit bandwidth of spherical harmonic expansion; 0 means no limitation." },
   { "-n", ARGV_INT, (char *) 1, 
   (char *) &n_triangles,
   "Number of triangles for sampled surface." },
   { NULL, ARGV_END, NULL, NULL, NULL }
 };
 
-void
-usage(char *executable)
-{
-    static char *usage_str = "\n\
-Usage: %s surface_file sphere_file output_surface_file\n\
-Use spherical harmonic coefficients to create an equally sampled surface.\n\
-\n\n";
+static const char synopsis[] = "[options] surface_file sphere_file output_surface_file";
 
-     fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+Use spherical harmonic coefficients to create an equally sampled surface.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 int
 main(int argc, char *argv[])
@@ -60,29 +56,12 @@ main(int argc, char *argv[])
     object_struct    **objects, *objects_output;
 
     /* Call ParseArgv */
-    if (ParseArgv(&argc, argv, argTable, 0) || argc != 4) {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    cat_parse_args(&argc, argv, &usage, 3, 3);
 
     initialize_argument_processing(argc, argv);
-
-    if (!get_string_argument(NULL, &surface_file) ||
-      !get_string_argument(NULL, &sphere_file) ||
-      !get_string_argument(NULL, &output_surface_file)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    get_string_argument(NULL, &surface_file);
+    get_string_argument(NULL, &sphere_file);
+    get_string_argument(NULL, &output_surface_file);
    
     if (input_graphics_any_format(surface_file, &format,
                     &n_objects, &objects) != OK)

@@ -22,8 +22,6 @@ char *datatype   = NULL;
 int   rescale    = 0;
 int   verbose    = 0;
 
-extern int ParseArgv(int *argcPtr, char **argv, ArgvInfo *argTable, int flags);
-
 static ArgvInfo argTable[] = {
     {"-expression", ARGV_STRING, (char *) 1, (char *) &expression,
          "Formula to evaluate at every voxel (required)."},
@@ -70,66 +68,58 @@ datatype_from_name(const char *name)
     return -1;
 }
 
-static void usage(char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s -expression \"<formula>\" [options] <in1.nii> [<in2.nii> ...] <out.nii>\n\
+static const char synopsis[] = "-expression \"<formula>\" [options] <in1.nii> [<in2.nii> ...] <out.nii>";
+
+static const char description[] = "\
+Voxel-wise image calculator, in the spirit of SPM's spm_imcalc.  The\n\
+formula is evaluated once per voxel over the input images, which must all\n\
+share a grid, and the result is written to <out.nii>.\n\
 \n\
-    Voxel-wise image calculator, in the spirit of SPM's spm_imcalc.  The\n\
-    formula is evaluated once per voxel over the input images, which must all\n\
-    share a grid, and the result is written to <out.nii>.\n\
+The inputs are addressed as i1, i2, ... in the order given on the command\n\
+line.  A 4D file counts as one input per volume: its volumes take the\n\
+next numbers in turn, so with a single 4D file i3 is its third volume,\n\
+and 3D and 4D files may be mixed.  The result is always one 3D image.\n\
+Numeric literals and the constants pi, inf and nan are available,\n\
+as are the operators\n\
 \n\
-    The inputs are addressed as i1, i2, ... in the order given on the command\n\
-    line.  A 4D file counts as one input per volume: its volumes take the\n\
-    next numbers in turn, so with a single 4D file i3 is its third volume,\n\
-    and 3D and 4D files may be mixed.  The result is always one 3D image.\n\
-    Numeric literals and the constants pi, inf and nan are available,\n\
-    as are the operators\n\
+    + - * / ^        arithmetic ('^' is right associative)\n\
+    < <= > >= == ~=  comparison, yielding 1.0 or 0.0\n\
+    & |  ! ~         logical and, or, not\n\
 \n\
-        + - * / ^        arithmetic ('^' is right associative)\n\
-        < <= > >= == ~=  comparison, yielding 1.0 or 0.0\n\
-        & |  ! ~         logical and, or, not\n\
-\n\
-    and the element-wise functions abs, sqrt, exp, log, log2, log10, sin,\n\
-    cos, tan, asin, acos, atan, floor, ceil, round, sign, isnan, isinf,\n\
-    isfinite, min, max, pow, atan2 and mod.  Because everything here is\n\
-    element-wise already, the MATLAB spellings .* ./ .^ are accepted as\n\
-    synonyms of * / ^, so an expression can be pasted over from spm_imcalc\n\
-    unchanged.  Comparisons returning 1.0 or 0.0 make \"(i1>0.5).*i2\" the\n\
-    idiomatic way to mask one image with another.\n\
+and the element-wise functions abs, sqrt, exp, log, log2, log10, sin,\n\
+cos, tan, asin, acos, atan, floor, ceil, round, sign, isnan, isinf,\n\
+isfinite, min, max, pow, atan2 and mod.  Because everything here is\n\
+element-wise already, the MATLAB spellings .* ./ .^ are accepted as\n\
+synonyms of * / ^, so an expression can be pasted over from spm_imcalc\n\
+unchanged.  Comparisons returning 1.0 or 0.0 make \"(i1>0.5).*i2\" the\n\
+idiomatic way to mask one image with another.\n\
 \n\
 Matrix mode:\n\
 \n\
-    The variable X stands for the whole vector of input values at the current\n\
-    voxel, over all files and all volumes of 4D files, which is what makes a\n\
-    formula independent of how many images are passed.  Three reductions\n\
-    consume it:\n\
+The variable X stands for the whole vector of input values at the current\n\
+voxel, over all files and all volumes of 4D files, which is what makes a\n\
+formula independent of how many images are passed.  Three reductions\n\
+consume it:\n\
 \n\
-        mean(X)     mean across images\n\
-        median(X)   median across images\n\
-        std(X)      sample standard deviation across images (normalised n-1)\n\
+    mean(X)     mean across images\n\
+    median(X)   median across images\n\
+    std(X)      sample standard deviation across images (normalised n-1)\n\
 \n\
-    X is an ordinary value, not a token that only these three accept, so a\n\
-    reduction may take a computed argument: std(X-i1) is the spread about the\n\
-    first scan, and mean(X>0.5) is the fraction of scans above a threshold.\n\
+X is an ordinary value, not a token that only these three accept, so a\n\
+reduction may take a computed argument: std(X-i1) is the spread about the\n\
+first scan, and mean(X>0.5) is the fraction of scans above a threshold.\n\
 \n\
-    The reductions skip non-finite values rather than propagating them, as\n\
-    get_mean_double() and get_std_double() do elsewhere in the library, so a\n\
-    NaN arising inside the formula -- from log() of a negative, or 0/0 --\n\
-    drops out of the reduction instead of blanking the result.  Note that the\n\
-    NIfTI reader replaces every non-finite value in an input file with zero\n\
-    before it gets here, so a NaN stored in a file arrives as a zero and is\n\
-    counted as one.  A voxel at which nothing finite remains yields NaN, as\n\
-    does std() of fewer than two finite values.\n\
+The reductions skip non-finite values rather than propagating them, as\n\
+get_mean_double() and get_std_double() do elsewhere in the library, so a\n\
+NaN arising inside the formula -- from log() of a negative, or 0/0 --\n\
+drops out of the reduction instead of blanking the result.  Note that the\n\
+NIfTI reader replaces every non-finite value in an input file with zero\n\
+before it gets here, so a NaN stored in a file arrives as a zero and is\n\
+counted as one.  A voxel at which nothing finite remains yields NaN, as\n\
+does std() of fewer than two finite values.\n\
 \n\
-    All inputs are held in memory as doubles, so a long file list or a long\n\
-    4D series costs 8 bytes per voxel per volume.\n\
-\n\
-Options:\n\
-    -expression <str>  Formula to evaluate (required).\n\
-    -dt <str>          Output data type (default: float32).\n\
-    -rescale           Scale an integer result to fill the type's range.\n\
-    -v                 Be verbose.\n\
+All inputs are held in memory as doubles, so a long file list or a long\n\
+4D series costs 8 bytes per voxel per volume.\n\
 \n\
 Examples:\n\
     %s -expression \"i1 - i2\" scan1.nii scan2.nii difference.nii\n\
@@ -139,11 +129,9 @@ Examples:\n\
     %s -expression \"std(X)\" sub*.nii sd.nii\n\
     %s -expression \"median(X)\" zmaps4d.nii median.nii\n\
     %s -expression \"mean(abs(X)>1.96)\" zmaps4d.nii share_extreme.nii\n\
-    %s -expression \"mean(X)>0.5\" -dt uint8 sub*.nii majority_mask.nii\n\n";
+    %s -expression \"mean(X)>0.5\" -dt uint8 sub*.nii majority_mask.nii\n";
 
-    fprintf(stderr, usage_str, executable, executable, executable, executable,
-            executable, executable, executable, executable, executable);
-}
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 /* Main program */
 int
@@ -156,31 +144,17 @@ main(int argc, char *argv[])
     CAT_VolAverageResult scan;
     CAT_CalcExpr *expr = NULL;
 
-    if (ParseArgv(&argc, argv, argTable, 0) || (argc < 3) ||
-        (expression == NULL)) {
-        usage(argv[0]);
-        (void) fprintf(stderr, "     %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        (void) fprintf(stderr, "     %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    cat_parse_args(&argc, argv, &usage, 2, -1);
+    if (expression == NULL)
+        cat_usage_error(argv[0], &usage, "-expression is required");
 
     n_files = argc - 2;
     infiles = &argv[1];
     outfile = argv[argc - 1];
 
     dt = (datatype != NULL) ? datatype_from_name(datatype) : DT_FLOAT32;
-    if (dt < 0) {
-        fprintf(stderr, "Unknown data type '%s'.\n", datatype);
-        exit(EXIT_FAILURE);
-    }
+    if (dt < 0)
+        cat_usage_error(argv[0], &usage, "unknown data type '%s'", datatype);
 
     /* The headers only: every volume is one input, so a 4D file contributes
        one per volume, and the formula has to be checked against that number.

@@ -56,35 +56,38 @@ static ArgvInfo argTable[] = {
      "changed."},
     {NULL, ARGV_END, NULL, NULL, NULL}};
 
-void
-usage(char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s [-relax] [-keep-folds] surface_file output_surface_file [stop_at] [verbose]\n\n\
-   Maps a surface to a sphere using the caret inflating approach.\n\n\
-   The inflating can be limited using stop_at (default 5), where\n\
-     1  - Low smooth\n\
-     2  - Inflating\n\
-     3  - Very inflating\n\
-     4  - High smoothing\n\
-     5  - Ellipsoid\n\n\
-     >5 - Additional areal smoothing to obtain more equally sized meshes\n\
-      1000 iterations are used for each stop_at value > 5, thus \n\
-      stop_at of 6 means 1000 iterations, stop_at of 7 means 2000 iterations, etc.\n\
-      The recommended stop_at value is 10 that corresponds to 5000 iterations.\n\n\
-   -relax reduces the metric distortion of the sphere afterwards (see -help).\n\
-   Folded triangles of the sphere are removed at the end unless -keep-folds\n\
-   is given.\n\n\
-   For stop_at 5 or more the result is checked: it must cover the sphere\n\
-   exactly once, seen from its vertex centroid, with at most 5%% of its\n\
-   triangles flipped. An inflation that folded the surface back onto itself\n\
-   fails that test, as on a hemisphere whose centroid lies in a large lesion\n\
-   cavity; the sphere is then made again by flowing the surface to a sphere,\n\
-   which takes 10-30 s longer. If that fails as well, nothing is written and\n\
-   the exit status is 1.\n";
+static const char synopsis[] =
+    "[-relax] [-keep-folds] surface_file output_surface_file [stop_at] [verbose]";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+Maps a surface to a sphere using the caret inflating approach.\n\
+\n\
+The inflating can be limited using stop_at (default 5), where\n\
+  1  - Low smooth\n\
+  2  - Inflating\n\
+  3  - Very inflating\n\
+  4  - High smoothing\n\
+  5  - Ellipsoid\n\
+\n\
+  >5 - Additional areal smoothing to obtain more equally sized meshes\n\
+   1000 iterations are used for each stop_at value > 5, thus\n\
+   stop_at of 6 means 1000 iterations, stop_at of 7 means 2000 iterations,\n\
+   etc. The recommended stop_at value is 10 that corresponds to 5000\n\
+   iterations.\n\
+\n\
+-relax reduces the metric distortion of the sphere afterwards.\n\
+Folded triangles of the sphere are removed at the end unless -keep-folds\n\
+is given.\n\
+\n\
+For stop_at 5 or more the result is checked: it must cover the sphere\n\
+exactly once, seen from its vertex centroid, with at most 5%% of its\n\
+triangles flipped. An inflation that folded the surface back onto itself\n\
+fails that test, as on a hemisphere whose centroid lies in a large lesion\n\
+cavity; the sphere is then made again by flowing the surface to a sphere,\n\
+which takes 10-30 s longer. If that fails as well, nothing is written and\n\
+the exit status is 1.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 int
 main(int argc, char *argv[])
@@ -95,35 +98,19 @@ main(int argc, char *argv[])
     object_struct **object_list;
     polygons_struct *polygons, original;
 
-    if (ParseArgv(&argc, argv, argTable, 0))
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    cat_parse_args(&argc, argv, &usage, 2, -1);
 
     initialize_argument_processing(argc, argv);
-    if (!get_string_argument(NULL, &input_file) ||
-      !get_string_argument(NULL, &output_surface_file)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    get_string_argument(NULL, &input_file);
+    get_string_argument(NULL, &output_surface_file);
 
-    get_int_argument(5, &stop_at);
-    get_int_argument(0, &verbose);
+    if (!get_int_argument(5, &stop_at) && argc > 3)
+        cat_usage_error(argv[0], &usage, "stop_at must be an integer, not \"%s\"", argv[3]);
+    if (!get_int_argument(0, &verbose) && argc > 4)
+        cat_usage_error(argv[0], &usage, "verbose must be an integer, not \"%s\"", argv[4]);
 
     if (relax && stop_at < 5)
-    {
-        fprintf(stderr, "-relax needs a sphere: stop_at must be 5 or more.\n");
-        exit(EXIT_FAILURE);
-    }
+        cat_usage_error(argv[0], &usage, "-relax needs a sphere: stop_at must be 5 or more");
 
     if (input_graphics_any_format(input_file, &format, &n_objects,
                     &object_list) != OK || n_objects != 1 ||

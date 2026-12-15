@@ -39,11 +39,12 @@ static ArgvInfo argTable[] = {
     in sulci, and prevent cutting gyri by using a lower isovalue in gyri."},
 
   {"-strength-gyrimask", ARGV_FLOAT, (char *) TRUE, (char *) &strength_gyri_mask,
-    "Define the strength of isovalue correction using the smooth.\n\
+    "Define the strength of isovalue correction using the smooth\n\
      gyri/sulci mask from the label map."},
 
   {"-strength-sulci", ARGV_FLOAT, (char *) TRUE, (char *) &strength_sulci,
-    "Strength of the buried-sulcus correction on the PPM (default 0 = off).\n\
+    "Strength of the buried-sulcus correction on the PPM; a negative value\n\
+     keeps the library default of 0 (off).\n\
      Raising it enables the correction; the remaining -sulci-* options are the\n\
      values tuned on real data and take effect only once this is set.\n\
      A buried sulcus is a valley in the PPM whose floor never drops below the\n\
@@ -62,20 +63,19 @@ static ArgvInfo argTable[] = {
      never satisfy, so it cannot cut a gyrus."},
 
   {"-sulci-sheet-strength", ARGV_FLOAT, (char *) TRUE, (char *) &sulci_sheet_strength,
-    "Gain on the sheetness response used by -strength-sulci (library default 1).\n\
-     The automatic noise scale of the sheetness filter is half the largest\n\
-     Hessian norm in the volume, which on real data is set by the cortical\n\
-     ribbon itself. A thin sulcal valley is far weaker than that, so the raw\n\
-     response typically sits an order of magnitude below the library\n\
-     threshold (0.3) and -strength-sulci does nothing at all at a gain of 1. This is the same\n\
-     reason the sheetness gain exists at all, and the value\n\
-     does NOT carry over: that one is measured on the intensity image, this\n\
-     one on the PPM. Run with -verbose -- it reports the p99 and maximum of\n\
-     the response next to the threshold, and warns when the gain is too low."},
+    "Gain on the sheetness response used by -strength-sulci; a negative value\n\
+     keeps the library default of 1.\n\
+     The response is normalized to a 99.9th percentile of 1, so the\n\
+     thresholds do not depend on the data and the gain is only a deliberate\n\
+     relative adjustment, not a calibration. A gain tuned for the sheetness\n\
+     of an intensity image does NOT carry over: this one is measured on the\n\
+     PPM. Run with -verbose -- it reports the p99 and maximum of the response\n\
+     next to the threshold, and warns when p99 is below it."},
 
   {"-sulci-sigma-factor", ARGV_FLOAT, (char *) TRUE, (char *) &sulci_sigma_factor,
     "Largest sheetness scale as a multiple of the median cortical thickness\n\
-     (library default 0.75; 0 or less keeps -sulci-sigma-max as given). The structure\n\
+     (a negative value keeps the library default of 0.75 unless\n\
+     -sulci-sigma-max is given; 0 keeps -sulci-sigma-max as given). The structure\n\
      the filter has to find is a valley whose width is set by how far apart the\n\
      two banks stand, so the scale belongs at a multiple of this brain's\n\
      thickness rather than at a fixed millimetre value. The thickness is read\n\
@@ -85,10 +85,12 @@ static ArgvInfo argTable[] = {
      Run with -verbose to see the thickness measured and the scale derived."},
 
   {"-sulci-sigma-min", ARGV_FLOAT, (char *) TRUE, (char *) &sulci_sigma_min,
-    "Smallest sheetness scale in mm (library default 0.3)."},
+    "Smallest sheetness scale in mm; a negative value keeps the library\n\
+     default of 0.3."},
 
   {"-sulci-sigma-max", ARGV_FLOAT, (char *) TRUE, (char *) &sulci_sigma_max,
-    "Largest sheetness scale in mm. Overrides -sulci-sigma-factor when set.\n\
+    "Largest sheetness scale in mm; a negative value leaves it to\n\
+     -sulci-sigma-factor. Overrides -sulci-sigma-factor when set.\n\
      This is the main lever on what gets found: a sulcus wider than the largest\n\
      scale is not seen as a sheet at all. Raise it if glued sulci persist; the\n\
      wider response then spreads over more voxels, which the skeletonization of\n\
@@ -96,11 +98,12 @@ static ArgvInfo argTable[] = {
      onto the midline."},
 
   {"-sulci-scales", ARGV_INT, (char *) TRUE, (char *) &sulci_scales,
-    "Number of log-spaced sheetness scales (library default 3)."},
+    "Number of log-spaced sheetness scales; a value below 1 keeps the library\n\
+     default of 3."},
   
   {"-topo-sheet", ARGV_FLOAT, (char *) TRUE, (char *) &topo_sheet,
      "Dark-sheet response a defect must run along before it is cut instead of\n\
-     filled (default 0.3; 0 disables). A defect is resolved by filling it\n\
+     filled (0 disables). A defect is resolved by filling it\n\
      whenever that is possible, because cutting one that sits in a gyral blade\n\
      severs the blade. That is wrong only where the two banks of a sulcus nearly\n\
      touch, and filling closes the sulcus into a bridge. Such a defect is cut in\n\
@@ -124,12 +127,13 @@ static ArgvInfo argTable[] = {
 
   {"-iter-laplacian", ARGV_INT, (char *) TRUE, (char *) &iter_laplacian,
     "Set number of iterations for Laplacian surface smoothing. This aids\n\
-     in removing noise from the mesh"},
+     in removing noise from the mesh."},
   
   {"-dist-morph", ARGV_FLOAT, (char *) TRUE, (char *) &dist_morph,
     "Apply initial morphological opening or closing step. Closing is used\n\
      by a value around 1.0 and opening by negative values around -1.0.\n\
-     The default automatically estimates the optimal value"},
+     The default (the largest float) automatically estimates the optimal\n\
+     value."},
   
   {"-median-filter", ARGV_INT, (char *) TRUE, (char *) &n_median_filter,
     "Specify the number of iterations to apply a median filter to areas\n\
@@ -153,17 +157,13 @@ static ArgvInfo argTable[] = {
 };
 
 
-private void
-usage(
-    char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s [options] <input.nii> <output_surface_file> [<change_map.nii>]\n\
-\n\
+static const char synopsis[] = "[options] <input.nii> <output_surface_file> [<change_map.nii>]";
+
+static const char description[] = "\
     This method generates a mesh with an Euler number of 2 (genus 0) from the\n\
     thresholded volume. The process involves:\n\
     \n\
-    1. **Preprocessing with Smoothing Filter:**\n\
+    1. Preprocessing with a smoothing filter:\n\
        - Apply a smoothing filter to the input image to remove outliers.\n\
        - Use a weighted average of the original and smoothed images to\n\
          preserve gyri and sulci.\n\
@@ -172,29 +172,28 @@ Usage: %s [options] <input.nii> <output_surface_file> [<change_map.nii>]\n\
          with large gradient), with intermediate values scaled linearly.\n\
        - Weighting effect is enhanced by squaring the value.\n\
     \n\
-    2. **Preprocessing with Median Filter:**\n\
+    2. Preprocessing with a median filter:\n\
        - Apply an iterative median filter to remove noise.\n\
     \n\
-    3. **Optionally Use of smooth mask of gyri and sulci:**\n\
-        - This prevents sulcal closure by using a higher isovalue in sulci,\n\
-          and prevent cutting gyri by using a lower isovalue in gyri\n\
-          An optional label maps must be defined to use this approach.\n\
+    3. Optional smooth mask of gyri and sulci:\n\
+       - This prevents sulcal closure by using a higher isovalue in sulci,\n\
+         and prevents cutting gyri by using a lower isovalue in gyri.\n\
+         It needs the label map of -label.\n\
     \n\
-    4. **Morphological Opening:**\n\
+    4. Morphological opening:\n\
        - Apply additional morphological opening or closing, defined by\n\
-         `-dist-morph`, to minimize changes due to topology correction.\n\
+         -dist-morph, to minimize changes due to topology correction.\n\
        - Closing is used for positive values (e.g. 1.0) and opening\n\
          for negative values. The default is to automatically estimate\n\
          the optimal value to minimize issues due to topology correction.\n\
     \n\
-    5. **Extraction of the Largest Component:**\n\
+    5. Extraction of the largest component:\n\
        - Extract the largest component for further processing.\n\
     \n\
-    6. **Mesh Smoothing:**\n\
-       - Smooth the extracted mesh with a Laplacian filter.\n\n";
+    6. Mesh smoothing:\n\
+       - Smooth the extracted mesh with a Laplacian filter.\n";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 int main(int argc, char *argv[]) {
     float *input_float, *label;
@@ -203,28 +202,11 @@ int main(int argc, char *argv[]) {
     object_struct *object;
 
     /* get the arguments from the command line */
-    if (ParseArgv(&argc, argv, argTable, 0)) {
-        usage(argv[0]);
-        fprintf(stderr, "     %s -help\n\n", argv[0]);
-        return EXIT_FAILURE;
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        fprintf(stderr, "     %s -help\n\n", argv[0]);
-        return EXIT_FAILURE;
-    }
+    cat_parse_args(&argc, argv, &usage, 2, -1);
 
     initialize_argument_processing(argc, argv);
-
-    if (!get_string_argument(NULL, &input_filename) || !get_string_argument(NULL, &output_filename)) {
-        usage(argv[0]);
-        fprintf(stderr, "Usage: CAT_VolMarchingCubes input.nii output_surface_file [options] [change_map.nii]\n");
-        return EXIT_FAILURE;
-    }
+    get_string_argument(NULL, &input_filename);
+    get_string_argument(NULL, &output_filename);
 
     /* Read input volume */
     nifti_image *nii_ptr = read_nifti_float(input_filename, &input_float, 0);

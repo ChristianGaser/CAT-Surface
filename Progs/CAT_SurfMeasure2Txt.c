@@ -13,14 +13,13 @@
 #include "CAT_SafeAlloc.h"
 #include "CAT_ArgvCheck.h"
 
-void
-usage(char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s  freesurfer_curv_file output_txt_file\n\n";
+static const char synopsis[] = "freesurfer_curv_file output_txt_file";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+Writes the values of a FreeSurfer curvature file to a text file, one value\n\
+per line.\n";
+
+static const CAT_Usage usage = { synopsis, description, NULL };
 
 int
 main(int argc, char *argv[])
@@ -31,20 +30,11 @@ main(int argc, char *argv[])
     int          n_values, i;
     double           *values;
 
-    initialize_argument_processing(argc, argv);
+    cat_parse_args(&argc, argv, &usage, 2, -1);
 
-    /* an argument that looks like an option is a typo: the tool takes
-       only positional arguments, so it would be read as a file name */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-    if (!get_string_argument(NULL, &input_file) ||
-      !get_string_argument(NULL, &output_surface_file)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    initialize_argument_processing(argc, argv);
+    get_string_argument(NULL, &input_file);
+    get_string_argument(NULL, &output_surface_file);
 
     if (input_freesurfer_curv( input_file, &n_values, &values) != OK) {
         printf("Error while reading %s.\n", input_file);

@@ -13,16 +13,13 @@
 #include "CAT_SurfaceIO.h"
 #include "CAT_ArgvCheck.h"
 
-void
-usage(char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s  surface_file sphere_file output_surface_file n_triangles [input_values_file output_values_file]\n\
-Resamples a spherical inflated surface to a sphere.\n\
-\n\n";
+static const char synopsis[] = "surface_file sphere_file output_surface_file [n_triangles [input_values_file output_values_file]]";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "Resamples a spherical inflated surface to a sphere with n_triangles\n\
+triangles (default 81920). If given, input_values_file is resampled the same\n\
+way and written to output_values_file.\n";
+
+static const CAT_Usage usage = { synopsis, description, NULL };
 
 int
 main(int argc, char *argv[])
@@ -46,23 +43,16 @@ main(int argc, char *argv[])
     double       weights[MAX_POINTS_PER_POLYGON];
     double       sphereRadius, r, bounds[6];
 
+    cat_parse_args(&argc, argv, &usage, 3, -1);
+
     initialize_argument_processing(argc, argv);
+    get_string_argument(NULL, &surface_file);
+    get_string_argument(NULL, &sphere_file);
+    get_string_argument(NULL, &output_surface_file);
 
-    /* an argument that looks like an option is a typo: the tool takes
-       only positional arguments, so it would be read as a file name */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-    if (!get_string_argument(NULL, &surface_file) ||
-      !get_string_argument(NULL, &sphere_file) ||
-      !get_string_argument(NULL, &output_surface_file)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    get_int_argument(81920, &n_triangles);
+    /* n_triangles is 81920 when it is left out */
+    if (!get_int_argument(81920, &n_triangles) && argc > 4)
+        cat_usage_error(argv[0], &usage, "n_triangles must be an integer, not \"%s\"", argv[4]);
 
     /*
      * Check tetrahedral topology. Best areal distribution of triangles

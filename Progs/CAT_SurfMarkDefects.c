@@ -24,7 +24,7 @@ int get_size = 0;
 int output_binary = 0;
 
 /* the argument table */
-ArgvInfo argTable[] = {
+static ArgvInfo argTable[] = {
   { "-patch", ARGV_CONSTANT, (char *) TRUE, (char *) &dump_patch,
   "Dump defect patches." },
   {"-size", ARGV_CONSTANT, (char *) TRUE, (char *) &get_size,
@@ -35,15 +35,13 @@ ArgvInfo argTable[] = {
 };
 
 
-void
-usage(char *executable)
-{
-    char *usage_str =
-"\nUsage: %s [options] surface_file sphere_file output_values_file\n\n\
-  Locate and mark topological errors using a spherical mapping.  Output is a text file.\n\n";
+static const char synopsis[] = "[options] surface_file sphere_file output_values_file";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+Locate and mark topological errors using a spherical mapping.  Output is a\n\
+text file.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 
 int
@@ -58,29 +56,12 @@ main(int argc, char *argv[])
     object_struct    **objects, **sphere_objects, **patch_objects;
     char         str[80];
 
-    if (ParseArgv(&argc, argv, argTable, 0) || argc != 4) {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    cat_parse_args(&argc, argv, &usage, 3, 3);
 
     initialize_argument_processing(argc, argv);
-
-    if (!get_string_argument(NULL, &surface_file) ||
-      !get_string_argument(NULL, &sphere_file) ||
-      !get_string_argument(NULL, &out_file)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    get_string_argument(NULL, &surface_file);
+    get_string_argument(NULL, &sphere_file);
+    get_string_argument(NULL, &out_file);
    
     if (input_graphics_any_format(surface_file, &format,
                     &n_objects, &objects) != OK)

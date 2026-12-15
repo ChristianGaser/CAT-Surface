@@ -60,7 +60,7 @@ static ArgvInfo argTable[] = {
          
     {"-mrf", ARGV_FLOAT, (char *) 1, (char *) &weight_MRF,
          "Determines the weight of the Markov Random Field (MRF) prior, a value\n\
-         between 0 and 1 (default: 0, i.e. no MRF prior at all)."},
+         between 0 and 1; 0 means no MRF prior at all."},
          
     {"-mrf-class-weights", ARGV_STRING, (char *) 1, (char *) &mrf_class_weights_str,
         "Comma-separated class weights. For pve=0 use 3 values (CSF,GM,WM).\n\
@@ -78,23 +78,22 @@ static ArgvInfo argTable[] = {
          "Specifies h as a smoothing parameter controlling the decay of the exponential function."},
 
     {"-sigma-ornlm", ARGV_FLOAT, (char *) 1, (char *) &sigma_ornlm,
-         "Specifies sigma for Rician noise correction (default: equal to h)."},
+         "Specifies sigma for Rician noise correction; a negative value means\n\
+         sigma equal to h."},
          
     {"-pve", ARGV_INT, (char *) 1, (char *) &pve,
-         "Option to use Partial Volume Estimation with 5 classes (1) or not (0).\n\
-         Default setting is 1."},
+         "Option to use Partial Volume Estimation with 5 classes (1) or not (0)."},
          
     {"-cleanup", ARGV_INT, (char *) 1, (char *) &cleanup,
          "Option to additionally clean-up segmentations by removing remaining non-brain parts\n\
-         such as meninges with medium (1) or strong clean-up (2).\n\
-         Default setting is 2."},
+         such as meninges with medium (1) or strong clean-up (2)."},
          
     {"-write-seg", ARGV_INT, (char *) 3, (char *) &write_seg,
          "Option to write segmentation results as separate images. Requires three integers\n\
          indicating whether to save each tissue class (CSF/GM/WM) with '1' for yes."},
          
     {"-use-median", ARGV_CONSTANT, (char *) 1, (char *) &use_median,
-         "Use local mean for estimating peaks instead of median."},
+         "Use the local median instead of the mean for estimating peaks."},
 
     {"-multistep", ARGV_CONSTANT, (char *) 1, (char *) &use_multistep,
         "Enable two-step sub schedule, where in the 1st step sub starts with a 4 times \n\
@@ -119,36 +118,28 @@ static ArgvInfo argTable[] = {
 };
 
 
-private void
-usage(
-    char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s [options] -label <label.nii> <in.nii> [<out.nii>]\n\
+static const char synopsis[] = "[options] -label <label.nii> <in.nii> [<out.nii>]";
+
+static const char description[] = "\
+Adaptive maximum a posteriori (AMAP) tissue classification of a brain MRI\n\
+into CSF, grey matter and white matter, with optional partial volume\n\
+estimation.  -label supplies the initial segmentation the classifier starts\n\
+from; <in.nii> is the intensity image.\n\
 \n\
-    Adaptive maximum a posteriori (AMAP) tissue classification of a brain MRI\n\
-    into CSF, grey matter and white matter, with optional partial volume\n\
-    estimation.  -label supplies the initial segmentation the classifier starts\n\
-    from; <in.nii> is the intensity image.\n\
+The pipeline is: optional ORNLM denoising, optional bias/LAS correction,\n\
+the AMAP EM loop with an optional MRF prior refined by ICM, then the 5-class\n\
+partial volume estimate and a final cleanup.\n\
 \n\
-    The pipeline is: optional ORNLM denoising, optional bias/LAS correction,\n\
-    the AMAP EM loop with an optional MRF prior refined by ICM, then the 5-class\n\
-    partial volume estimate and a final cleanup.\n\
-\n\
-    -mrf sets the strength of the MRF prior.  The prior is isotropic, which\n\
-    means it penalizes boundary area and therefore removes thin structures\n\
-    whichever side of the label boundary they lie on -- the same prior that\n\
-    closes a glued sulcus also closes a cerebellar fissure.\n\
-\n\
-    Every option is listed with its default under 'Command-specific options'\n\
-    above.\n\
+-mrf sets the strength of the MRF prior.  The prior is isotropic, which\n\
+means it penalizes boundary area and therefore removes thin structures\n\
+whichever side of the label boundary they lie on -- the same prior that\n\
+closes a glued sulcus also closes a cerebellar fissure.\n\
 \n\
 Examples:\n\
     %s -label p0.nii t1.nii\n\
-    %s -mrf 0.3 -label p0.nii t1.nii seg.nii\n\n";
+    %s -mrf 0.3 -label p0.nii t1.nii seg.nii\n";
 
-    fprintf(stderr, usage_str, executable, executable, executable);
-}
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 int
 main(int argc, char *argv[])
@@ -165,28 +156,13 @@ main(int argc, char *argv[])
     char *label_arr[] = {"CSF", "GM", "WM"};
 
     /* Get arguments */
-    if (ParseArgv(&argc, argv, argTable, 0) || (argc < 2)) {
-        usage(argv[0]);
-        fprintf(stderr, "     %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    cat_parse_args(&argc, argv, &usage, 1, -1);
+    if (!label_filename)
+        cat_usage_error(argv[0], &usage, "-label is required");
 
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        fprintf(stderr, "     %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-    
     initialize_argument_processing(argc, argv);
 
-    if (!get_string_argument(NULL, &input_filename)) {
-        usage(argv[0]);
-        fprintf(stderr, "     %s -help\n\n", argv[0]);
-        return(1);
-    }
+    get_string_argument(NULL, &input_filename);
 
     /* if not defined use original name as basename for output */
     if (!get_string_argument(NULL, &output_filename))
@@ -222,11 +198,6 @@ main(int argc, char *argv[])
     }
 
     /* read label and check for same size */
-    if (!label_filename) {
-        fprintf(stderr,"Label image has to be defined\n");
-        exit(EXIT_FAILURE);
-    }
-            
     unsigned char *label = (unsigned char *)malloc(sizeof(unsigned char)*src_ptr->nvox);
     unsigned char *prob  = (unsigned char *)malloc(sizeof(unsigned char)*src_ptr->nvox*n_classes);
     float *biasfield = (float *)malloc(sizeof(float)*src_ptr->nvox);

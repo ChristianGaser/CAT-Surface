@@ -30,9 +30,10 @@ static int verbose = 0;
 /* Command-line argument table (CAT style) */
 static ArgvInfo argTable[] = {
     {"-ratio", ARGV_FLOAT, (char *) TRUE, (char *) &ratio,
-        "Target triangle ratio in (0,1], e.g., 0.5 keeps ~50% of faces (default 0.5)."},
+        "Target triangle ratio if < 1, e.g., 0.5 keeps ~50% of faces, or target\n\
+        number of triangles if >= 1."},
     {"-aggr", ARGV_FLOAT, (char *) TRUE, (char *) &aggressiveness,
-        "Aggressiveness of simplification (default 7)."},
+        "Aggressiveness of simplification; larger values decimate more strongly."},
     {"-preserve_sharp", ARGV_CONSTANT, (char *) TRUE, (char *) &preserve_sharp,
         "Preserve sharp features (default on)."},
     {"-no_preserve_sharp", ARGV_CONSTANT, (char *) FALSE, (char *) &preserve_sharp,
@@ -42,49 +43,15 @@ static ArgvInfo argTable[] = {
     {NULL, ARGV_END, NULL, NULL, NULL}
 };
 
-/**
- * @brief Print usage for CAT_SurfReduce.
- *
- * Usage:
- *   CAT_SurfReduce [options] <input_surface> <output_surface>
- *
- * Options:
- *   -ratio <float>           Target triangle ratio in (0,1] (default 0.5).
- *   -aggr <float>            Aggressiveness of simplification (default 7.0).
- *   -preserve_sharp          Prevent aggressive collapses across sharp edges (default).
- *   -no_preserve_sharp       Allow collapses across sharp features.
- *   -verbose                 Verbose logging.
- *
- * Notes:
- *   - The absolute target face count is computed as round(ratio * #input_triangles).
- *   - Non-triangle polygons are fan-triangulated internally by reduce_mesh_quadrics().
- *   - Input/output formats are auto-detected by CAT_SurfaceIO.
- */
-static void usage(const char *prog)
-{
-    fprintf(stderr,
-        "\n"
-        "-----------------------------------------------------------------------------\n"
-        " CAT_SurfReduce - Quadric Error Metrics (QEM) Mesh Reduction\n"
-        "-----------------------------------------------------------------------------\n"
-        "\n"
-        "Usage:\n"
-        "  %s [options] <input_surface> <output_surface>\n"
-        "\n"
-        "Options:\n"
-        "  -ratio <float>         Target triangle ratio (if < 1) or target number"
-        "                         of triangles (default 0.5)\n"
-        "  -aggr <float>          Aggressiveness of simplification (default 5.0)\n"
-        "  -preserve_sharp        Preserve sharp features (default ON)\n"
-        "  -no_preserve_sharp     Disable sharp-feature preservation\n"
-        "  -verbose               Verbose output\n"
-        "\n"
-        "Example:\n"
-        "  %s -ratio 0.25 -aggr 8.0 -preserve_sharp input.gii output.gii\n"
-        "\n"
-        "-----------------------------------------------------------------------------\n",
-        prog, prog);
-}
+static const char synopsis[] = "[options] <input_surface> <output_surface>";
+
+static const char description[] = "\
+Quadric Error Metrics (QEM) mesh reduction.\n\
+\n\
+Example:\n\
+  %s -ratio 0.25 -aggr 8.0 -preserve_sharp input.gii output.gii\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 int
 main(int argc, char *argv[])
@@ -97,34 +64,14 @@ main(int argc, char *argv[])
     object_struct **obj_list = NULL;
     polygons_struct *polygons = NULL;
 
+    cat_parse_args(&argc, argv, &usage, 2, -1);
+
     initialize_argument_processing(argc, argv);
+    get_string_argument(NULL, &in_surface);
+    get_string_argument(NULL, &out_surface);
 
-    if (ParseArgv(&argc, argv, argTable, 0)) {
-        usage(argv[0]);
-        fprintf(stderr, "       %s -help\n\n", argv[0]);
-        return EXIT_FAILURE;
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        fprintf(stderr, "       %s -help\n\n", argv[0]);
-        return EXIT_FAILURE;
-    }
-
-    if (!get_string_argument(NULL, &in_surface) ||
-        !get_string_argument(NULL, &out_surface)) {
-        usage(argv[0]);
-        fprintf(stderr, "Usage: %s [options] input_surface output_surface\n", argv[0]);
-        return EXIT_FAILURE;
-    }
-
-    if (ratio <= 0.0) {
-        fprintf(stderr, "Error: -ratio must be a value >0, got %.6f\n", ratio);
-        return EXIT_FAILURE;
-    }
+    if (ratio <= 0.0)
+        cat_usage_error(argv[0], &usage, "-ratio must be a value >0, got %g", ratio);
 
     /* Read input surface (must be a single POLYGONS object) */
     if (input_graphics_any_format(in_surface, &fmt, &n_objects, &obj_list) == ERROR ||

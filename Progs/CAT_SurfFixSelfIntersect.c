@@ -39,26 +39,26 @@ static ArgvInfo argTable[] = {
      "Print progress of the correction."},
     {NULL, ARGV_END, NULL, NULL, NULL}};
 
-static void
-usage(char *executable)
-{
-    char *usage_str =
-        "\nUsage: %s [options] surface_file output_surface_file\n\n\
-    Remove self-intersections from a triangle mesh by locally smoothing the\n\
-    intersecting regions.  Intersecting triangles are detected, grouped into\n\
-    defect regions and then relaxed until they no longer intersect; regions\n\
-    that do not improve are expanded before the next attempt.  With\n\
-    -reference, defects that smoothing cannot resolve are moved part of the\n\
-    way back to the reference surface and repaired again.\n\n\
-    The mesh topology is preserved: the number of vertices and faces and their\n\
-    connectivity are unchanged, so per-vertex data such as thickness stays\n\
-    valid.\n\n\
-    Use CAT_SurfSelfIntersect to only detect and mark self-intersections.\n\n\
-    The corrected surface is always written; the exit code is 1 if any\n\
-    self-intersections remain, which allows to check the result in scripts.\n\n";
+static const char synopsis[] = "[options] surface_file output_surface_file";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+Remove self-intersections from a triangle mesh by locally smoothing the\n\
+intersecting regions.  Intersecting triangles are detected, grouped into\n\
+defect regions and then relaxed until they no longer intersect; regions\n\
+that do not improve are expanded before the next attempt.  With\n\
+-reference, defects that smoothing cannot resolve are moved part of the\n\
+way back to the reference surface and repaired again.\n\
+\n\
+The mesh topology is preserved: the number of vertices and faces and their\n\
+connectivity are unchanged, so per-vertex data such as thickness stays\n\
+valid.\n\
+\n\
+Use CAT_SurfSelfIntersect to only detect and mark self-intersections.\n\
+\n\
+The corrected surface is always written; the exit code is 1 if any\n\
+self-intersections remain, which allows to check the result in scripts.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 int
 main(int argc, char *argv[])
@@ -73,36 +73,15 @@ main(int argc, char *argv[])
     object_struct **ref_objects = NULL;
     polygons_struct *reference = NULL;
 
-    if (ParseArgv(&argc, argv, argTable, 0) || argc != 3)
-    {
-        usage(argv[0]);
-        fprintf(stderr, "     %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        fprintf(stderr, "     %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    cat_parse_args(&argc, argv, &usage, 2, 2);
 
     initialize_argument_processing(argc, argv);
-
-    if (!get_string_argument(NULL, &surface_file) ||
-        !get_string_argument(NULL, &output_file))
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    get_string_argument(NULL, &surface_file);
+    get_string_argument(NULL, &output_file);
 
     if (max_passes < 1 || maxiter < 1)
-    {
-        fprintf(stderr, "Number of passes and iterations must be positive.\n");
-        exit(EXIT_FAILURE);
-    }
+        cat_usage_error(argv[0], &usage,
+                        "number of passes and iterations must be positive");
 
     if (input_graphics_any_format(surface_file, &format, &n_objects,
                                   &objects) != OK)

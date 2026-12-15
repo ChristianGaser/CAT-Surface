@@ -68,19 +68,20 @@ static ArgvInfo argTable[] =
          "Right-hemisphere white-matter surface file."},
 
         {"-lh-label", ARGV_STRING, (char *)1, (char *)&lh_label_file,
-         "Left-hemisphere cortex label (scalar .txt/.mnc/.func.mgh). Vertices"
-         " with value <= 0.5 are excluded from the cost. Default: all vertices."},
+         "Left-hemisphere cortex label, one value per vertex (0/1; scalar"
+         " .txt/.mnc/.func.mgh). Vertices with value <= 0.5 are excluded from"
+         " the cost. Default: all vertices."},
 
         {"-rh-label", ARGV_STRING, (char *)1, (char *)&rh_label_file,
-         "Right-hemisphere cortex label. Default: all vertices."},
+         "Right-hemisphere cortex label, as -lh-label. Default: all vertices."},
 
         {"-lh-thickness", ARGV_STRING, (char *)1, (char *)&lh_thick_file,
-         "Left-hemisphere cortical thickness scalar file (mm).  Used with"
-         " -gm-proj-frac."},
+         "Left-hemisphere cortical thickness, one value per vertex (mm).  Used"
+         " with -gm-proj-frac."},
 
         {"-rh-thickness", ARGV_STRING, (char *)1, (char *)&rh_thick_file,
-         "Right-hemisphere cortical thickness scalar file (mm).  Used with"
-         " -gm-proj-frac."},
+         "Right-hemisphere cortical thickness, one value per vertex (mm).  Used"
+         " with -gm-proj-frac."},
 
         {"-gm-proj-frac", ARGV_FLOAT, (char *)1, (char *)&opts.gm_proj_frac,
          "Fraction of cortical thickness to use as GM sampling offset."
@@ -98,18 +99,20 @@ static ArgvInfo argTable[] =
 
         {"-t2", ARGV_CONSTANT, (char *)1, (char *)&opts.invert_contrast,
          "T2/BOLD contrast (WM darker than GM)."
-         " Default: the direction is found at the registered position."},
+         " Without -t1 or -t2 the direction is found at the registered"
+         " position."},
 
         {"-t1", ARGV_CONSTANT, (char *)0, (char *)&opts.invert_contrast,
          "T1/FLAIR contrast (WM brighter than GM)."
-         " Default: the direction is found at the registered position."},
+         " Without -t1 or -t2 the direction is found at the registered"
+         " position."},
 
         {"-grid-range-mm", ARGV_FLOAT, (char *)1, (char *)&opts.grid_range_mm,
          "Half-width of Stage-1 brute-force translation search (mm)."},
 
         {"-grid-range-rad", ARGV_FLOAT, (char *)1, (char *)&opts.grid_range_rad,
-         "Half-width of a Stage-1 rotation search (radians); the grid searches"
-         " translations only."},
+         "Half-width of a Stage-1 rotation search (radians); unused, the grid"
+         " searches translations only."},
 
         {"-grid-steps", ARGV_INT, (char *)1, (char *)&opts.grid_steps,
          "Number of grid steps per translation DOF in Stage-1 search."},
@@ -126,17 +129,17 @@ static ArgvInfo argTable[] =
          " initialisation stay rigid."},
 
         {"-init-tx", ARGV_FLOAT, (char *)1, (char *)&init_tx,
-         "Initial x-translation (mm). Default: 0"},
+         "Initial x-translation (mm)."},
         {"-init-ty", ARGV_FLOAT, (char *)1, (char *)&init_ty,
-         "Initial y-translation (mm). Default: 0"},
+         "Initial y-translation (mm)."},
         {"-init-tz", ARGV_FLOAT, (char *)1, (char *)&init_tz,
-         "Initial z-translation (mm). Default: 0"},
+         "Initial z-translation (mm)."},
         {"-init-rx", ARGV_FLOAT, (char *)1, (char *)&init_rx,
-         "Initial x-rotation (radians). Default: 0"},
+         "Initial x-rotation (radians)."},
         {"-init-ry", ARGV_FLOAT, (char *)1, (char *)&init_ry,
-         "Initial y-rotation (radians). Default: 0"},
+         "Initial y-rotation (radians)."},
         {"-init-rz", ARGV_FLOAT, (char *)1, (char *)&init_rz,
-         "Initial z-rotation (radians). Default: 0"},
+         "Initial z-rotation (radians)."},
 
         {"-fwhm", ARGV_FLOAT, (char *)1, (char *)&opts.fwhm,
          "Gaussian pre-smoothing FWHM (mm) of both volumes for the volume-based"
@@ -148,7 +151,7 @@ static ArgvInfo argTable[] =
          " FreeSurfer mri_segreg --fwhm behaviour.  0 = off."},
 
         {"-verbose", ARGV_CONSTANT, (char *)1, (char *)&verbose,
-         "Print optimisation progress. Default: off"},
+         "Print optimisation progress."},
 
         {"-output-volume", ARGV_STRING, (char *)1, (char *)&output_volume_file,
          "Output filename for the coregistered volume.  Only the NIfTI sform/qform"
@@ -161,10 +164,13 @@ static ArgvInfo argTable[] =
          " which must be in the space of the surfaces."},
 
         /* ----- robust volume registration (init) options ----- */
+        {NULL, ARGV_HELP, NULL, NULL,
+         "NMI volume registration (initialisation for BBR):"},
+
         {"-ref", ARGV_STRING, (char *)1, (char *)&ref_vol_file,
          "Reference (fixed) volume for NMI-based volume registration initialisation"
          " (e.g. T1w anatomical). When surfaces are provided this initialises BBR;"
-         " without surfaces only volume registration is performed."},
+         " without surfaces only volume registration is performed (no BBR)."},
 
         {"-vol-reg-levels", ARGV_INT, (char *)1, (char *)&opts.vol_reg_levels,
          "Number of Gaussian pyramid levels for volume registration."},
@@ -176,7 +182,7 @@ static ArgvInfo argTable[] =
          "Maximum Powell/IRLS iterations per pyramid level."},
 
         {"-vol-reg-sat", ARGV_FLOAT, (char *)1, (char *)&vol_reg_sat,
-         "Tukey saturation multiplier used only with -vol-reg-rob (default: 4.685)."},
+         "Tukey saturation multiplier used only with -vol-reg-rob."},
 
         {"-vol-reg-rob", ARGV_CONSTANT, (char *)1, (char *)&vol_reg_rob,
          "Use same-modality IRLS/ROB cost instead of NMI for volume registration."
@@ -195,81 +201,33 @@ static ArgvInfo argTable[] =
 /* -----------------------------------------------------------------------
  * Usage
  * ----------------------------------------------------------------------- */
-static void
-usage(const char *exe)
-{
-    CAT_BBRegOpts d;
+static const char synopsis[] = "[options] volume_file output_matrix_file";
 
-    CAT_BBRegOptionsInit(&d);
-    fprintf(stdout,
-            "\nUsage: %s [options] volume_file output_matrix_file\n\n"
-            "  Boundary-Based Registration (BBR) of a NIfTI volume to one or both\n"
-            "  white-matter surfaces.  Surfaces must be in the same RAS coordinate\n"
-            "  space as the volume.  The output is a plain-text 4x4 RAS-to-RAS\n"
-            "  transform matrix (volume -> surface space), rigid or, with -dof 9/12,\n"
-            "  affine.  This is not the convention of flirt -init; -fsl-matrix writes\n"
-            "  that as well.\n\n"
-            "  At least one surface must be supplied via -lh and/or -rh.\n\n"
-            "  Cortex label files (-lh-label / -rh-label) should contain one float\n"
-            "  value per vertex; vertices with value <= 0.5 are excluded from the\n"
-            "  cost (equivalent to FreeSurfer ?h.cortex.label masking).\n\n"
-            "  Thickness files (-lh-thickness / -rh-thickness) enable fractional GM\n"
-            "  projection via -gm-proj-frac: d_gm = frac * thickness[i] per vertex.\n\n"
-            "  The cost is that of Greve & Fischl (2009), which needs the direction\n"
-            "  of the contrast: -t1 (WM brighter than GM) or -t2 (BOLD, WM darker).\n"
-            "  Without either the surface is first registered with a cost for which\n"
-            "  either sign counts, the direction is read there and the registration\n"
-            "  refined with it.  A wrong direction ends several mm off.\n\n"
-            "Options:\n",
-            exe);
-    fprintf(stdout,
-            "  -lh <file>              Left-hemisphere WM surface\n"
-            "  -rh <file>              Right-hemisphere WM surface\n"
-            "  -lh-label <file>        Left cortex label (per-vertex float, 0/1)\n"
-            "  -rh-label <file>        Right cortex label (per-vertex float, 0/1)\n"
-            "  -lh-thickness <file>    Left cortical thickness (mm, per-vertex)\n"
-            "  -rh-thickness <file>    Right cortical thickness (mm, per-vertex)\n"
-            "  -gm-proj-frac <frac>    GM offset = frac * thickness (default: %g)\n"
-            "  -wm-dist <mm>           WM sampling offset (default: %g)\n"
-            "  -gm-dist <mm>           Absolute GM sampling offset (default: %g)\n"
-            "  -slope <val>            BBR cost saturation slope (default: %g)\n"
-            "  -t1                     T1/FLAIR contrast (WM > GM)\n"
-            "  -t2                     T2/BOLD  contrast (WM < GM)\n"
-            "  -grid-range-mm <mm>     Stage-1 translation search range (default: %g)\n"
-            "  -grid-range-rad <rad>   Stage-1 rotation range; unused, the grid searches\n"
-            "                          translations only (default: %g)\n"
-            "  -grid-steps <n>         Stage-1 steps per DOF (default: %d)\n"
-            "  -max-iter <n>           Powell max iterations (default: %d)\n"
-            "  -tol <val>              Powell convergence tolerance (default: %g)\n"
-            "  -dof <6|9|12>           Rigid, + scales or + shears; 9 and 12 refine\n"
-            "                          the rigid result (default: %d)\n"
-            "  -init-tx/ty/tz <mm>     Initial translation (default: 0)\n"
-            "  -init-rx/ry/rz <rad>    Initial rotation (default: 0)\n"
-            "  -fwhm <mm>              Gaussian pre-smoothing FWHM of both volumes for\n"
-            "                          the vol-reg init (default: %g, 0 = off)\n"
-            "  -fwhm-bbr <mm>          Gaussian pre-smoothing FWHM of the moving volume\n"
-            "                          (mid-frame) for BBR (default: %g, 0 = off)\n"
-            "  -verbose                Print optimisation progress\n"
-            "  -output-volume <file>   Save coregistered volume (header update only)\n"
-            "  -fsl-matrix <file>      Also write the transform for flirt -init\n"
-            "                          (FSL convention; needs -ref)\n"
-            "\n",
-            d.gm_proj_frac, d.wm_dist, d.gm_dist, d.slope, d.grid_range_mm,
-            d.grid_range_rad, d.grid_steps, d.max_iter, d.tol, d.dof, d.fwhm,
-            d.fwhm_bbr);
-    fprintf(stdout,
-            "NMI volume registration (initialisation for BBR):\n"
-            "  -ref <file>             T1w reference volume (fixed). Without surfaces,\n"
-            "                          only volume registration is performed (no BBR).\n"
-            "  -vol-reg-levels <n>     Gaussian pyramid levels (default: %d)\n"
-            "  -vol-reg-bins <n>       NMI histogram bins per axis (default: %d)\n"
-            "  -vol-reg-iter <n>       Powell iterations per level (default: %d)\n"
-            "  -vol-reg-rob            Use IRLS/ROB cost (same-modality) instead of NMI\n"
-            "  -vol-reg-sat <val>      Tukey multiplier for -vol-reg-rob (default: %g)\n"
-            "  -vol-reg-no-iscale      -vol-reg-rob without the global intensity scale\n"
-            "  -no-vol-reg             Skip volume-registration initialisation\n\n",
-            d.vol_reg_levels, d.vol_reg_bins, d.vol_reg_iter, vol_reg_sat);
-}
+static const char description[] = "\
+Boundary-Based Registration (BBR) of a NIfTI volume to one or both\n\
+white-matter surfaces.  Surfaces must be in the same RAS coordinate\n\
+space as the volume.  The output is a plain-text 4x4 RAS-to-RAS\n\
+transform matrix (volume -> surface space), rigid or, with -dof 9/12,\n\
+affine.  This is not the convention of flirt -init; -fsl-matrix writes\n\
+that as well.\n\
+\n\
+At least one surface must be supplied via -lh and/or -rh; with -ref and\n\
+no surface only the volume registration is performed.\n\
+\n\
+Cortex label files (-lh-label / -rh-label) should contain one float\n\
+value per vertex; vertices with value <= 0.5 are excluded from the\n\
+cost (equivalent to FreeSurfer ?h.cortex.label masking).\n\
+\n\
+Thickness files (-lh-thickness / -rh-thickness) enable fractional GM\n\
+projection via -gm-proj-frac: d_gm = frac * thickness[i] per vertex.\n\
+\n\
+The cost is that of Greve & Fischl (2009), which needs the direction\n\
+of the contrast: -t1 (WM brighter than GM) or -t2 (BOLD, WM darker).\n\
+Without either the surface is first registered with a cost for which\n\
+either sign counts, the direction is read there and the registration\n\
+refined with it.  A wrong direction ends several mm off.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 /* -----------------------------------------------------------------------
  * Helper: load a surface from file
@@ -382,54 +340,35 @@ int main(int argc, char *argv[])
     float *rh_thick = NULL;
 
     CAT_BBRegOptionsInit(&opts);
-    if (ParseArgv(&argc, argv, argTable, 0) || argc != 3)
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    cat_parse_args(&argc, argv, &usage, 2, 2);
 
     volume_file = argv[1];
     output_file = argv[2];
 
     if (opts.dof != 6 && opts.dof != 9 && opts.dof != 12)
-    {
-        fprintf(stderr, "Error: -dof must be 6, 9 or 12, not %d.\n", opts.dof);
-        exit(EXIT_FAILURE);
-    }
+        cat_usage_error(argv[0], &usage, "-dof must be 6, 9 or 12, not %d",
+                        opts.dof);
     if (opts.dof != 6 && !lh_surf_file && !rh_surf_file)
-    {
-        fprintf(stderr,
-                "Error: -dof %d needs surfaces (-lh/-rh); the volume registration"
-                " alone is rigid.\n", opts.dof);
-        exit(EXIT_FAILURE);
-    }
+        cat_usage_error(argv[0], &usage,
+                        "-dof %d needs surfaces (-lh/-rh); the volume"
+                        " registration alone is rigid", opts.dof);
 
     /* --- The FSL convention is relative to a reference grid --- */
     if (fsl_matrix_file && !ref_vol_file)
-    {
-        fprintf(stderr,
-                "Error: -fsl-matrix needs the reference volume (-ref) whose grid"
-                " the FSL coordinates refer to.\n");
-        exit(EXIT_FAILURE);
-    }
+        cat_usage_error(argv[0], &usage,
+                        "-fsl-matrix needs the reference volume (-ref) whose"
+                        " grid the FSL coordinates refer to");
 
     /* --- Require either at least one surface OR a reference volume --- */
     if (!lh_surf_file && !rh_surf_file && !ref_vol_file)
-    {
-        fprintf(stderr,
-                "Error: provide at least one WM surface (-lh/-rh) for BBR, or"
-                " a reference volume (-ref) for standalone volume registration.\n");
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+        cat_usage_error(argv[0], &usage,
+                        "provide at least one WM surface (-lh/-rh) for BBR, or"
+                        " a reference volume (-ref) for standalone volume"
+                        " registration");
+    if (!lh_surf_file && !rh_surf_file && no_vol_reg)
+        cat_usage_error(argv[0], &usage,
+                        "-no-vol-reg leaves nothing to do without a surface"
+                        " (-lh/-rh)");
 
     /* --- Load surfaces and optional per-vertex data --- */
     if (lh_surf_file)

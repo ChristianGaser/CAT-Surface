@@ -23,20 +23,18 @@ double dist = 5.0f; /* mm */
 /* the argument table */
 ArgvInfo argTable[] = {
   {"-dist", ARGV_FLOAT, (char *) 0, (char *) &dist,
-  "Minimum distance to define as an artifact"},
+  "Minimum distance in mm to define as an artifact."},
   { NULL, ARGV_END, NULL, NULL, NULL }
 };
 
 
-void
-usage(char *executable)
-{
-    char *usage_str =
-"\nUsage: %s [options] surface_with_artifacts surface_wo_artifacts output_values_file\n\n\
-  Locate and mark artifacts, using (usually) a smoothed surface for the second argument.  Output is a text file.\n\n";
+static const char synopsis[] = "[options] surface_with_artifacts surface_wo_artifacts output_values_file";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+Locate and mark artifacts, using (usually) a smoothed surface for the second\n\
+argument.  Output is a text file.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 
 int
@@ -50,29 +48,12 @@ main(int argc, char *argv[])
     object_struct    **aobjects, **objects;
     char         str[80];
 
-    if (ParseArgv(&argc, argv, argTable, 0) || argc != 4) {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    cat_parse_args(&argc, argv, &usage, 3, 3);
 
     initialize_argument_processing(argc, argv);
-
-    if (!get_string_argument(NULL, &asurf_file) ||
-      !get_string_argument(NULL, &surf_file) ||
-      !get_string_argument(NULL, &out_file)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    get_string_argument(NULL, &asurf_file);
+    get_string_argument(NULL, &surf_file);
+    get_string_argument(NULL, &out_file);
 
     if (input_graphics_any_format(asurf_file, &format,
                     &n_objects, &aobjects) != OK)

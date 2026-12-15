@@ -26,15 +26,11 @@ static ArgvInfo argTable[] = {
   {NULL, ARGV_END, NULL, NULL, NULL}
 };
 
-void
-usage(char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s -avg average_surface|-rms rms_values_file surface_file1 surface_file2 [... surface_fileN]\n\n\
-   Calculate average and root mean square error of surfaces.\n\n";
+static const char synopsis[] = "-avg average_surface|-rms rms_values_file surface_file1 surface_file2 [... surface_fileN]";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "Calculate average and root mean square error of surfaces.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 int
 main(int argc, char *argv[])
@@ -49,24 +45,9 @@ main(int argc, char *argv[])
     Point      *pts, *avg_pts, *sqr_pts, sqr_pt;
     double       value, *values;
 
-    /* Call ParseArgv */
-    if (ParseArgv(&argc, argv, argTable, 0) ||
-      (rms_file == NULL && outfile == NULL)) {
-        fprintf(stderr, "Either average or rms file must be defined.\n");
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        fprintf(stderr, "Either average or rms file must be defined.\n");
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    cat_parse_args(&argc, argv, &usage, 1, -1);
+    if (rms_file == NULL && outfile == NULL)
+        cat_usage_error(argv[0], &usage, "-avg or -rms is required");
 
     initialize_argument_processing(argc, argv);
 

@@ -21,17 +21,14 @@
 #include "CAT_Math.h"
 #include "CAT_ArgvCheck.h"
 
-void
-usage(char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s surface_file output_file fwhm [values_file] [mask_file]\n\n\
-   Diffusion smoothing of values or surface points using\n\
-   heat kernel. If values are defined then values will be\n\
-   smoothed, otherwise only surface points.\n\n";
+static const char synopsis[] = "surface_file output_file fwhm [values_file] [mask_file]";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+Diffusion smoothing of values or surface points using\n\
+heat kernel. If values are defined then values will be\n\
+smoothed, otherwise only surface points.\n";
+
+static const CAT_Usage usage = { synopsis, description, NULL };
 
 int
 main(int argc, char *argv[])
@@ -45,21 +42,13 @@ main(int argc, char *argv[])
     double *values, *mask, fwhm;
     BOOLEAN values_present, mask_present;
 
-    initialize_argument_processing(argc, argv);
+    cat_parse_args(&argc, argv, &usage, 3, -1);
 
-    /* an argument that looks like an option is a typo: the tool takes
-       only positional arguments, so it would be read as a file name */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-    if (!get_string_argument(NULL, &input_file) ||
-      !get_string_argument(NULL, &output_surface_file) ||
-      !get_real_argument(0.0, &fwhm)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    initialize_argument_processing(argc, argv);
+    get_string_argument(NULL, &input_file);
+    get_string_argument(NULL, &output_surface_file);
+    if (!get_real_argument(0.0, &fwhm))
+        cat_usage_error(argv[0], &usage, "fwhm must be a number, not \"%s\"", argv[3]);
 
     values_present = get_string_argument(NULL, &values_file);
     mask_present   = get_string_argument(NULL, &mask_file);

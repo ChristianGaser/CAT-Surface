@@ -26,6 +26,12 @@ ArgvInfo argTable[] = {
   { NULL, ARGV_END, NULL, NULL, NULL }
 };
 
+static const char synopsis[] = "[options] surface_file surface_file2 output_values_file";
+
+static const char description[] = "Calculate angular distortion between two surfaces.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
+
 
 /*
  * Calculation of angular distortion based on Ju et al 2005.
@@ -110,34 +116,12 @@ main(int argc, char *argv[])
     double         *ad_values;
     int          *n_polys;
 
-    /* Call ParseArgv */
-    if (ParseArgv(&argc, argv, argTable, 0) || (argc < 3)) {
-        fprintf(stderr,"\nUsage: %s [options] surface_file surface_file2 output_values_file\n", argv[0]);
-        fprintf( stderr,"\nCalculate angular distortion between two surfaces.\n");
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        fprintf(stderr,"\nUsage: %s [options] surface_file surface_file2 output_values_file\n", argv[0]);
-        fprintf( stderr,"\nCalculate angular distortion between two surfaces.\n");
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    cat_parse_args(&argc, argv, &usage, 3, -1);
 
     initialize_argument_processing(argc, argv);
-
-    if (!get_string_argument(NULL, &object_file) ||
-      !get_string_argument(NULL, &object2_file) ||
-      !get_string_argument(NULL, &output_surface_file)) {
-        fprintf(stderr,
-            "Usage: %s  object_file object_file2 output_surface_file\n",
-            argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    get_string_argument(NULL, &object_file);
+    get_string_argument(NULL, &object2_file);
+    get_string_argument(NULL, &output_surface_file);
 
     if (input_graphics_any_format(object_file, &format,
                     &n_objects, &objects) != OK) {

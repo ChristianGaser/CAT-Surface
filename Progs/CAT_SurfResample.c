@@ -50,35 +50,37 @@ static ArgvInfo argTable[] = {
    {NULL, ARGV_END, NULL, NULL, NULL}
 };
 
-/**
- * Prints usage information for the program.
- * 
- * @param executable The name of the executable.
- */
-void usage(char *executable)
-{
-    char *usage_str = 
-    "\nUsage: %s surface_file|NULL sphere_file|NULL target_sphere_file resampled_output_surface_file|NULL [input_values|input_annot output_values|output_annot|NULL]\n\n\
-    Resamples a spherical surface to an externally defined sphere. The program allows for various input and output combinations, handling both surface data and associated value or annotation files.\n\n\
-    Arguments:\n\
-      surface_file: Name of the input surface file or 'NULL' if not applicable.\n\
-      sphere_file: Name of the input sphere file or 'NULL' if not applicable.\n\
-      target_sphere_file: Name of the target sphere file.\n\
-      resampled_output_surface_file: Name for the output resampled surface file or 'NULL' to skip saving the resampled surface.\n\
-      input_values|input_annot: Optional name to a file containing input values or annotations.\n\
-      output_values|output_annot: Optional name for outputting resampled values or annotations. 'NULL' to add values to the resampled surface.\n\n\
-    Options:\n\
-    -label: Enables label (categorical) interpolation, typically used for labeled atlas data or annot (label) files. This option is automatically used when working with annotation files.\n\n\
-    -areal: Use sum-preserving areal interpolation for scalar values.\n\n\
-    Example:\n\
-    %s surface.gii sphere.gii target_sphere.gii output_surface.gii input_values.txt output_values.txt\n\n\
-    Note:\n\
-      At least one of surface_file or sphere_file must be defined.\n\
-      If using annotation files, output values must be saved in a separate file.\n\
-      The resampled values can be added directly to the resampled surface file if the output name for values is omitted.\n";
+static const char synopsis[] = "\
+[options] surface_file|NULL sphere_file|NULL target_sphere_file \
+resampled_output_surface_file|NULL [input_values|input_annot [output_values|output_annot]]";
 
-    fprintf(stderr, usage_str, executable, executable);
-}
+static const char description[] = "\
+Resamples a spherical surface to an externally defined sphere. The program\n\
+allows for various input and output combinations, handling both surface data\n\
+and associated value or annotation files.\n\
+\n\
+Arguments:\n\
+  surface_file: Name of the input surface file or 'NULL' if not applicable.\n\
+  sphere_file: Name of the input sphere file or 'NULL' if not applicable.\n\
+  target_sphere_file: Name of the target sphere file.\n\
+  resampled_output_surface_file: Name for the output resampled surface file\n\
+    or 'NULL' to skip saving the resampled surface.\n\
+  input_values|input_annot: Optional name to a file containing input values\n\
+    or annotations.\n\
+  output_values|output_annot: Optional name for outputting resampled values\n\
+    or annotations. Omit it to add the values to the resampled surface.\n\
+\n\
+Example:\n\
+  %s surface.gii sphere.gii target_sphere.gii \\\n\
+      output_surface.gii input_values.txt output_values.txt\n\
+\n\
+Note:\n\
+  At least one of surface_file or sphere_file must be defined.\n\
+  If using annotation files, output values must be saved in a separate file.\n\
+  The resampled values can be added directly to the resampled surface file if\n\
+  the output name for values is omitted.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 /**
  * \brief Resample a surface, and optionally values, onto a target sphere.
@@ -101,57 +103,35 @@ int main(int argc, char *argv[])
     ATABLE *atable = NULL;
     Status status;
 
-    // Initialize argument processing and parse command line arguments
+    // Parse options and check the number of positional arguments
+    cat_parse_args(&argc, argv, &usage, 4, -1);
+
     initialize_argument_processing(argc, argv);
-
-    // Parse arguments and handle errors if arguments are missing or invalid
-    if (ParseArgv(&argc, argv, argTable, 0) ||
-        !get_string_argument(NULL, &surface_file) ||
-        !get_string_argument(NULL, &sphere_file) ||
-        !get_string_argument(NULL, &target_sphere_file) ||
-        !get_string_argument(NULL, &output_surface_file)) {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    get_string_argument(NULL, &surface_file);
+    get_string_argument(NULL, &sphere_file);
+    get_string_argument(NULL, &target_sphere_file);
+    get_string_argument(NULL, &output_surface_file);
 
     // Determine if input and output value files are defined
     values_defined = get_string_argument(NULL, &input_values_file);
     output_values_defined = get_string_argument(NULL, &output_values_file);
 
     // Ensure at least one of the surface or sphere files is defined
-    if ((!strcmp(sphere_file, "NULL")) && (!strcmp(surface_file, "NULL"))) {
-        fprintf(stderr, "You have to define either surface or sphere.\n");
-        exit(EXIT_FAILURE);
-    }
+    if ((!strcmp(sphere_file, "NULL")) && (!strcmp(surface_file, "NULL")))
+        cat_usage_error(argv[0], &usage, "You have to define either surface or sphere.");
 
     // Ensure output file is defined for annotation resampling
     if (values_defined && !output_values_defined &&
-        filename_extension_matches(input_values_file, "annot")) {
-        fprintf(stderr, "You have to define output for resampling of annot files.\n");
-        exit(EXIT_FAILURE);
-    }
+        filename_extension_matches(input_values_file, "annot"))
+        cat_usage_error(argv[0], &usage, "You have to define output for resampling of annot files.");
 
     // Ensure at least one output (surface or values) is defined
-    if ((!strcmp(output_surface_file, "NULL")) && values_defined && !output_values_defined) {
-        fprintf(stderr, "You have to define either output surface or output values.\n");
-        exit(EXIT_FAILURE);
-    }
+    if ((!strcmp(output_surface_file, "NULL")) && values_defined && !output_values_defined)
+        cat_usage_error(argv[0], &usage, "You have to define either output surface or output values.");
 
     // Ensure surface file is defined if resampled mesh is to be written
-    if ((strcmp(output_surface_file, "NULL")) && (!strcmp(surface_file, "NULL"))) {
-        fprintf(stderr, "You have to define surface if resampled mesh should be written.\n");
-        exit(EXIT_FAILURE);
-    }
+    if ((strcmp(output_surface_file, "NULL")) && (!strcmp(surface_file, "NULL")))
+        cat_usage_error(argv[0], &usage, "You have to define surface if resampled mesh should be written.");
 
     // Read input surface file, handling errors for invalid input
     if (strcmp(surface_file, "NULL")) {

@@ -37,15 +37,22 @@ ArgvInfo argTable[] = {
   { "-percent", ARGV_CONSTANT, (char *) 2, 
   (char *) &method,
   "Use percent change of area: ratio = 100*(a2-a1)/a1." },
-  { "-norm", ARGV_CONSTANT, (char *) 1, 
+  { "-norm", ARGV_CONSTANT, (char *) 1,
   (char *) &normalized,
-  "Use percent change of area: ratio = 100*(a2-a1)/a1." },
+  "Normalize by the total surface area: a2 is scaled by the ratio of the\n\
+  total areas of the first and the second surface." },
   { "-polygon", ARGV_CONSTANT, (char *) 1, 
   (char *) &PerPoly,
   "Calculate area distortion on a per-polygon basis." },
   
   { NULL, ARGV_END, NULL, NULL, NULL }
 };
+
+static const char synopsis[] = "[options] surface_file surface_file2 output_values_file";
+
+static const char description[] = "Calculate area distortion between two surfaces.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 
 int
@@ -63,34 +70,12 @@ main(int argc, char *argv[])
     Point       pts2[MAX_POINTS_PER_POLYGON];
     int         *n_polys;
 
-    /* Call ParseArgv */
-    if (ParseArgv(&argc, argv, argTable, 0) || (argc < 3)) {
-        fprintf(stderr,"\nUsage: %s [options] surface_file surface_file2 output_values_file\n", argv[0]);
-        fprintf( stderr,"\nCalculate area distortion between two surfaces.\n");
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        fprintf(stderr,"\nUsage: %s [options] surface_file surface_file2 output_values_file\n", argv[0]);
-        fprintf( stderr,"\nCalculate area distortion between two surfaces.\n");
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    cat_parse_args(&argc, argv, &usage, 3, -1);
 
     initialize_argument_processing(argc, argv);
-
-    if (!get_string_argument(NULL, &object_file) ||
-      !get_string_argument(NULL, &object2_file) ||
-      !get_string_argument(NULL, &output_surface_file)) {
-        fprintf(stderr,
-            "Usage: %s  object_file object_file2 output_surface_file\n",
-            argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    get_string_argument(NULL, &object_file);
+    get_string_argument(NULL, &object2_file);
+    get_string_argument(NULL, &output_surface_file);
 
     if (input_graphics_any_format(object_file, &format,
                     &n_objects, &objects) != OK)

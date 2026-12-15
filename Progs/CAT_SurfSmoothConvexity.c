@@ -29,15 +29,13 @@
 #define MAX(A,B) ((A) > (B) ? (A) : (B))
 #endif
 
-void
-usage(char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s surface_file output_surface_file fwhm\n\n\
-   Diffusion smoothing of surface points w.r.t. neg. convexity.\n\n";
+static const char synopsis[] = "surface_file output_surface_file [fwhm]";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+Diffusion smoothing of surface points w.r.t. neg. convexity.\n\
+fwhm defaults to 25.\n";
+
+static const CAT_Usage usage = { synopsis, description, NULL };
 
 int
 main(int argc, char *argv[])
@@ -51,22 +49,14 @@ main(int argc, char *argv[])
     polygons_struct *polygons, *smoothed_polygons;
     double *convexity, min, max, fwhm;
 
+    cat_parse_args(&argc, argv, &usage, 2, -1);
+
     initialize_argument_processing(argc, argv);
+    get_string_argument(NULL, &input_file);
+    get_string_argument(NULL, &output_surface_file);
 
-    /* an argument that looks like an option is a typo: the tool takes
-       only positional arguments, so it would be read as a file name */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-    if (!get_string_argument(NULL, &input_file) ||
-      !get_string_argument(NULL, &output_surface_file)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    get_real_argument(25.0, &fwhm);
+    if (!get_real_argument(25.0, &fwhm) && argc > 3)
+        cat_usage_error(argv[0], &usage, "fwhm must be a number, not \"%s\"", argv[3]);
 
     if (input_graphics_any_format(input_file, &format, &n_objects,
                     &object_list) != OK ||

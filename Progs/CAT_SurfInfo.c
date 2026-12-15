@@ -40,29 +40,23 @@ static ArgvInfo argTable[] = {
     {NULL, ARGV_END, NULL, NULL, NULL}
 };
 
-/**
- * \brief Print usage for CAT_SurfInfo.
- *
- * \param executable (in) name the tool was invoked with
- */
-static void
-usage(const char *executable)
-{
-    static char *usage_str = "\n\
-Usage: %s [options] surface_file\n\n\
+static const char synopsis[] = "[options] surface_file";
+
+static const char description[] = "\
 Print information about a surface: number of vertices, faces and edges,\n\
 surface area, enclosed volume, bounding box, Euler number, genus, connected\n\
 components and the number of self-intersections.  For a GIFTI file the\n\
 DataArrays it carries besides the mesh are listed as well, so embedded\n\
-per-vertex data (thickness, curvature, labels) becomes visible.\n\n\
+per-vertex data (thickness, curvature, labels) becomes visible.\n\
+\n\
 The self-intersection test dominates the runtime on large meshes, use\n\
 -no-selfintersect to skip it.  With -tab the same numbers are written as\n\
-tab-separated key/value pairs, one per line, for use in scripts.\n\n\
+tab-separated key/value pairs, one per line, for use in scripts.\n\
+\n\
 Example:\n\
-  %s -no-selfintersect lh.central.gii\n\n";
+  %s -no-selfintersect lh.central.gii\n";
 
-    fprintf(stderr, usage_str, executable, executable);
-}
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 int
 main(int argc, char *argv[])
@@ -76,28 +70,10 @@ main(int argc, char *argv[])
     gifti_darray_info *darrays = NULL;
     int n_darrays = 0;
 
+    cat_parse_args(&argc, argv, &usage, 1, -1);
+
     initialize_argument_processing(argc, argv);
-
-    if (ParseArgv(&argc, argv, argTable, 0)) {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    if (!get_string_argument(NULL, &surface_file)) {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    get_string_argument(NULL, &surface_file);
 
     if (input_graphics_any_format(surface_file, &format, &n_objects,
                                   &objects) != OK) {

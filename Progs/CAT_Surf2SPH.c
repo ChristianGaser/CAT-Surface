@@ -16,17 +16,13 @@
 #include "CAT_SurfaceIO.h"
 #include "CAT_ArgvCheck.h"
 
-void
-usage(char *executable)
-{
-    static char *usage_str = "\n\
-Usage: %s  surface_file sphere_file SPH.txt bandwidth\n\
-    Extract spherical harmonic coefficients of a surface using\n\
-    2*bandwidth x 2*bandwidth sample points.\n\
-\n\n";
+static const char synopsis[] = "surface_file sphere_file SPH.txt [bandwidth]";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+Extract spherical harmonic coefficients of a surface using\n\
+2*bandwidth x 2*bandwidth sample points. The bandwidth defaults to 256.\n";
+
+static const CAT_Usage usage = { synopsis, description, NULL };
 
 int
 main(int argc, char *argv[])
@@ -43,23 +39,15 @@ main(int argc, char *argv[])
     int          dataformat; /* = 0 -> samples are complex, */
                      /* = 1 -> samples are real */
 
+    cat_parse_args(&argc, argv, &usage, 3, -1);
+
     initialize_argument_processing(argc, argv);
+    get_string_argument(NULL, &surface_file);
+    get_string_argument(NULL, &sphere_file);
+    get_string_argument(NULL, &SPH_file);
 
-    /* an argument that looks like an option is a typo: the tool takes
-       only positional arguments, so it would be read as a file name */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-    if (!get_string_argument(NULL, &surface_file) ||
-      !get_string_argument(NULL, &sphere_file) ||
-      !get_string_argument(NULL, &SPH_file)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    get_int_argument(256, &bandwidth);
+    if (!get_int_argument(256, &bandwidth) && argc > 4)
+        cat_usage_error(argv[0], &usage, "bandwidth must be an integer, not \"%s\"", argv[4]);
     bandwidth2 = 2 * bandwidth;
 
     if (input_graphics_any_format(surface_file, &format,

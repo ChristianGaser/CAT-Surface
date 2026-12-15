@@ -11,17 +11,15 @@
 #include "CAT_SurfaceIO.h"
 #include "CAT_ArgvCheck.h"
 
-private  void  usage(
-    STRING   executable )
-{
-    STRING  usage_str = "\n\
-Usage: %s  surface_file output_surface_file  max_length [weight_curvatures]\n\
-  Refine mesh so that max_length is the largest distance between two points. If curvature\n\
-  weighting is used regions in sulci and gyri with large absolute mean curvature values\n\
-  will result in a smaller max_length to allow better surface deforming.\n\n";
+static const char synopsis[] = "surface_file output_surface_file max_length [weight_curvatures]";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+Refine mesh so that max_length is the largest distance between two points. If\n\
+curvature weighting is used regions in sulci and gyri with large absolute mean\n\
+curvature values will result in a smaller max_length to allow better surface\n\
+deforming.\n";
+
+static const CAT_Usage usage = { synopsis, description, NULL };
 
 int  main(
     int    argc,
@@ -35,24 +33,16 @@ int  main(
     Point              *length_points;
     double             max_length, weight_curvatures;
 
+    cat_parse_args(&argc, argv, &usage, 3, -1);
+
     initialize_argument_processing( argc, argv );
+    get_string_argument( NULL, &input_filename );
+    get_string_argument( NULL, &output_filename );
+    if( !get_real_argument( 0.0, &max_length ) )
+        cat_usage_error(argv[0], &usage, "max_length must be a number, not \"%s\"", argv[3]);
 
-    /* an argument that looks like an option is a typo: the tool takes
-       only positional arguments, so it would be read as a file name */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage( argv[0] );
-        return( 1 );
-    }
-    if( !get_string_argument( NULL, &input_filename ) ||
-        !get_string_argument( NULL, &output_filename ) ||
-        !get_real_argument( 0.0, &max_length ) )
-    {
-        usage( argv[0] );
-        return( 1 );
-    }
-
-    get_real_argument( 0.0, &weight_curvatures );
+    if( !get_real_argument( 0.0, &weight_curvatures ) && argc > 4 )
+        cat_usage_error(argv[0], &usage, "weight_curvatures must be a number, not \"%s\"", argv[4]);
 
     if( input_graphics_any_format( input_filename, &format, &n_objects,
                              &object_list ) != OK ||

@@ -59,7 +59,7 @@ char *annot_file = NULL;       /* annotation atlas file */
 BOOLEAN verbose = FALSE;       /* be verbose */
 
 /* the argument table */
-ArgvInfo argTable[] = {
+static ArgvInfo argTable[] = {
   {"-start", ARGV_FLOAT, (char *)1, (char *)&grid_start,
    "Start point (origin) of grid along normals [mm]. Give negative values for a start point\n\t\t   outside of the surface (outwards).\n\t\t   If thickness is used to define mapping the grid resolution is considered\n\t\t   as normalized value according to the cortical thickness."},
    
@@ -73,7 +73,7 @@ ArgvInfo argTable[] = {
    "Additional thickness file for mapping inside defined normalized cortical thickness of GM.\n\t\t   If this option is used then -start and -end will be handled as normalized (relative) values:\n\t\t   e.g. start=-0.5, steps=7 and end=0.5 for a central surface will map all values inside the GM-band (-0.5:1/6:0.5)\n\t\t   that is defined using the normalized cortical thickness."},
 
   {"-offset", ARGV_STRING, (char *)1, (char *)&offset_file,
-   "Additional thickness file defining an offset according to the given surface.\n\t\t   If this option is used then also use the option -offset-value to define the offset (default 0)."},
+   "Additional thickness file defining an offset according to the given surface.\n\t\t   If this option is used then also use the option -offset-value to define the offset."},
 
   {"-offset-value", ARGV_FLOAT, (char *)1, (char *)&offset_value,
    "Offset to the surface according to a thickness file. A value of 0.5 means that the \n\t\t   WM surface will be used if a central surface is used as input (adding half of the thickness).\n\t\t   A negative value of -0.5 can be used to define the pial surface."},
@@ -106,11 +106,11 @@ ArgvInfo argTable[] = {
 
   {"-weighted-avg", ARGV_CONSTANT, (char *)F_WAVERAGE,
    (char *)&map_func,
-   "Use weighted average with gaussian kernel for mapping along normals.\n\t\t   The kernel is so defined that values at the boundary are weighted with 50% while the center is weighted with 100%"},
+   "Use weighted average with gaussian kernel for mapping along normals.\n\t\t   The kernel is so defined that values at the boundary are weighted with 50% while the center is weighted with 100%."},
 
   {"-range", ARGV_FLOAT, (char *)2,
    (char *)frange,
-   "Limit values to defined range"},
+   "Limit values to defined range."},
 
   {"-maxabs", ARGV_CONSTANT, (char *)F_MAXABS,
    (char *)&map_func,
@@ -126,7 +126,7 @@ ArgvInfo argTable[] = {
 
   {"-exp", ARGV_FLOAT, (char *)1,
    (char *)&exp_half,
-   "Use exponential average of values for mapping along normals. The argument defines the \n\t\t     distance in mm where values are decayed to 50% (recommended value is 10mm)."},
+   "Use exponential average of values for mapping along normals. The argument defines the \n\t\t     distance in mm where values are decayed to 50% (recommended value is 10mm).\n\t\t     The default (the largest float) leaves the exponential average off."},
 
   {"-sum", ARGV_CONSTANT, (char *)F_SUM,
    (char *)&map_func,
@@ -137,6 +137,18 @@ ArgvInfo argTable[] = {
    "Map data for each grid step separately and save file with indicated grid value. Please note that this option is intended for high-resolution (f)MRI data only."},
    
   {NULL, ARGV_END, NULL, NULL, NULL}};
+
+static const char synopsis[] = "[options] surface_file volume_file(s) output_values_file";
+
+static const char description[] = "\
+Map data from a volume to a surface.\n\
+\n\
+The values are sampled on a grid along the surface normals (-start, -steps,\n\
+-end) and combined by the mapping function. Several volumes can only be\n\
+given together with -annot, -sphere-src and -sphere-trg; their ROI values\n\
+are then written to a csv or txt file.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 int main(int argc, char *argv[])
 {
@@ -162,56 +174,30 @@ int main(int argc, char *argv[])
     ATABLE *atable;
     FILE *fp;
 
-    /* Call ParseArgv */
-    if (ParseArgv(&argc, argv, argTable, 0))
-    {
-        fprintf(stdout, "\nUsage: %s [options] surface_file volume_file(s) output_values_file\n\n", argv[0]);
-        fprintf(stdout, "Map data from a volume to a surface.\n");
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        fprintf(stdout, "\nUsage: %s [options] surface_file volume_file(s) output_values_file\n\n", argv[0]);
-        fprintf(stdout, "Map data from a volume to a surface.\n");
-        exit(EXIT_FAILURE);
-    }
+    /* surface, volume(s) and output; more than one volume only with an atlas */
+    cat_parse_args(&argc, argv, &usage, 3, -1);
 
     initialize_argument_processing(argc, argv);
-
-    if (!get_string_argument(NULL, &object_file) || argc < 4)
-    {
-        fprintf(stdout, "\nUsage: %s [options] surface_file volume_file(s) output_values_file\n\n", argv[0]);
-        fprintf(stdout, "Map data from a volume to a surface.\n");
-        exit(EXIT_FAILURE);
-    }
+    get_string_argument(NULL, &object_file);
 
     volume_file = &argv[1];
     output_values_file = volume_file[argc - 2];
 
     if (map_func == F_MULTI && argc > 4)
-    {
-        fprintf(stdout, "Multiple volumes cannot be used with multi-grid option.\n");
-        exit(EXIT_FAILURE);
-    }
+        cat_usage_error(argv[0], &usage,
+                        "multiple volumes cannot be used with -multi");
 
     if (sphere_src_file && sphere_trg_file && annot_file)
     {
         roi_labels = NULL;
         if ((filename_extension_matches(output_values_file, "txt") != 1) &&
           (filename_extension_matches(output_values_file, "csv") != 1))
-        {
-            fprintf(stdout, "Extension of output files for ROI partitioning has to be csv or txt.\n");
-            exit(EXIT_FAILURE);
-        }
+            cat_usage_error(argv[0], &usage,
+                            "the output file of an ROI partitioning must end in .csv or .txt");
     }
     else if (argc > 4)
-    {
-        fprintf(stdout, "Multiple volumes can only be used in conjunction with atlas annotations.\n");
-        exit(EXIT_FAILURE);
-    }
+        cat_usage_error(argv[0], &usage,
+                        "multiple volumes can only be used with atlas annotations (-annot)");
 
     /* we need larger values because gaussian kernel exceeds defined grid-values */
     if (map_func == F_WAVERAGE)
@@ -240,26 +226,23 @@ int main(int argc, char *argv[])
 
     /* check that the option for equivolume is used together with the thickness option */
     if (equivol && !thickness_file)
-    {
-        fprintf(stderr, "You have to define a thickness file for the equi-volume approach.\n");
-        exit(EXIT_FAILURE);
-    }
+        cat_usage_error(argv[0], &usage,
+                        "-equivolume needs a thickness file (-thickness)");
 
-        if ((sphere_src_file && (!sphere_trg_file || !annot_file)) ||
-          (sphere_trg_file && (!sphere_src_file || !annot_file)) ||
-          (annot_file && (!sphere_trg_file || !sphere_src_file)))
-    {
-        fprintf(stderr, "You have to define all three files for using annotation files:\n\
-            -sphere_src, -sphere_trg and -annot.\n");
-        exit(EXIT_FAILURE);
-    }
+    /* check that not both thickness and offset are defined */
+    if (thickness_file && offset_file)
+        cat_usage_error(argv[0], &usage,
+                        "-thickness and -offset cannot be combined");
+
+    if ((sphere_src_file && (!sphere_trg_file || !annot_file)) ||
+        (sphere_trg_file && (!sphere_src_file || !annot_file)) ||
+        (annot_file && (!sphere_trg_file || !sphere_src_file)))
+        cat_usage_error(argv[0], &usage,
+                        "annotation files need all three of -sphere-src, -sphere-trg and -annot");
 
     /* check maximum number of values */
     if (grid_steps1 > MAX_N_ARRAY)
-    {
-        fprintf(stderr, "Resolution of grid is too high.\n");
-        exit(EXIT_FAILURE);
-    }
+        cat_usage_error(argv[0], &usage, "resolution of grid is too high");
 
     /* if exp is given use exponential mapping function */
     if (exp_half != FLT_MAX)
@@ -270,10 +253,8 @@ int main(int argc, char *argv[])
     {
         /* check range values */
         if (frange[0] > frange[1])
-        {
-            fprintf(stderr, "First range value is larger than second.\n");
-            exit(EXIT_FAILURE);
-        }
+            cat_usage_error(argv[0], &usage,
+                            "first -range value is larger than second");
     }
 
     /* initialize values for lengths (starting with origin) */
@@ -306,12 +287,6 @@ int main(int argc, char *argv[])
     /* use offset file to get other surfaces */
     if (offset_file)
     {
-        /* check that not both thickness and offset are defined */
-        if (thickness_file)
-        {
-            fprintf(stderr, "Please only define either thickness or offset.\n");
-            exit(EXIT_FAILURE);
-        }
         if (input_values_any_format(offset_file, &n_thickness_values, &thickness) != OK)
             exit(EXIT_FAILURE);
 

@@ -56,23 +56,24 @@ static ArgvInfo argTable[] = {
      {NULL, ARGV_END, NULL, NULL, NULL}
 };
 
-static void usage(const char *executable)
-{
-    (void) fprintf(stderr,
-    "\nUsage: %s [-mean mean.nii] [-std std.nii] [-zscore zscore.csv]\n"
-    "          [-zscore-txt zscore.txt] [-select labels.txt[=values]]\n"
-    "          in1.nii ... inx.nii\n\n"
-    "All files are inputs; the mean image is only written with -mean.\n"
-    "A 4D file counts as one sample per volume, so\n"
-    "     %s -mean mean.nii -std std.nii zmaps4d.nii\n"
-    "gives the mean and standard deviation over its volumes.\n\n"
-    "-select uses only a part of the volumes, chosen by a text file with one\n"
-    "label per volume (one per line), e.g. the group of every subject:\n"
-    "     %s -std std_controls.nii -select group.txt=2 zmaps4d.nii\n"
-    "takes the volumes with the label 2, group.txt=1,3 those with 1 or 3, and\n"
-    "group.txt alone those whose label is not 0.\n"
-    "     %s -help\n\n", executable, executable, executable, executable);
-}
+static const char synopsis[] = "\
+[-mean mean.nii] [-std std.nii] [-zscore zscore.csv] \
+[-zscore-txt zscore.txt] [-select labels.txt[=values]] \
+in1.nii ... inx.nii";
+
+static const char description[] = "\
+All files are inputs; the mean image is only written with -mean.\n\
+A 4D file counts as one sample per volume, so\n\
+     %s -mean mean.nii -std std.nii zmaps4d.nii\n\
+gives the mean and standard deviation over its volumes.\n\
+\n\
+-select uses only a part of the volumes, chosen by a text file with one\n\
+label per volume (one per line), e.g. the group of every subject:\n\
+     %s -std std_controls.nii -select group.txt=2 zmaps4d.nii\n\
+takes the volumes with the label 2, group.txt=1,3 those with 1 or 3, and\n\
+group.txt alone those whose label is not 0.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 /* Main program */
 
@@ -85,17 +86,7 @@ int main(int argc, char *argv[])
     FILE *fid;
 
     /* Get arguments */
-    if (ParseArgv(&argc, argv, argTable, 0) || (argc < 2)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0])) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    cat_parse_args(&argc, argv, &usage, 1, -1);
 
     /* every positional argument is an input, nothing is overwritten unless
        it is named after an output option */
@@ -105,13 +96,10 @@ int main(int argc, char *argv[])
     need_std = (std_filename != NULL) || (zscore_filename != NULL) ||
                (zscore_txt_filename != NULL);
 
-    if ((mean_filename == NULL) && !need_std) {
-        (void) fprintf(stderr,
-        "Error: No output requested. Write the mean image with -mean (the last\n"
-        "file of the command line is an input and is not overwritten).\n");
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    if ((mean_filename == NULL) && !need_std)
+        cat_usage_error(argv[0], &usage,
+        "No output requested. Write the mean image with -mean (the last\n"
+        "file of the command line is an input and is not overwritten).");
 
     if (CAT_VolAverageScan(infiles, nfiles, verbose, &res))
         exit(EXIT_FAILURE);

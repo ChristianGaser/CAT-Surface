@@ -30,16 +30,14 @@ ArgvInfo argTable[] = {
 };
 
 
-void
-usage(char *executable)
-{
-    static char *usage_str = "\n\
-Usage: %s surface_file [output_values_file] [-log]\n\
-Calculate local surface area. If a sphere is given the local surface area is based on a re-parameterized tetrahedral sphere.\n\
-If no output values file is given only the total surface area is printed.\n\n";
+static const char synopsis[] = "[options] surface_file [output_values_file]";
 
-     fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+Calculate local surface area. If a sphere is given the local surface area is\n\
+based on a re-parameterized tetrahedral sphere.\n\
+If no output values file is given only the total surface area is printed.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 int
 main(int argc, char *argv[])
@@ -54,28 +52,10 @@ main(int argc, char *argv[])
     Point        points[MAX_POINTS_PER_POLYGON];
     signed char      *point_done;
 
+    cat_parse_args(&argc, argv, &usage, 1, -1);
+
     initialize_argument_processing(argc, argv);
-
-    if (ParseArgv(&argc, argv, argTable, 0) || argc < 2) {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    if (!get_string_argument(NULL, &surface_file)) {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    get_string_argument(NULL, &surface_file);
 
     if (input_graphics_any_format(surface_file, &format,
                     &n_objects, &objects) != OK)

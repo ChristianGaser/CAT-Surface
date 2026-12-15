@@ -15,7 +15,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <bicpl.h>
 #include <ParseArgv.h>
 #include "CAT_NiftiLib.h"
 #include "CAT_Vol.h"
@@ -30,10 +29,10 @@ int debug = 0;            /* Debug mode: save intermediate outputs */
 
 static ArgvInfo argTable[] = {
     {"-fwhm", ARGV_FLOAT, (char *)1, (char *)&fwhm,
-     "Smoothing kernel size in mm (FWHM). Default: 3.0 mm.\n\t\t   This controls the spatial extent of smoothing along the cortical surface."},
+     "Smoothing kernel size in mm (FWHM).\n\t\t   This controls the spatial extent of smoothing along the cortical surface."},
     
     {"-extend", ARGV_FLOAT, (char *)1, (char *)&extend,
-     "Extension outside cortical band in mm. Default: 0.0 (strict GM only).\n\t\t   Setting this > 0 allows smoothing to include voxels slightly outside\n\t\t   the strict GM band (e.g., partial volume voxels in CSF or WM)."},
+     "Extension outside cortical band in mm; 0 means strict GM only.\n\t\t   Setting this > 0 allows smoothing to include voxels slightly outside\n\t\t   the strict GM band (e.g., partial volume voxels in CSF or WM)."},
     
     {"-verbose", ARGV_CONSTANT, (char *)1, (char *)&verbose,
      "Enable verbose mode for detailed output during processing."},
@@ -44,40 +43,36 @@ static ArgvInfo argTable[] = {
     {NULL, ARGV_END, NULL, NULL, NULL}
 };
 
-static void usage(char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s [options] <pve_label.nii> <input.nii> <output.nii>\n\
-\n\
-    This program performs anisotropic smoothing along cortical layers.\n\
-    It smooths data within iso-depth contours (parallel to cortical surface)\n\
-    while preserving the laminar structure and avoiding smoothing across\n\
-    GM/WM or GM/CSF boundaries.\n\
-    \n\
-    The algorithm:\n\
-    1. Computes cortical depth field from the PVE segmentation:\n\
-       phi = WM_distance / (WM_distance + CSF_distance)\n\
-       This gives values from 0 (at WM surface) to 1 (at pial surface).\n\
-    \n\
-    2. For each cortical voxel, applies Gaussian smoothing weighted by:\n\
-       - Euclidean distance (standard spatial Gaussian kernel)\n\
-       - Depth similarity: exp(-(delta_phi)^2 / (2*sigma_depth^2))\n\
-    \n\
-    3. Neighbors with different cortical depths contribute less to smoothing,\n\
-       effectively smoothing along layers rather than across them.\n\
-    \n\
-    This approach is similar to LAYNII's LN_LAYER_SMOOTH but uses a continuous\n\
-    depth field instead of discrete layers for smoother transitions.\n\
-\n\
-    Required inputs:\n\
-        pve_label.nii  - PVE segmentation image (1=CSF, 2=GM, 3=WM with partial volumes)\n\
-        input.nii      - Image to be smoothed (same dimensions as PVE label)\n\
-        output.nii     - Output smoothed image\n\
-\n\
-Options:\n";
+static const char synopsis[] = "[options] <pve_label.nii> <input.nii> <output.nii>";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+This program performs anisotropic smoothing along cortical layers.\n\
+It smooths data within iso-depth contours (parallel to cortical surface)\n\
+while preserving the laminar structure and avoiding smoothing across\n\
+GM/WM or GM/CSF boundaries.\n\
+\n\
+The algorithm:\n\
+1. Computes cortical depth field from the PVE segmentation:\n\
+   phi = WM_distance / (WM_distance + CSF_distance)\n\
+   This gives values from 0 (at WM surface) to 1 (at pial surface).\n\
+\n\
+2. For each cortical voxel, applies Gaussian smoothing weighted by:\n\
+   - Euclidean distance (standard spatial Gaussian kernel)\n\
+   - Depth similarity: exp(-(delta_phi)^2 / (2*sigma_depth^2))\n\
+\n\
+3. Neighbors with different cortical depths contribute less to smoothing,\n\
+   effectively smoothing along layers rather than across them.\n\
+\n\
+This approach is similar to LAYNII's LN_LAYER_SMOOTH but uses a continuous\n\
+depth field instead of discrete layers for smoother transitions.\n\
+\n\
+Required inputs:\n\
+    pve_label.nii  - PVE segmentation image (1=CSF, 2=GM, 3=WM with partial\n\
+                     volumes)\n\
+    input.nii      - Image to be smoothed (same dimensions as PVE label)\n\
+    output.nii     - Output smoothed image\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 int main(int argc, char *argv[])
 {
@@ -88,24 +83,8 @@ int main(int argc, char *argv[])
     double voxelsize[3];
     nifti_image *seg_ptr, *data_ptr;
     
-    /* Initialize argument processing */
-    initialize_argument_processing(argc, argv);
-    
-    /* Parse arguments */
-    if (ParseArgv(&argc, argv, argTable, 0) || (argc < 4)) {
-        usage(argv[0]);
-        fprintf(stderr, "     %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        fprintf(stderr, "     %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    /* Parse arguments; positional arguments after the output are ignored */
+    cat_parse_args(&argc, argv, &usage, 3, -1);
     
     /* Get filenames */
     pve_file = argv[1];
@@ -113,10 +92,8 @@ int main(int argc, char *argv[])
     output_file = argv[3];
     
     /* Validate FWHM */
-    if (fwhm <= 0.0) {
-        fprintf(stderr, "Error: FWHM must be positive (got %g)\n", fwhm);
-        exit(EXIT_FAILURE);
-    }
+    if (fwhm <= 0.0)
+        cat_usage_error(argv[0], &usage, "FWHM must be positive (got %g)", fwhm);
     
     /* Read PVE segmentation */
     if (verbose) fprintf(stderr, "Reading PVE segmentation: %s\n", pve_file);

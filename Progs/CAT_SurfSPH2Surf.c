@@ -28,10 +28,10 @@ int correct_bb = 0;
 ArgvInfo argTable[] = {
   { "-bw", ARGV_INT, (char *) 1, 
   (char *) &bandwidth,
-  "Bandwidth of coefficients for spherical harmonic expansion." },
+  "Has no effect: the bandwidth of the coefficients is read from the SPH file." },
   { "-lim", ARGV_INT, (char *) 1, 
   (char *) &bandwidth_limited,
-  "Limit bandwidth of spherical harmonic expansion." },
+  "Limit bandwidth of spherical harmonic expansion; 0 means no limitation." },
   { "-correct", ARGV_CONSTANT, (char *) TRUE, 
   (char *) &correct_bb,
   "Correct bounding box according to unlimited spherical harmonic expansion. This accounts for the smaller bounding box after applying bandwidth limitation." },
@@ -41,15 +41,13 @@ ArgvInfo argTable[] = {
   { NULL, ARGV_END, NULL, NULL, NULL }
 };
 
-void
-usage(char *executable)
-{
-    static char *usage_str = "\n\
-Usage: %s  SPH.txt output_surface_file [-bw bandwidth -lim bandwidth_limited -correct -n n_points]\n\
-Use spherical harmonic coefficients to create a surface.\n\n\n";
+static const char synopsis[] = "\
+SPH.txt output_surface_file [-bw bandwidth -lim bandwidth_limited -correct -n n_triangles]";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+Use spherical harmonic coefficients to create a surface.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 int
 main(int argc, char *argv[])
@@ -67,28 +65,11 @@ main(int argc, char *argv[])
     object_struct    *objects_polygon_bw, *objects_polygon_full;
    
     /* Call ParseArgv */
-    if (ParseArgv(&argc, argv, argTable, 0) || argc != 3) {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    cat_parse_args(&argc, argv, &usage, 2, 2);
 
     initialize_argument_processing(argc, argv);
-
-    if (!get_string_argument(NULL, &SPH_file) ||
-      !get_string_argument(NULL, &surface_file)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    get_string_argument(NULL, &SPH_file);
+    get_string_argument(NULL, &surface_file);
    
     // read coefficients
     fp = SAFE_FOPEN(SPH_file, "rb");

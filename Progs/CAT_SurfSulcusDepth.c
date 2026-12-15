@@ -24,16 +24,13 @@ ArgvInfo argTable[] = {
   { NULL, ARGV_END, NULL, NULL, NULL }
 };
 
-void
-usage(char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s  surface_file sphere_file output_values_file [-sqrt]\n\n\
-   Calculate sulcus depth based on the euclidean distance between the central surface\n\
-   and its convex hull.\n\n";
+static const char synopsis[] = "surface_file sphere_file output_values_file [-sqrt]";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+Calculate sulcus depth based on the euclidean distance between the central\n\
+surface and its convex hull.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 int
 main(int argc, char *argv[])
@@ -46,29 +43,13 @@ main(int argc, char *argv[])
     double         *depth_values;
     Point        points[MAX_POINTS_PER_POLYGON];
 
+    /* positional arguments after the output are ignored */
+    cat_parse_args(&argc, argv, &usage, 3, -1);
+
     initialize_argument_processing(argc, argv);
-
-    if (ParseArgv(&argc, argv, argTable, 0) || argc < 3) {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    if (!get_string_argument(NULL, &object_file) ||
-      !get_string_argument(NULL, &sphere_file) ||
-      !get_string_argument(NULL, &output_surface_file)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    get_string_argument(NULL, &object_file);
+    get_string_argument(NULL, &sphere_file);
+    get_string_argument(NULL, &output_surface_file);
 
     if (input_graphics_any_format(object_file, &format,
                     &n_objects, &objects) != OK)

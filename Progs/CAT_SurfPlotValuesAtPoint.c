@@ -13,16 +13,13 @@
 #include "CAT_SafeAlloc.h"
 #include "CAT_ArgvCheck.h"
 
-void
-usage(char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s surface_file x y z values1.txt [values2.txt .. valuesn.txt]\n\n\
-   Plot values at coordinate x y z for each file. The object file is used to\n\
-   link the coordinates at the surface model to the values.\n\n";
+static const char synopsis[] = "surface_file x y z values1.txt [values2.txt .. valuesn.txt]";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+Plot values at coordinate x y z for each file. The object file is used to\n\
+link the coordinates at the surface model to the values.\n";
+
+static const CAT_Usage usage = { synopsis, description, NULL };
 
 int
 main(int argc, char *argv[])
@@ -39,42 +36,20 @@ main(int argc, char *argv[])
     Point point;
     char line[256];
 
+    cat_parse_args(&argc, argv, &usage, 4, -1);
+
     initialize_argument_processing(argc, argv);
-
-    /* Arguments are read positionally, so -help has to be caught before the
-       first one is taken for a surface file name. */
-    {
-        int a;
-        for (a = 1; a < argc; a++) {
-            if (equal_strings(argv[a], "-help") || equal_strings(argv[a], "-h")) {
-                usage(argv[0]);
-                exit(EXIT_SUCCESS);
-            }
-        }
-    }
-
-    /* an argument that looks like an option is a typo: the tool takes
-       only positional arguments, so it would be read as a file name */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-    if (!get_string_argument(NULL, &object_file)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    get_string_argument(NULL, &object_file);
+    if (!get_real_argument(0.0, &x))
+        cat_usage_error(argv[0], &usage, "x must be a number, not \"%s\"", argv[2]);
+    if (!get_real_argument(0.0, &y))
+        cat_usage_error(argv[0], &usage, "y must be a number, not \"%s\"", argv[3]);
+    if (!get_real_argument(0.0, &z))
+        cat_usage_error(argv[0], &usage, "z must be a number, not \"%s\"", argv[4]);
 
     if (input_graphics_any_format(object_file, &format,
                     &n_objects, &objects ) != OK)
         exit(EXIT_FAILURE);
-
-    if (!get_real_argument(0.0, &x) ||
-      !get_real_argument(0.0, &y) ||
-      !get_real_argument(0.0, &z)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
 
     n_files = argc - 5;
     

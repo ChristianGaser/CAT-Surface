@@ -47,19 +47,19 @@ static ArgvInfo argTable[] = {
     {"-jac", ARGV_STRING, (char *)1, (char *)&jac_file,
      "Write the Jacobian determinant of the deformation (template grid)."},
     {"-regstr", ARGV_FLOAT, (char *)1, (char *)&opts.regstr,
-     "CAT's optimised shooting: 1 (default) runs every iteration, (0,1) switches\n\t\t\tlevels early (CAT: 0.5); 4: SPM's default schedule."},
+     "CAT's optimised shooting: 1 runs every iteration, (0,1) switches levels\n\t\t\tearly (CAT: 0.5); 4 runs SPM's default schedule."},
     {"-nits", ARGV_INT, (char *)1, (char *)&opts.nits,
      "Maximum number of Gauss-Newton iterations."},
     {"-lowres", ARGV_FLOAT, (char *)1, (char *)&opts.lowres,
      "Coarsest registration resolution in mm."},
     {"-reg-scale", ARGV_FLOAT, (char *)1, (char *)&opts.reg_scale,
-     "Factor on CAT's regularisation (default 0.5, CAT: 1); smaller values allow\n\t\t\tmore local deformation."},
+     "Factor on CAT's regularisation (CAT: 1); smaller values allow more local\n\t\t\tdeformation."},
     {"-affine", ARGV_STRING, (char *)1, (char *)&affine_file,
      "Text file with the 4x4 input-to-template world matrix (CAT's res.Affine);\n\t\t\tdefault: identity, i.e. maps already in template space."},
     {"-lesion", ARGV_STRING, (char *)1, (char *)&lesion_file,
      "Lesion mask on the input grid; the template replaces the tissue there, and\n\t\t\ta label image is ignored there."},
     {"-reg-vx", ARGV_FLOAT, (char *)1, (char *)&reg_vx,
-     "Voxel size of the regulariser in mm; 0 (default) uses the template's\n\t\t\t(CAT always takes its TPM's 1.5 mm)."},
+     "Voxel size of the regulariser in mm; 0 or less uses the template's (CAT\n\t\t\talways takes its TPM's 1.5 mm)."},
     {"-no-hydro", ARGV_CONSTANT, (char *)1, (char *)&no_hydro,
      "Do not model very large ventricles as a class of their own."},
     {"-no-hotspot", ARGV_CONSTANT, (char *)1, (char *)&no_hotspot,
@@ -69,52 +69,35 @@ static ArgvInfo argTable[] = {
     {"-label-weight", ARGV_FLOAT, (char *)1, (char *)&label_weight,
      "Factor on the ML precision 1/sigma^2 of the label residuals; 0.25 has about\n\t\t\tthe regularity of the GM/WM default, larger values deform more."},
     {"-threads", ARGV_INT, (char *)1, (char *)&opts.n_threads,
-     "Number of worker threads (default: the library's)."},
+     "Number of worker threads; 0 or less uses the library's default."},
     {"-verbose", ARGV_CONSTANT, (char *)1, (char *)&opts.verbose,
      "Print CAT's iteration log."},
     {NULL, ARGV_END, NULL, NULL, NULL}};
 
-static void
-usage(const char *executable)
-{
-    CAT_VolShootOpts d;
+static const char synopsis[] = "\
+[options] <GM> <WM> <Template_0> [<Template_1> .. <Template_4>]\n\
+[options] -label <label> <Template_0> [<Template_1> .. <Template_4>]";
 
-    CAT_VolShootOptionsInit(&d);
-    fprintf(stderr,
-            "\nUsage: %s [options] <GM> <WM> <Template_0> [<Template_1> .. <Template_4>]\n"
-            "       %s [options] -label <label> <Template_0> [<Template_1> .. <Template_4>]\n"
-            "          -y <y.nii> [-iy <iy.nii>] [-jac <jac.nii>]\n\n"
-            "Geodesic shooting of GM and WM maps onto a series of five shooting\n"
-            "templates, as CAT12/CAT26 runs it:\n\n"
-            "    %s -y y_sub.nii rp1sub.nii rp2sub.nii Template_0_GS.nii\n\n"
-            "A single template whose name contains _0_ names the series: the other\n"
-            "four replace that with _1_ .. _4_.  Any other name is the final level,\n"
-            "and the coarser ones are derived from it by smoothing.  The maps are\n"
-            "probabilities in [0, 1]; GM and WM are the first two volumes of every\n"
-            "template.\n\n"
-            "Experimental: -label registers a partial-volume label image (0 background,\n"
-            "CSF 1, GM 2, WM 3) instead of the maps, against the label each template\n"
-            "predicts, 1 + GM + 2 WM.  The background takes no part, so no brain mask\n"
-            "is needed.\n\n"
-            "Options (defaults in brackets):\n"
-            "  -regstr <v>     CAT's optimised shooting: 1 all iterations, 0.5 CAT's\n"
-            "                  early level switching; 4 SPM's default schedule [%g]\n"
-            "  -nits <n>       maximum Gauss-Newton iterations [%d]\n"
-            "  -lowres <mm>    coarsest registration resolution [%g]\n"
-            "  -reg-scale <f>  factor on CAT's regularisation (CAT: 1) [%g]\n"
-            "  -affine <file>  4x4 input-to-template world matrix [identity]\n"
-            "  -lesion <file>  lesion mask on the input grid\n"
-            "  -reg-vx <mm>    voxel size of the regulariser [template's]\n"
-            "  -no-hydro       no separate class for very large ventricles\n"
-            "  -no-hotspot     no filtering of Jacobian hot spots\n"
-            "  -label <file>   register this label image instead of the maps\n"
-            "  -label-weight <f>\n"
-            "                  factor on the ML precision of the label term [%g]\n"
-            "  -threads <n>    worker threads\n"
-            "  -verbose        print the iteration log\n\n",
-            executable, executable, executable, d.regstr, d.nits, d.lowres, d.reg_scale,
-            LABEL_WEIGHT);
-}
+static const char description[] = "\
+Geodesic shooting of GM and WM maps onto a series of five shooting\n\
+templates, as CAT12/CAT26 runs it:\n\
+\n\
+    %s -y y_sub.nii rp1sub.nii rp2sub.nii Template_0_GS.nii\n\
+\n\
+A single template whose name contains _0_ names the series: the other\n\
+four replace that with _1_ .. _4_.  Any other name is the final level,\n\
+and the coarser ones are derived from it by smoothing.  The maps are\n\
+probabilities in [0, 1]; GM and WM are the first two volumes of every\n\
+template.\n\
+\n\
+Experimental: -label registers a partial-volume label image (0 background,\n\
+CSF 1, GM 2, WM 3) instead of the maps, against the label each template\n\
+predicts, 1 + GM + 2 WM.  The background takes no part, so no brain mask\n\
+is needed.\n\
+\n\
+At least one of the outputs -y, -iy and -jac is required.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 /* sto_xyz of a header as a row-major double matrix */
 static void
@@ -314,19 +297,19 @@ main(int argc, char *argv[])
     size_t nt;
 
     CAT_VolShootOptionsInit(&opts);
-    if (ParseArgv(&argc, argv, argTable, 0) ||
-        cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    cat_parse_args(&argc, argv, &usage, 1, 7);
     /* GM and WM before the templates, or nothing with a label image */
     n_maps = label_file ? 0 : 2;
-    if (!(argc == n_maps + 2 || argc == n_maps + 6) || (!y_file && !iy_file && !jac_file))
+    if (!(argc == n_maps + 2 || argc == n_maps + 6))
     {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
+        if (label_file)
+            cat_usage_error(argv[0], &usage, "expected 1 or 5 templates with -label, got %d arguments",
+                            argc - 1);
+        cat_usage_error(argv[0], &usage, "expected GM, WM and 1 or 5 templates, got %d arguments",
+                        argc - 1);
     }
+    if (!y_file && !iy_file && !jac_file)
+        cat_usage_error(argv[0], &usage, "at least one of -y, -iy and -jac is required");
     opts.hydro = !no_hydro;
     opts.hotspot = !no_hotspot;
 

@@ -31,7 +31,7 @@ BOOLEAN nosmooth = 0; /* accepted for old scripts; there is no smoothing */
 char *reparam_file = NULL;
 
 /* the argument table */
-ArgvInfo argTable[] = {
+static ArgvInfo argTable[] = {
   {"-sphere", ARGV_STRING, (char *) 1, (char *) &reparam_file,
    "Sphere object for reparameterization."},
   { "-iters", ARGV_INT, (char *) 1, 
@@ -42,7 +42,7 @@ ArgvInfo argTable[] = {
   "Number of triangles for sampled surface." },
   { "-sph", ARGV_CONSTANT, (char *) TRUE,
   (char *) &sph,
-  "Use SPH for FD calculation [default]." },
+  "Use SPH for FD calculation (default)." },
   { "-nosph", ARGV_CONSTANT, (char *) FALSE,
   (char *) &sph,
   "Use direct resampling for FD calculation." },
@@ -55,15 +55,12 @@ ArgvInfo argTable[] = {
   { NULL, ARGV_END, NULL, NULL, NULL }
 };
 
-void
-usage(char *executable)
-{
-    static char *usage_str = "\n\
-Usage: %s surface_file sphere_file output_values_file\n\
-Calculate the fractal dimension.  Output are local FD values.\n\n\n";
+static const char synopsis[] = "[options] surface_file sphere_file output_values_file";
 
-     fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+Calculate the fractal dimension.  Output are local FD values.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 int
 main(int argc, char *argv[])
@@ -75,30 +72,12 @@ main(int argc, char *argv[])
     object_struct    **objects, **sphere_objects, **reparam_objects;
     double         fd;
 
-    /* Call ParseArgv */
-    if (ParseArgv(&argc, argv, argTable, 0) || argc != 4) {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        fprintf(stderr, "   %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    cat_parse_args(&argc, argv, &usage, 3, 3);
 
     initialize_argument_processing(argc, argv);
-
-    if (!get_string_argument(NULL, &surface_file) ||
-      !get_string_argument(NULL, &sphere_file) ||
-      !get_string_argument(NULL, &output_surface_file)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    get_string_argument(NULL, &surface_file);
+    get_string_argument(NULL, &sphere_file);
+    get_string_argument(NULL, &output_surface_file);
 
     if (input_graphics_any_format(surface_file, &format,
                     &n_objects, &objects) != OK)

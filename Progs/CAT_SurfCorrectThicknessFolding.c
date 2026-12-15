@@ -24,18 +24,17 @@ static ArgvInfo argTable[] = {
     {"-slope", ARGV_FLOAT, (char *)TRUE, (char *)&slope, "Thickness-based weighting strength: larger thickness values are corrected more strongly. Applied only for positive mean curvature (convex, i.e. gyral, cortex). 0 disables weighting."},
     {NULL, ARGV_END, NULL, NULL, NULL}};
 
-void usage(char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s   [options] surface_file thickness_file output_thickness_file\n\n\
-   This program corrects cortical thickness that is influenced by folding using\n\
-   the ideas from that paper:\n\
-   Nagehan Demirci, Timothy S. Coalson, Maria A. Holland, David C. Van Essen, Matthew F. Glasser\n\
-   Compensating Cortical Thickness for Cortical Folding-Related Variation\n\
-   https://doi.org/10.1101/2025.05.03.651968.\n";
+static const char synopsis[] = "[options] surface_file thickness_file output_thickness_file";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+This program corrects cortical thickness that is influenced by folding using\n\
+the ideas from that paper:\n\
+Nagehan Demirci, Timothy S. Coalson, Maria A. Holland, David C. Van Essen,\n\
+Matthew F. Glasser\n\
+Compensating Cortical Thickness for Cortical Folding-Related Variation\n\
+https://doi.org/10.1101/2025.05.03.651968.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 int main(int argc, char *argv[])
 {
@@ -46,32 +45,12 @@ int main(int argc, char *argv[])
     object_struct **objects;
     polygons_struct *polygons;
 
-    /* Call ParseArgv */
-    if (ParseArgv(&argc, argv, argTable, 0))
-    {
-        usage(argv[0]);
-        fprintf(stderr, "       %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        fprintf(stderr, "       %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    cat_parse_args(&argc, argv, &usage, 3, -1);
 
     initialize_argument_processing(argc, argv);
-
-    if (!get_string_argument(NULL, &surface_file) ||
-        !get_string_argument(NULL, &thickness_file) ||
-        !get_string_argument(NULL, &output_thickness_file))
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    get_string_argument(NULL, &surface_file);
+    get_string_argument(NULL, &thickness_file);
+    get_string_argument(NULL, &output_thickness_file);
 
     if (input_graphics_any_format(surface_file, &format, &n_objects,
                                   &objects) != OK)

@@ -39,21 +39,19 @@ static ArgvInfo argTable[] = {
   { NULL, ARGV_END, NULL, NULL, NULL }
 };
 
-void
-usage(char *executable)
-{
-        char *usage_str = "\n\
-Usage: CAT_SurfDistance [options] surface_file surface_file2 output_values_file\n\n\
-   or: CAT_SurfDistance [options] -thickness thickness_file surface_file output_values_file\n\
-     Calculate linked or Freesurfer distance between two surfaces with the same number of \n\
-     vertices (i.e. inner and outer surface) on a point-by-point basis.\n\
-     Instead of defining two surfaces you can also use the thickness flag and the central \n\
-     surface to internally create inner and outer surface.\n\
-     This function is primarily thought to estimate the Tfs-distance from Freesurfer for \n\
-     already existing Tpbt-distances from CAT12.\n";
+static const char synopsis[] = "\
+[options] surface_file surface_file2 output_values_file\n\
+[options] -thickness thickness_file surface_file output_values_file";
 
-        fprintf(stderr, "%s", usage_str);
-}
+static const char description[] = "\
+Calculate linked or Freesurfer distance between two surfaces with the same\n\
+number of vertices (i.e. inner and outer surface) on a point-by-point basis.\n\
+Instead of defining two surfaces you can also use the thickness flag and the\n\
+central surface to internally create inner and outer surface.\n\
+This function is primarily thought to estimate the Tfs-distance from\n\
+Freesurfer for already existing Tpbt-distances from CAT12.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 int
 main(int argc, char *argv[])
@@ -68,23 +66,13 @@ main(int argc, char *argv[])
     object_struct **objects, **objects2;
     polygons_struct *polygons, *polygons2;
 
-    /* Call ParseArgv */
-    if (ParseArgv(&argc, argv, argTable, 0) ||
-      ((argc < 4) && (thickness_file == NULL)) ||
-      ((argc < 3) && (thickness_file != NULL))) {
-        usage(argv[0]);
-        fprintf(stderr, "       %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        fprintf(stderr, "       %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    /* two surfaces and the output, or one surface and the output with
+       -thickness */
+    cat_parse_args(&argc, argv, &usage, 2, -1);
+    if ((argc < 4) && (thickness_file == NULL))
+        cat_usage_error(argv[0], &usage,
+                        "expected at least 3 arguments without -thickness, got %d",
+                        argc - 1);
 
     initialize_argument_processing(argc, argv);
 

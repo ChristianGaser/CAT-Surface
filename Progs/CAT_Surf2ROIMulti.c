@@ -65,6 +65,9 @@ static unit_t *g_units = NULL;
 static int g_nunits = 0;
 static char *g_out = NULL;
 
+/* the first error in a -unit argument, reported after parsing */
+static char g_unit_error[512] = "";
+
 static void trim(char *s)
 {
     char *p = s;
@@ -132,7 +135,8 @@ static int parse_unit(char *arg, unit_t *u)
         trim(tok);
         char *eq = strchr(tok, '=');
         if (!eq) {
-            fprintf(stderr, "Bad -unit token: '%s'\n", tok);
+            snprintf(g_unit_error, sizeof(g_unit_error),
+                     "Bad -unit token: '%s'", tok);
             free(buf);
             return 0;
         }
@@ -146,7 +150,8 @@ static int parse_unit(char *arg, unit_t *u)
         else if (!strcmp(key, "vals"))       u->vals       = dup_or_die(val);
         else if (!strcmp(key, "hemi"))       u->hemi       = parse_hemi_value(val);
         else {
-            fprintf(stderr, "Unknown key in -unit: '%s'\n", key);
+            snprintf(g_unit_error, sizeof(g_unit_error),
+                     "Unknown key in -unit: '%s'", key);
             free(buf);
             return 0;
         }
@@ -157,44 +162,72 @@ static int parse_unit(char *arg, unit_t *u)
     free(buf);
 
     if (!u->src_sphere || !u->trg_sphere || !u->annot || !u->vals) {
-        fprintf(stderr, "unit is missing one of: src_sphere, trg_sphere, annot, vals\n");
+        snprintf(g_unit_error, sizeof(g_unit_error),
+                 "unit is missing one of: src_sphere, trg_sphere, annot, vals");
         return 0;
     }
     return 1;
 }
 
-/* ARGV callback to append a unit */
+/* ARGV callback to append a unit. ParseArgv() consumes the key=value list
+   when the handler returns non-zero; an error is kept in g_unit_error and
+   reported by main() after parsing, so that a bad unit is not skipped
+   silently. */
 static int add_unit_cb(char *dst, char *key, char *nextArg)
 {
     (void)dst; (void)key;
     if (!nextArg) {
-        fprintf(stderr, "-unit requires a key=value list.\n");
-        return 1;
+        if (!g_unit_error[0])
+            snprintf(g_unit_error, sizeof(g_unit_error),
+                     "-unit requires a key=value list.");
+        return 0;
     }
+    if (g_unit_error[0])
+        return 1;
 
     unit_t *new_units = (unit_t *) realloc(g_units, sizeof(unit_t) * (g_nunits + 1));
     if (!new_units) {
         fprintf(stderr, "Out of memory.\n");
-        return 1;
+        exit(EXIT_FAILURE);
     }
     g_units = new_units;
     memset(&g_units[g_nunits], 0, sizeof(unit_t));
 
-    if (!parse_unit(nextArg, &g_units[g_nunits])) {
-        return 1;
-    }
-
-    g_nunits++;
-    return 0;
+    if (parse_unit(nextArg, &g_units[g_nunits]))
+        g_nunits++;
+    return 1;
 }
 
 static ArgvInfo argTable[] = {
     { "-unit", ARGV_FUNC,  (char *)add_unit_cb, NULL,
-          "Add a unit: src_sphere=...,trg_sphere=...,annot=...,vals=...[,hemi=lh|rh]" },
-          { "-out",  ARGV_STRING, (char *)1, (char *)&g_out,
-          "Output JSON file" },
+      "Add a unit:\n\
+      src_sphere=...,trg_sphere=...,annot=...,\n\
+        vals=...[,hemi=lh|rh]" },
+    { "-out",  ARGV_STRING, (char *)1, (char *)&g_out,
+      "Output JSON file" },
     { NULL, ARGV_END, NULL, NULL, NULL }
 };
+
+static const char synopsis[] = "\
+-unit src_sphere=...,trg_sphere=...,annot=...,vals=...[,hemi=lh|rh] \
+[-unit ...] -out <output.json>";
+
+static const char description[] = "\
+Resample annotations and compute per-ROI means for several surfaces at once.\n\
+Each -unit describes one surface: the source sphere matching the annotation,\n\
+the target sphere to resample onto, the FreeSurfer .annot file and the\n\
+per-vertex values on the target sphere.  hemi is guessed from the file names\n\
+when it is not given.  Units sharing a hemisphere are merged into one table.\n\
+\n\
+Results are written as JSON keyed by hemisphere, each entry carrying the ROI\n\
+id, name, mean and vertex count.\n\
+\n\
+Example:\n\
+    %s -unit \"src_sphere=lh.sphere.reg.gii,\n\
+        trg_sphere=fsaverage.lh.sphere.gii,annot=lh.aparc.annot,\n\
+        vals=lh.thickness\" -out roi.json\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 static void add_sum_count(roi_stat_t **arr, int *count, int *cap, int id, const char *name, double sum, int add_count)
 {
@@ -240,28 +273,6 @@ static void write_roi_array(FILE *fp, const char *key, roi_stat_t *arr, int coun
     fprintf(fp, "%*s]%s\n", indent, "", trailing_comma ? "," : "");
 }
 
-static void usage(char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s -unit src_sphere=...,trg_sphere=...,annot=...,vals=...[,hemi=lh|rh]\n\
-          [-unit ...] -out <output.json>\n\
-\n\
-    Resample annotations and compute per-ROI means for several surfaces at once.\n\
-    Each -unit describes one surface: the source sphere matching the annotation,\n\
-    the target sphere to resample onto, the FreeSurfer .annot file and the\n\
-    per-vertex values on the target sphere.  hemi is guessed from the file names\n\
-    when it is not given.  Units sharing a hemisphere are merged into one table.\n\
-\n\
-    Results are written as JSON keyed by hemisphere, each entry carrying the ROI\n\
-    id, name, mean and vertex count.\n\
-\n\
-Example:\n\
-    %s -unit src_sphere=lh.sphere.reg.gii,trg_sphere=fsaverage.lh.sphere.gii,\\\n\
-             annot=lh.aparc.annot,vals=lh.thickness -out roi.json\n\n";
-
-    fprintf(stderr, usage_str, executable, executable);
-}
-
 int main(int argc, char *argv[])
 {
     File_formats format = BINARY_FORMAT;
@@ -271,25 +282,15 @@ int main(int argc, char *argv[])
     int roi_cap[3]   = { 0, 0, 0 };
     char *str;
 
-    initialize_argument_processing(argc, argv);
+    /* positional arguments are not used and, as before, ignored */
+    cat_parse_args(&argc, argv, &usage, 0, -1);
 
-    if (ParseArgv(&argc, argv, argTable, 0)) {
-        usage(argv[0]);
-        return EXIT_FAILURE;
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        return EXIT_FAILURE;
-    }
-
-    if (g_nunits < 1 || !g_out) {
-        usage(argv[0]);
-        return EXIT_FAILURE;
-    }
+    if (g_unit_error[0])
+        cat_usage_error(argv[0], &usage, "%s", g_unit_error);
+    if (g_nunits < 1)
+        cat_usage_error(argv[0], &usage, "-unit is required");
+    if (!g_out)
+        cat_usage_error(argv[0], &usage, "-out is required");
 
     /* Write JSON */
     FILE *fp = SAFE_FOPEN(g_out, "w");

@@ -14,6 +14,15 @@
 #include "CAT_SurfaceIO.h"
 #include "CAT_Curvature.h"
 #include "CAT_ArgvCheck.h"
+
+static const char synopsis[] = "surface_file output_values_file";
+
+static const char description[] = "\
+Computes the convexity of a surface at every vertex, the mean position of its\n\
+neighbours relative to the vertex projected onto the vertex normal, and writes\n\
+it to output_values_file.\n";
+
+static const CAT_Usage usage = { synopsis, description, NULL };
   
 int
 main(int argc, char *argv[])
@@ -25,22 +34,11 @@ main(int argc, char *argv[])
     polygons_struct    *polygons;
     double         *convexity;
 
-    initialize_argument_processing(argc, argv);
+    cat_parse_args(&argc, argv, &usage, 2, -1);
 
-    /* an argument that looks like an option is a typo: the tool takes
-       only positional arguments, so it would be read as a file name */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        fprintf(stderr, "Usage: %s  surface_file output_values_file\n",
-            argv[0]);
-        exit(EXIT_FAILURE);
-    }
-    if (!get_string_argument(NULL, &object_file) ||
-      !get_string_argument(NULL, &output_surface_file)) {
-        fprintf(stderr, "Usage: %s  surface_file output_values_file\n",
-            argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    initialize_argument_processing(argc, argv);
+    get_string_argument(NULL, &object_file);
+    get_string_argument(NULL, &output_surface_file);
 
     if (input_graphics_any_format(object_file, &format,
                     &n_objects, &objects) != OK) {

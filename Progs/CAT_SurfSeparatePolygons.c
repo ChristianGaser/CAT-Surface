@@ -14,14 +14,13 @@
 #include "CAT_Separate.h"
 #include "CAT_ArgvCheck.h"
 
-void
-usage(char *executable) {
-    char *usage_str = "\n\
-Usage: %s  surface_file output_surface_file index \n\n\
-   Separates polygons into its disjoint parts. Use a value of -1 for index to write the largest component.\n\n";
+static const char synopsis[] = "surface_file output_surface_file [index]";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+Separates polygons into its disjoint parts. Use a value of -1 for index (the\n\
+default) to write the largest component.\n";
+
+static const CAT_Usage usage = { synopsis, description, NULL };
 
 int
 main(int argc, char *argv[])
@@ -34,23 +33,14 @@ main(int argc, char *argv[])
     object_struct  **object_list, **object, *object2;
     polygons_struct  *polygons;
 
+    cat_parse_args(&argc, argv, &usage, 2, -1);
+
     initialize_argument_processing(argc, argv);
+    get_string_argument(NULL, &input_filename);
+    get_string_argument(NULL, &output_filename);
 
-    /* an argument that looks like an option is a typo: the tool takes
-       only positional arguments, so it would be read as a file name */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-    if( !get_string_argument( NULL, &input_filename ) ||
-      !get_string_argument( NULL, &output_filename ) )
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    get_int_argument(-1, &desired_index);
+    if (!get_int_argument(-1, &desired_index) && argc > 3)
+        cat_usage_error(argv[0], &usage, "index must be an integer, not \"%s\"", argv[3]);
 
     if (input_graphics_any_format(input_filename, &format, &n_objects,
                     &object_list) != OK ||

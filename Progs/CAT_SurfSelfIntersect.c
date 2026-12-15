@@ -18,17 +18,13 @@
 #include "CAT_Intersect.h"
 #include "CAT_ArgvCheck.h"
 
-void
-usage(char *executable)
-{
-    char *usage_str =
-"\nUsage: %s [options] surface_file output_values_file\n\n\
-  Find the number of self-intersections and mark the intersecting\n\
-  triangles in the output_values_file.\n\n";
+static const char synopsis[] = "surface_file output_values_file";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "\
+Find the number of self-intersections and mark the intersecting\n\
+triangles in the output_values_file.\n";
 
+static const CAT_Usage usage = { synopsis, description, NULL };
 
 int
 main(int argc, char** argv)
@@ -44,21 +40,11 @@ main(int argc, char** argv)
     FILE *fp;
     File_formats format;
 
+    cat_parse_args(&argc, argv, &usage, 2, -1);
+
     initialize_argument_processing(argc, argv);
-    /* an argument that looks like an option is a typo: the tool takes
-       only positional arguments, so it would be read as a file name */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        fprintf(stderr, "\nUsage: %s surface_file output_values_file\n",
-                argv[0]);
-        exit(EXIT_FAILURE);
-    }
-    if (!get_string_argument(NULL, &surface_file) ||
-      !get_string_argument(NULL, &out_file)) {
-        fprintf(stderr, "\nUsage: %s surface_file output_values_file\n",
-                argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    get_string_argument(NULL, &surface_file);
+    get_string_argument(NULL, &out_file);
 
     if (input_graphics_any_format(surface_file, &format, &n_objects,
                     &objects) != OK) {

@@ -28,7 +28,8 @@ int iterations = 100;
 int method = 2;
 int remove_intersect = 0;
 int legacy_pial = 0;
-/* Profile placement: negative values keep the library defaults */
+/* Profile placement: set from CAT_PialWhiteOptionsInit() in main();
+   negative values keep the library defaults */
 double valley_depth = -1.0;
 double search_out = -1.0;
 int pial_iterations = -1;
@@ -38,27 +39,29 @@ static ArgvInfo argTable[] = {
     {"-w1", ARGV_FLOAT, (char *)TRUE, (char *)&w1,
      "Set internal smoothness weight (w1)."},
     {"-w2", ARGV_FLOAT, (char *)TRUE, (char *)&w2,
-     "Set gradient alignment weight (w2)."},
+     "Set gradient alignment weight (w2): attraction to edges."},
     {"-w3", ARGV_FLOAT, (char *)TRUE, (char *)&w3,
-     "Set balloon force weight (w3)."},
+     "Set balloon force weight (w3), based on the distance to the isovalue."},
     {"-sigma", ARGV_FLOAT, (char *)TRUE, (char *)&sigma,
      "Define sigma for smoothing the displacement field."},
     {"-iter", ARGV_INT, (char *)TRUE, (char *)&iterations,
      "Set number of deformation iterations."},
     {"-method", ARGV_INT, (char *)TRUE, (char *)&method,
      "Start surfaces: 0 = central +/- half thickness for both, 1 = ADE streamlines\n\
-                 for both, 2 = ADE for white, thickness for pial (default)."},
+                 for both, 2 = ADE for white, thickness for pial."},
     {"-legacy-pial", ARGV_CONSTANT, (char *)TRUE, (char *)&legacy_pial,
      "Deform the pial surface with the balloon-force deformation instead of\n\
                  placing it by profile search."},
     {"-valley-depth", ARGV_FLOAT, (char *)TRUE, (char *)&valley_depth,
      "Rise above the running minimum of the label profile that ends a valley\n\
-                 (glued sulcus) in profile placement (default 0.05)."},
+                 (glued sulcus) in profile placement; a negative value keeps the\n\
+                 library default."},
     {"-pial-search", ARGV_FLOAT, (char *)TRUE, (char *)&search_out,
-     "Outward search distance along the normal in mm for profile placement\n\
-                 (default 2.0)."},
+     "Outward search distance along the normal in mm for profile placement;\n\
+                 a negative value keeps the library default."},
     {"-pial-iter", ARGV_INT, (char *)TRUE, (char *)&pial_iterations,
-     "Number of iterations of profile placement (default 60)."},
+     "Number of iterations of profile placement; a negative value keeps the\n\
+                 library default."},
     {"-remove_intersect", ARGV_CONSTANT, (char *)TRUE, (char *)&remove_intersect,
      "Remove self-intersections of the resulting pial and white surfaces.\n\
                  The mesh topology is preserved, i.e. both surfaces keep their\n\
@@ -67,44 +70,33 @@ static ArgvInfo argTable[] = {
      "Enable verbose output."},
     {NULL, ARGV_END, NULL, NULL, NULL}};
 
-/* -----------------------------------------------
- * Print usage/help text
- * ----------------------------------------------- */
-static void
-usage(const char *executable)
-{
-    fprintf(stderr,
-            "\nUsage: %s surface_file thickness_file label_file "
-            "output_pial_file output_white_file\n"
-            "\n"
-            "Estimate pial and white matter surfaces from a central surface using:\n"
-            "- Cortical thickness values.\n"
-            "- A label image that encodes tissue classes.\n\n"
-            "This tool performs the following steps:\n"
-            "1. Start surfaces: by default the white surface follows the\n"
-            "   streamlines of an adaptive diffusion equation (ADE) and the\n"
-            "   pial surface starts at central surface + half thickness.\n"
-            "2. Smooth pial surface with curvature-guided correction.\n"
-            "3. Deform the white surface using the image intensity and\n"
-            "   gradient field.\n"
-            "4. Place the pial surface by searching the label profile along\n"
-            "   each normal for the CSF/GM boundary (1.5), or for the bottom\n"
-            "   of the valley where a glued sulcus never reaches it.  Facing\n"
-            "   sulcal walls meet in the middle.  Use -legacy-pial to deform\n"
-            "   the pial surface together with the white surface instead.\n\n"
-            "Key deformation forces:\n"
-            "  -w1     Internal smoothness term (e.g. 0.1).\n"
-            "  -w2     Gradient alignment force (edges attraction).\n"
-            "  -w3     Balloon force, based on isovalue distance.\n"
-            "  -sigma  Controls displacement smoothing.\n"
-            "  -method Start surfaces (ADE or thickness-based).\n"
-            "  -iter   Number of iterations (e.g. 50).\n\n"
-            "Use -remove_intersect to repair self-intersections of the resulting\n"
-            "pial and white surfaces.  This preserves the mesh topology, so the\n"
-            "vertex correspondence with the central surface (and thus the\n"
-            "per-vertex thickness) stays valid.\n\n",
-            executable);
-}
+static const char synopsis[] =
+    "[options] surface_file thickness_file label_file output_pial_file output_white_file";
+
+static const char description[] = "\
+Estimate pial and white matter surfaces from a central surface using:\n\
+- Cortical thickness values.\n\
+- A label image that encodes tissue classes.\n\
+\n\
+This tool performs the following steps:\n\
+1. Start surfaces: by default the white surface follows the\n\
+   streamlines of an adaptive diffusion equation (ADE) and the\n\
+   pial surface starts at central surface + half thickness.\n\
+2. Smooth pial surface with curvature-guided correction.\n\
+3. Deform the white surface using the image intensity and\n\
+   gradient field.\n\
+4. Place the pial surface by searching the label profile along\n\
+   each normal for the CSF/GM boundary (1.5), or for the bottom\n\
+   of the valley where a glued sulcus never reaches it.  Facing\n\
+   sulcal walls meet in the middle.  Use -legacy-pial to deform\n\
+   the pial surface together with the white surface instead.\n\
+\n\
+Use -remove_intersect to repair self-intersections of the resulting\n\
+pial and white surfaces.  This preserves the mesh topology, so the\n\
+vertex correspondence with the central surface (and thus the\n\
+per-vertex thickness) stays valid.\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 /* -----------------------------------------------
  * Main entry point
@@ -120,33 +112,28 @@ int main(int argc, char *argv[])
     polygons_struct *polygons;
     object_struct **object_list;
 
-    /* Parse optional flags */
-    if (ParseArgv(&argc, argv, argTable, 0))
+    /* Start the profile options from the library defaults so that -help
+       shows them; a negative value on the command line keeps the default. */
     {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
+        CAT_PialWhiteOptions lib;
+
+        CAT_PialWhiteOptionsInit(&lib);
+        valley_depth = lib.profile.valley_depth;
+        search_out = lib.profile.search_out;
+        pial_iterations = lib.profile.iterations;
     }
 
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    /* Parse optional flags */
+    cat_parse_args(&argc, argv, &usage, 5, -1);
 
     initialize_argument_processing(argc, argv);
 
     /* Positional arguments */
-    if (!get_string_argument(NULL, &src_file) ||
-        !get_string_argument(NULL, &values_file) ||
-        !get_string_argument(NULL, &label_file) ||
-        !get_string_argument(NULL, &pial_file) ||
-        !get_string_argument(NULL, &white_file))
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    get_string_argument(NULL, &src_file);
+    get_string_argument(NULL, &values_file);
+    get_string_argument(NULL, &label_file);
+    get_string_argument(NULL, &pial_file);
+    get_string_argument(NULL, &white_file);
 
     /* Load central surface */
     if (input_graphics_any_format(src_file, &format, &n_objects,

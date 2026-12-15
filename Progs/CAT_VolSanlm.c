@@ -25,46 +25,38 @@ double strength = 1.0;
 static
 ArgvInfo argTable[] = {
     {"-rician", ARGV_CONSTANT, (char *) 1, (char *) &is_rician,
-         "Use Rician noise estimation. MRIs can have Gaussian or Rician distributed noise with uniform or nonuniform variance across the image. If SNR is high enough (>3) noise can be well approximated by Gaussian noise in the foreground. However, for SENSE reconstruction or DTI data a Rician distribution is expected. Please note that the Rician noise estimation is sensitive for large signals in the neighbourhood and can lead to artefacts (e.g. cortex can be affected by very high values in the scalp or in blood vessels."},
+         "Use Rician noise estimation. Recommended for MRI data with non-Gaussian noise distribution. MRIs can have Gaussian or Rician distributed noise with uniform or nonuniform variance across the image. If SNR is high enough (>3) noise can be well approximated by Gaussian noise in the foreground. However, for SENSE reconstruction or DTI data a Rician distribution is expected. Please note that the Rician noise estimation is sensitive for large signals in the neighbourhood and can lead to artefacts (e.g. cortex can be affected by very high values in the scalp or in blood vessels)."},
     {"-strength", ARGV_FLOAT, (char *) 1, (char *) &strength,
          "Scales filter strength. Values >1 increase smoothing; values <1 reduce it."},
      {NULL, ARGV_END, NULL, NULL, NULL}
 };
 
-void usage(char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s [options] <input.nii> [<output_denoised.nii>]\n\
+static const char synopsis[] = "[options] <input.nii> [<output_denoised.nii>]";
+
+static const char description[] = "\
+This program applies a 3D Spatial-Adaptive Non-Local Means (SA-NLM) filter to\n\
+reduce noise in medical images, particularly MRI scans. It extends the\n\
+Non-Local Means filter by incorporating spatial adaptation to improve\n\
+denoising while preserving structural details.\n\
 \n\
-    This program applies a 3D Spatial-Adaptive Non-Local Means (SA-NLM) filter to\n\
-    reduce noise in medical images, particularly MRI scans. It extends the Non-Local Means\n\
-    filter by incorporating spatial adaptation to improve denoising while preserving\n\
-    structural details.\n\
+The filtering process includes:\n\
 \n\
-    The filtering process includes:\n\
+1. **Noise Estimation:**\n\
+   - Determines noise characteristics in the image.\n\
+   - Supports both Gaussian and Rician noise models (see -rician option).\n\
 \n\
-    1. **Noise Estimation:**\n\
-       - Determines noise characteristics in the image.\n\
-       - Supports both Gaussian and Rician noise models (see -rician option).\n\
+2. **Patch-Based Similarity Computation:**\n\
+   - Compares intensity patches across the image to find similar structures.\n\
+   - Assigns adaptive weights based on local noise variance.\n\
 \n\
-    2. **Patch-Based Similarity Computation:**\n\
-       - Compares intensity patches across the image to find similar structures.\n\
-       - Assigns adaptive weights based on local noise variance.\n\
-\n\
-    3. **Denoising with Spatial Adaptation:**\n\
-       - Enhances edge preservation and reduces artifacts.\n\
-       - Adapts filtering strength depending on anatomical features.\n\
-\n\
-Options:\n\
-    -rician                  Use Rician noise estimation. Recommended for MRI data \n\
-                             with non-Gaussian noise distribution.\n\
-     -strength <float>       Scale filter strength (default: 1.0).\n\
+3. **Denoising with Spatial Adaptation:**\n\
+   - Enhances edge preservation and reduces artifacts.\n\
+   - Adapts filtering strength depending on anatomical features.\n\
 \n\
 Example:\n\
-    %s -rician input.nii output_denoised.nii\n\n";
-    
-    fprintf(stderr, usage_str, executable, executable);
-}
+    %s -rician input.nii output_denoised.nii\n";
+
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 
 /* Main program */
@@ -77,20 +69,8 @@ int main(int argc, char *argv[])
     double voxelsize[3];
     nifti_image *nii_ptr;
     
-    if (ParseArgv(&argc, argv, argTable, 0) ||(argc < 2)) {
-        usage(argv[0]);
-        (void) fprintf(stderr, "     %s -help\n\n", argv[0]);
-         exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        (void) fprintf(stderr, "     %s -help\n\n", argv[0]);
-         exit(EXIT_FAILURE);
-    }
+    /* positional arguments after the output are ignored */
+    cat_parse_args(&argc, argv, &usage, 1, -1);
     
     infile  = argv[1];
 
@@ -113,8 +93,7 @@ int main(int argc, char *argv[])
                 free(base);
             }
         #else
-            usage(argv[0]);
-            return( 1 );
+            cat_usage_error(argv[0], &usage, "<output_denoised.nii> is required on this platform");
         #endif
     }
     

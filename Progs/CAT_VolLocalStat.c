@@ -38,13 +38,20 @@ int    verbose            = 0;
 static
 ArgvInfo argTable[] = {
     {"-stat", ARGV_INT, (char *) 1, (char *) &stat_func,
-         "Statistic function: 0=mean, 1=min, 2=max, 3=std, 7=median, 12=close, 13=open (default: 0=mean)."},
+         "Statistic function:\n\
+          0: mean\n\
+          1: min (erosion)\n\
+          2: max (dilation)\n\
+          3: std\n\
+          7: median\n\
+         12: close (grey closing: max then min)\n\
+         13: open (grey opening: min then max)"},
     {"-dist", ARGV_INT, (char *) 1, (char *) &dist,
-         "Search distance from voxel center in voxels (1..10, default: 1)."},
+         "Search distance from voxel center in voxels (1..10)."},
     {"-iter", ARGV_INT, (char *) 1, (char *) &iters,
-         "Number of iterations (default: 1)."},
+         "Number of iterations."},
     {"-euclid", ARGV_CONSTANT, (char *) 1, (char *) &use_euclidean_dist,
-         "Use Euclidean distance instead of block distance (default: block)."},
+         "Use Euclidean distance instead of block distance."},
     {"-oriented", ARGV_CONSTANT, (char *) 1, (char *) &oriented,
          "Run the median over a sheetness-oriented neighbourhood instead of an\n\
          isotropic one (-stat 7 only).  An isotropic median penalizes boundary\n\
@@ -62,29 +69,31 @@ ArgvInfo argTable[] = {
          the dip through a tight sulcus long after the label map committed to\n\
          pure GM.  Must have the same dimensions as the input."},
     {"-sheet-sigma-min", ARGV_FLOAT, (char *) 1, (char *) &sheet_sigma_min,
-         "Smallest scale of the sheetness filter in mm (default: 0.3)."},
+         "Smallest scale of the sheetness filter in mm."},
     {"-sheet-sigma-max", ARGV_FLOAT, (char *) 1, (char *) &sheet_sigma_max,
-         "Largest scale of the sheetness filter in mm (default: 1.0)."},
+         "Largest scale of the sheetness filter in mm."},
     {"-sheet-scales", ARGV_INT, (char *) 1, (char *) &sheet_scales,
-         "Number of log-spaced sheetness scales (default: 3)."},
+         "Number of log-spaced sheetness scales."},
     {"-sheet-polarity", ARGV_INT, (char *) 1, (char *) &sheet_polarity,
-         "1 = bright sheets, -1 = dark sheets, 0 = either (default)."},
+         "1 = bright sheets, -1 = dark sheets, 0 = either."},
     {"-sheet-strength", ARGV_FLOAT, (char *) 1, (char *) &sheet_strength,
-         "Overall gain on the sheetness before it is used (default: 1.0).\n\
+         "Overall gain on the sheetness before it is used.\n\
          0 reproduces the isotropic filter exactly.  Values above 1 amplify a\n\
          response too weak to matter: the oriented median admits every neighbour\n\
-         unless the sheetness exceeds 0.5, so a map peaking at 0.5 leaves it\n\
-         bit-identical to the isotropic median.  Reaching 0.5 is only where it\n\
-         starts to differ, though: a one-voxel sheet has 9 of 27 neighbours in\n\
-         its own plane, and the 8 edge neighbours that would outvote them drop\n\
-         out only at a sheetness of 1, so the median returns the sheet value\n\
-         only once the response saturates.  Check the map with CAT_VolSheetness\n\
-         and set this to about 1/max, not 0.6/max.  The noise floor is amplified\n\
+         unless the sheetness exceeds the cutoff (-sheet-cutoff), so a map\n\
+         peaking at the cutoff leaves it bit-identical to the isotropic median.\n\
+         Reaching the cutoff is only where it starts to differ, though: a\n\
+         one-voxel sheet has 9 of 27 neighbours in its own plane, and the 8 edge\n\
+         neighbours that would outvote them drop out only at twice the cutoff,\n\
+         so the median returns the sheet value only from there.  Check the map\n\
+         with CAT_VolSheetness and set this to about 2*cutoff/max, not just\n\
+         above cutoff/max.  The noise floor is amplified\n\
          along with the sheets, and the strongest responses -- not necessarily\n\
          the sulci -- come up first, so watch the map rather than guessing.\n\
          Lowering -c in CAT_VolSheetness is the principled alternative."},
     {"-sheet-cutoff", ARGV_FLOAT, (char *) 1, (char *) &sheet_cutoff,
-         "Admission cutoff of the oriented median (default: 0.10).  A neighbour\n\
+         "Admission cutoff of the oriented median; 0 selects the built-in\n\
+         default of 0.10.  A neighbour\n\
          at offset d is admitted when s*(dhat.n)^2 < cutoff, so the three\n\
          neighbour classes drop out in turn: the 6 face neighbours at s = cutoff,\n\
          the 12 edge neighbours at s = 2*cutoff, the 8 corners at s = 3*cutoff.\n\
@@ -102,49 +111,37 @@ ArgvInfo argTable[] = {
     {NULL, ARGV_END, NULL, NULL, NULL}
 };
 
-void usage(char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s [options] <input.nii> [<output.nii>]\n\
+static const char synopsis[] = "[options] <input.nii> [<output.nii>]";
+
+static const char description[] = "\
+Apply local statistics to a 3D NIfTI volume. For each voxel the chosen\n\
+statistic (-stat) is computed over a neighbourhood defined by the search\n\
+distance and, optionally, restricted to an Euclidean sphere.\n\
 \n\
-    Apply local statistics to a 3D NIfTI volume. For each voxel the chosen\n\
-    statistic is computed over a neighbourhood defined by the search distance\n\
-    and, optionally, restricted to an Euclidean sphere.\n\
+With -oriented the median runs over a neighbourhood oriented by a Hessian\n\
+sheetness filter (see CAT_VolSheetness): a neighbour at offset d is admitted\n\
+only when s*(dhat.n)^2 < cutoff, with s the local sheetness, n the local\n\
+sheet normal and cutoff set by -sheet-cutoff.  At s = 0 every neighbour is\n\
+admitted and the operator is the plain isotropic median.\n\
 \n\
-    Available statistics (-stat):\n\
-        0  mean     (default)\n\
-        1  min      (erosion)\n\
-        2  max      (dilation)\n\
-        3  std\n\
-        7  median\n\
-       12  close    (grey closing: max then min)\n\
-       13  open     (grey opening: min then max)\n\
+The 9 offsets lying in the sheet plane are always admitted; the other three\n\
+classes drop out at s = cutoff (6 faces), s = 2*cutoff (12 edges) and\n\
+s = 3*cutoff (8 corners).  A one-voxel-thick sheet puts the sheet value on\n\
+the 9 in-plane offsets only, so it survives the median from s = 2*cutoff\n\
+upwards, where those 9 first make up half the admitted set.\n\
 \n\
-\n\
-    With -oriented the median runs over a neighbourhood oriented by a Hessian\n\
-    sheetness filter (see CAT_VolSheetness): a neighbour at offset d is admitted\n\
-    only when s*(dhat.n)^2 < cutoff, with s the local sheetness, n the local\n\
-    sheet normal and cutoff set by -sheet-cutoff.  At s = 0 every neighbour is\n\
-    admitted and the operator is the plain isotropic median.\n\
-\n\
-    The 9 offsets lying in the sheet plane are always admitted; the other three\n\
-    classes drop out at s = cutoff (6 faces), s = 2*cutoff (12 edges) and\n\
-    s = 3*cutoff (8 corners).  A one-voxel-thick sheet puts the sheet value on\n\
-    the 9 in-plane offsets only, so it survives the median from s = 2*cutoff\n\
-    upwards, where those 9 first make up half the admitted set.\n\
-\n\
-    So the two numbers to match are the cutoff and the response your data\n\
-    actually produces: write the map with CAT_VolSheetness, and pick a cutoff of\n\
-    about half the sheetness your sulci reach.  If the effect is confined to a\n\
-    thin rim around the strongest responses, the cutoff is too high for the map;\n\
-    lower it, or raise -sheet-strength, or widen the scale range.\n\
+So the two numbers to match are the cutoff and the response your data\n\
+actually produces: write the map with CAT_VolSheetness, and pick a cutoff of\n\
+about half the sheetness your sulci reach.  If the effect is confined to a\n\
+thin rim around the strongest responses, the cutoff is too high for the map;\n\
+lower it, or raise -sheet-strength, or widen the scale range.\n\
 \n\
 Example:\n\
     %s -stat 7 -dist 2 -iter 3 input.nii output.nii\n\
-    %s -stat 7 -oriented -guide t1_corr.nii label.nii label_filtered.nii\n\n";
+    %s -stat 7 -oriented -guide t1_corr.nii \\\n\
+        label.nii label_filtered.nii\n";
 
-    fprintf(stderr, usage_str, executable, executable, executable);
-}
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 /* Return a short name for the selected statistic (used for auto-naming). */
 static const char *
@@ -174,36 +171,21 @@ main(int argc, char *argv[])
     float *guide = NULL, *sheetness = NULL, *normal = NULL;
     nifti_image *guide_ptr = NULL;
 
-    /* Parse arguments */
-    if (ParseArgv(&argc, argv, argTable, 0) || (argc < 2)) {
-        usage(argv[0]);
-        (void) fprintf(stderr, "     %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        (void) fprintf(stderr, "     %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    /* Parse arguments; positional arguments after the output are ignored */
+    cat_parse_args(&argc, argv, &usage, 1, -1);
 
     infile = argv[1];
 
-    if (oriented && stat_func != F_MEDIAN) {
-        fprintf(stderr, "Error: -oriented is only implemented for -stat 7 (median).\n");
-        exit(EXIT_FAILURE);
-    }
+    if (oriented && stat_func != F_MEDIAN)
+        cat_usage_error(argv[0], &usage,
+                        "-oriented is only implemented for -stat 7 (median).");
 
     /* Validate stat_func */
     if (stat_func != F_MEAN && stat_func != F_MIN && stat_func != F_MAX &&
         stat_func != F_STD  && stat_func != F_MEDIAN &&
-        stat_func != F_CLOSE && stat_func != F_OPEN) {
-        fprintf(stderr, "Error: unsupported statistic function %d.\n", stat_func);
-        exit(EXIT_FAILURE);
-    }
+        stat_func != F_CLOSE && stat_func != F_OPEN)
+        cat_usage_error(argv[0], &usage, "unsupported statistic function %d.",
+                        stat_func);
 
     if (verbose) {
         fprintf(stdout, "Applying local %s filter (dist=%d, iter=%d, %s) to %s\n",
@@ -303,8 +285,7 @@ main(int argc, char *argv[])
             free(base);
         }
 #else
-        usage(argv[0]);
-        return EXIT_FAILURE;
+        cat_usage_error(argv[0], &usage, "<output.nii> is required on this platform");
 #endif
     }
 

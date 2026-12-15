@@ -61,10 +61,10 @@ static ArgvInfo argTable[] = {
      "Disable blood-vessel correction before thickness estimation."},
 
     {"-no-bvc", ARGV_CONSTANT, (char *)0, (char *)&blood_vessel_correction,
-     "Disable blood-vessel correction before thickness estimation."},
+     "Same as -no-blood-vessel-correction."},
 
     {"-n-avgs", ARGV_INT, (char *)1, (char *)&n_avgs,
-     "Number of averages for distance estimation (library default 5). Used for averaging\n\
+     "Number of averages for distance estimation. Used for averaging\n\
     the distances in White Matter (WM) and Cerebrospinal Fluid (CSF) to obtain a\n\
     less noisy measure. A higher number results in smoother but potentially less\n\
     accurate measures."},
@@ -111,8 +111,8 @@ static ArgvInfo argTable[] = {
      but a correct one can never be inflated."},
 
     {"-barrier-local", ARGV_FLOAT, (char *)1, (char *)&barrier_local,
-     "FWHM in mm over which the gate follows regional thickness (library default\n\
-     0, i.e. one global gate; the regional form measured neutral on three subjects).\n\
+     "FWHM in mm over which the gate follows regional thickness; 0 means one\n\
+     global gate (the regional form measured neutral on three subjects).\n\
      Cortex is not one thickness - occipital runs near 2 mm while insular \n\
      and temporal reach 3.5 mm - so a single gate is at once too high for the \n\
      thin regions, where two glued 2 mm banks imply only 4 mm and never reach it,\n\
@@ -121,8 +121,8 @@ static ArgvInfo argTable[] = {
      varying gate leaves no boundary to see."},
 
     {"-barrier-ramp", ARGV_FLOAT, (char *)1, (char *)&barrier_ramp,
-     "Width over which the gate fades in, as a fraction of the gate itself\n\
-     (library default 0.5; 0 restores a hard threshold). A hard threshold\n\
+     "Width over which the gate fades in, as a fraction of the gate itself;\n\
+     0 restores a hard threshold. A hard threshold\n\
      switches the correction on between one voxel and its neighbour, so on a\n\
      thick cortex - where much of the band sits near the gate - capped and\n\
      uncapped tissue end up side by side and the seam shows in the thickness\n\
@@ -130,8 +130,8 @@ static ArgvInfo argTable[] = {
      changing what is corrected well above the gate or left alone well below."},
 
     {"-barrier-gmtpct", ARGV_FLOAT, (char *)1, (char *)&barrier_gmtpct,
-     "Percentile below which the thickness proxy is averaged (library default\n\
-     90; 100 gives a plain mean). The proxy dist_WM + dist_CSF runs high\n\
+     "Percentile below which the thickness proxy is averaged; 100 gives a\n\
+     plain mean. The proxy dist_WM + dist_CSF runs high\n\
      because the glued sulci the gate exists to find sit in its upper tail, and\n\
      a median only limits their influence - it still sits inside a distribution\n\
      they have skewed. Cutting the tail off and averaging what is left tracks\n\
@@ -140,19 +140,19 @@ static ArgvInfo argTable[] = {
      against 0.102 for a median."},
 
     {"-barrier-gmtfactor", ARGV_FLOAT, (char *)1, (char *)&barrier_gmtfactor,
-     "Multiple of the reference thickness at which the gate sits (library default 1.5; 0 or\n\
-     less disables the gate). This is the criterion in its natural form: a glued\n\
-     sulcus is two cortices back to back, so the threshold belongs at twice the\n\
-     typical thickness of the brain being processed, not at a fixed millimetre\n\
-     value that is only right for the cortex it was tuned on. The median is\n\
-     taken over dist_WM + dist_CSF inside the GM band - for a band of locally\n\
-     constant thickness those are complementary and sum to it exactly - and a\n\
-     median is unmoved by the glued minority the gate exists to catch. Use\n\
-     -barrier-gmtmax to override it with an absolute value."},
+     "Multiple of the reference thickness at which the gate sits; 0 disables\n\
+     the gate. This is the criterion in its natural form: a glued\n\
+     sulcus is two cortices back to back, so the threshold belongs at a multiple\n\
+     of the typical thickness of the brain being processed, not at a fixed\n\
+     millimetre value that is only right for the cortex it was tuned on. The\n\
+     reference is the mean of dist_WM + dist_CSF inside the GM band below the\n\
+     -barrier-gmtpct percentile - for a band of locally constant thickness those\n\
+     are complementary and sum to it exactly. Use -barrier-gmtmax to override it\n\
+     with an absolute value."},
 
     {"-barrier-gmtref", ARGV_FLOAT, (char *)1, (char *)&barrier_gmtref,
-     "Reference thickness the gate is a multiple of, in mm (default 0 =\n\
-     estimate it from this label map). Pass the value -barrier-ref-only printed\n\
+     "Reference thickness the gate is a multiple of, in mm; 0 estimates it\n\
+     from this label map. Pass the value -barrier-ref-only printed\n\
      for both hemispheres, averaged, so that both are gated by the same\n\
      criterion. The estimate differs by up to 10% between the hemispheres of a\n\
      subject, mostly because they contain different amounts of fused sulci.\n\
@@ -166,8 +166,8 @@ static ArgvInfo argTable[] = {
      the one that run would derive. No output files are written or needed."},
 
     {"-barrier-gmtmax", ARGV_FLOAT, (char *)1, (char *)&barrier_gmtmax,
-     "Absolute override for the gate, in mm (default 0 = derive it from\n\
-     -barrier-gmtfactor and the data). This is the gate that matters. A glued sulcus\n\
+     "Absolute override for the gate, in mm; 0 derives it from\n\
+     -barrier-gmtfactor and the data. This is the gate that matters. A glued sulcus\n\
      does not merely look thick, it looks like two cortices back to back - 5-6\n\
      mm where 2-3 mm is normal - so the implied thickness at the voxel,\n\
      dist_WM + dist_CSF, separates the two populations cleanly. Gating on the\n\
@@ -176,7 +176,7 @@ static ArgvInfo argTable[] = {
 
     {"-barrier-dmin", ARGV_FLOAT, (char *)1, (char *)&barrier_dmin,
      "Only bound a CSF distance that is already implausible for real cortex, in\n\
-     mm (default 2.0; 0 disables the gate). Bounding a distance always shrinks\n\
+     mm; 0 disables the gate. Bounding a distance always shrinks\n\
      the thickness, so without this the barrier lowers GMT wherever it happens\n\
      to fire and the mean thickness of the whole brain becomes a readout of how\n\
      often that was - which makes the mean move with -barrier-q, exactly the\n\
@@ -186,23 +186,23 @@ static ArgvInfo argTable[] = {
      normally-thick cortex untouched."},
 
     {"-barrier-q", ARGV_FLOAT, (char *)1, (char *)&barrier_q,
-     "Shock threshold of the medial set (library default 0.7).\n\
+     "Shock threshold of the medial set.\n\
      Lower is stricter and gives a thinner midline."},
 
     {"-barrier-tmin", ARGV_FLOAT, (char *)1, (char *)&barrier_tmin,
-     "Ignore collisions closer than this to the WM boundary, in mm (default\n\
-     0.5). This is what stops the barrier carving into thin cortex from the\n\
-     inside."},
+     "Ignore collisions closer than this to the WM boundary, in mm. This is\n\
+     what stops the barrier carving into thin cortex from the inside."},
 
     {"-barrier-halfwidth", ARGV_FLOAT, (char *)1, (char *)&barrier_halfwidth,
-     "Half the width of the CSF sheet the barrier stands for, in mm (default 0,\n\
-     which selects one voxel, because the collision test admits a band about\n\
-     two voxels across). The distance transform measures to the medial\n\
+     "Half the width of the CSF sheet the barrier stands for, in mm; 0 selects\n\
+     one voxel, because the collision test admits a band about two voxels\n\
+     across. The distance transform measures to the medial\n\
      voxel centre while the grey matter ends at that sheet's surface, so the raw\n\
      distance is short by half its width."},
 
     {"-oriented-cutoff", ARGV_FLOAT, (char *)1, (char *)&oriented_cutoff,
-     "Admission cutoff of the oriented medians (default 0.10). A neighbour at\n\
+     "Admission cutoff of the oriented medians; 0 selects the built-in cutoff\n\
+     of 0.10. A neighbour at\n\
      offset d is admitted when sheetness*(dhat.n)^2 < cutoff, so the 6 face\n\
      neighbours drop out at sheetness = cutoff, the 12 edge neighbours at\n\
      2*cutoff and the 8 corners at 3*cutoff, while the 9 offsets in the sheet\n\
@@ -230,72 +230,69 @@ static ArgvInfo argTable[] = {
 
     {NULL, ARGV_END, NULL, NULL, NULL}};
 
-private void usage(char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s [options] <input.nii> <output_GMT.nii> <output_PPM.nii>\n\
-                    [<output_WMD.nii> <output_CSD.nii>]\n\
+static const char synopsis[] = "[options] <input.nii> <output_GMT.nii> <output_PPM.nii> [<output_WMD.nii> <output_CSD.nii>]";
+
+static const char description[] = "\
+Projection-based cortical thickness and percentage position mapping (PPM)\n\
+from a PVE label image (CSF=1, GM=2, WM=3), after:\n\
 \n\
-    Projection-based cortical thickness and percentage position mapping (PPM)\n\
-    from a PVE label image (CSF=1, GM=2, WM=3), after:\n\
+    Dahnke R, Yotter RA, Gaser C.\n\
+    Cortical thickness and central surface estimation.\n\
+    Neuroimage. 2013 Jan 15;65:336-48.\n\
 \n\
-        Dahnke R, Yotter RA, Gaser C.\n\
-        Cortical thickness and central surface estimation.\n\
-        Neuroimage. 2013 Jan 15;65:336-48.\n\
+The input is a PVE label image; GMT (thickness, in mm) and PPM (relative\n\
+position in the cortical ribbon, 0 at the pial boundary and 1 in the white\n\
+matter) are always written. The distance maps are written as well when the\n\
+two optional output names are given.\n\
 \n\
-    The input is a PVE label image; GMT (thickness, in mm) and PPM (relative\n\
-    position in the cortical ribbon, 0 at the pial boundary and 1 in the white\n\
-    matter) are always written. The distance maps are written as well when the\n\
-    two optional output names are given.\n\
+The steps are:\n\
 \n\
-    The steps are:\n\
+1. Distance estimation. Distances to the WM and CSF boundaries are measured\n\
+   by shifting the GM/WM and GM/CSF thresholds and averaging over -n-avgs\n\
+   levels, which makes the measure less noisy.\n\
 \n\
-    1. Distance estimation. Distances to the WM and CSF boundaries are measured\n\
-       by shifting the GM/WM and GM/CSF thresholds and averaging over -n-avgs\n\
-       levels, which makes the measure less noisy.\n\
+2. Thickness estimation. A sulcal and a gyral estimate are projected through\n\
+   the cortical band and the smaller of the two is kept.\n\
 \n\
-    2. Thickness estimation. A sulcal and a gyral estimate are projected through\n\
-       the cortical band and the smaller of the two is kept.\n\
+3. PPM construction, followed by hole filling and an optional weighted local\n\
+   median cleanup where a topology-artifact map is high.\n\
 \n\
-    3. PPM construction, followed by hole filling and an optional weighted local\n\
-       median cleanup where a topology-artifact map is high.\n\
+Two optional corrections address the case where the classifier lost the CSF\n\
+inside a sulcus, which otherwise inflates the thickness and buries the\n\
+sulcus in the surface:\n\
 \n\
-    Two optional corrections address the case where the classifier lost the CSF\n\
-    inside a sulcus, which otherwise inflates the thickness and buries the\n\
-    sulcus in the surface:\n\
+-sulcal-barrier bounds the CSF distance by the sulcal midline, located from\n\
+geometry alone by front collision, so no intensity image and no per-subject\n\
+threshold are involved. It is applied as a minimum, so where CSF was found\n\
+the result is unchanged, and it can only ever reduce an overestimated\n\
+thickness. -barrier-gmtfactor keeps it to voxels whose implied thickness is\n\
+impossible for cortex; run with -verbose to see the fraction of the GM band\n\
+it touched, which should be a few percent.\n\
 \n\
-    -sulcal-barrier bounds the CSF distance by the sulcal midline, located from\n\
-    geometry alone by front collision, so no intensity image and no per-subject\n\
-    threshold are involved. It is applied as a minimum, so where CSF was found\n\
-    the result is unchanged, and it can only ever reduce an overestimated\n\
-    thickness. -barrier-gmtfactor keeps it to voxels whose implied thickness is\n\
-    impossible for cortex; run with -verbose to see the fraction of the GM band\n\
-    it touched, which should be a few percent.\n\
+The gate is a multiple of a reference thickness estimated from the label\n\
+map. To gate both hemispheres of a subject by the same criterion, print\n\
+the reference of each with -barrier-ref-only (a few seconds, no outputs),\n\
+average the two and pass the mean to both runs with -barrier-gmtref.\n\
 \n\
-    The gate is a multiple of a reference thickness estimated from the label\n\
-    map. To gate both hemispheres of a subject by the same criterion, print\n\
-    the reference of each with -barrier-ref-only (a few seconds, no outputs),\n\
-    average the two and pass the mean to both runs with -barrier-gmtref.\n\
+The median filters are sheetness-oriented, so they cannot close a thin\n\
+structure; where no sheet is detected they are identical to the isotropic\n\
+filter. -oriented-cutoff sets their admission cutoff.\n\
 \n\
-    The median filters are sheetness-oriented, so they cannot close a thin\n\
-    structure; where no sheet is detected they are identical to the isotropic\n\
-    filter. -oriented-cutoff sets their admission cutoff.\n\
-\n\
-    Every option is listed under 'Command-specific options' above. The values\n\
-    shown there are the library defaults from CAT_PbtOptionsInit(), which is\n\
-    the single source of truth - an option left unset keeps whatever the\n\
-    library specifies rather than a number duplicated in this tool.\n\
+The option defaults are those of CAT_PbtOptionsInit(), which is the single\n\
+source of truth - an option left unset keeps whatever the library specifies\n\
+rather than a number duplicated in this tool.\n\
 \n\
 Examples:\n\
     %s input.nii gmt.nii ppm.nii\n\
     %s -sulcal-barrier -verbose input.nii gmt.nii ppm.nii\n\
-    %s -sulcal-barrier input.nii gmt.nii ppm.nii wmd.nii csd.nii\n\
-    ref=$(%s -barrier-ref-only lh.seg.nii)   # likewise for rh, then average\n\
-    %s -sulcal-barrier -barrier-gmtref 3.2 lh.seg.nii gmt.nii ppm.nii\n\n";
+    %s -sulcal-barrier input.nii gmt.nii ppm.nii \\\n\
+        wmd.nii csd.nii\n\
+    ref=$(%s -barrier-ref-only lh.seg.nii)\n\
+    # likewise for rh, then average\n\
+    %s -sulcal-barrier -barrier-gmtref 3.2 \\\n\
+        lh.seg.nii gmt.nii ppm.nii\n";
 
-    fprintf(stderr, usage_str, executable, executable, executable, executable,
-            executable, executable);
-}
+static const CAT_Usage usage = { synopsis, description, argTable };
 
 int main(int argc, char *argv[])
 {
@@ -306,21 +303,34 @@ int main(int argc, char *argv[])
 
     initialize_argument_processing(argc, argv);
 
-    if (ParseArgv(&argc, argv, argTable, 0) || (argc < 2))
+    /* Start the options from the library defaults so that -help shows them;
+       CAT_PbtOptionsInit() stays the single source of truth, and a negative
+       value on the command line keeps the library default as before. */
     {
-        usage(argv[0]);
-        fprintf(stderr, "     %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
+        CAT_PbtOptions lib;
+
+        CAT_PbtOptionsInit(&lib);
+        n_avgs = lib.n_avgs;
+        n_median_filter = lib.n_median_filter;
+        median_subsample = lib.median_subsample;
+        range = lib.range;
+        fill_thresh = lib.fill_thresh;
+        correct_thickness = lib.correct_thickness;
+        sulcal_width = lib.sulcal_width;
+        barrier_q = lib.barrier_q;
+        barrier_dmin = lib.barrier_dmin;
+        barrier_gmtmax = lib.barrier_gmtmax;
+        barrier_gmtref = lib.barrier_gmtref;
+        barrier_gmtfactor = lib.barrier_gmtfactor;
+        barrier_gmtpct = lib.barrier_gmtpct;
+        barrier_ramp = lib.barrier_ramp;
+        barrier_local = lib.barrier_local;
+        barrier_tmin = lib.barrier_tmin;
+        barrier_halfwidth = lib.barrier_halfwidth;
+        oriented_cutoff = lib.oriented_cutoff;
     }
 
-    /* a leftover that looks like an option is a typo or a removed flag;
-       ParseArgv() keeps it, so it would be read as a file name below */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        fprintf(stderr, "     %s -help\n\n", argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    cat_parse_args(&argc, argv, &usage, 1, -1);
 
     char *infile = argv[1];
 
@@ -415,12 +425,12 @@ int main(int argc, char *argv[])
 
     CAT_PbtOptions opts;
     CAT_PbtOptionsInit(&opts);
-    /* CAT_PbtOptionsInit() is the single source of truth for the defaults; a
-       sentinel here means the user did not ask for anything and the library
-       default stands.  Duplicating the numbers in the front-ends is how the CLI
-       and the Python binding drifted apart before (median_subsample was 2 in one
-       and 4 in the other).  correct_thickness uses NaN rather than a negative
-       sentinel because a negative correction is a legitimate value. */
+    /* CAT_PbtOptionsInit() is the single source of truth for the defaults; the
+       variables start from it (see above), and a negative value keeps the
+       library default.  Duplicating the numbers in the front-ends is how the
+       CLI and the Python binding drifted apart before (median_subsample was 2
+       in one and 4 in the other).  correct_thickness uses NaN rather than a
+       negative sentinel because a negative correction is a legitimate value. */
     if (n_avgs            >= 0)   opts.n_avgs = n_avgs;
     if (n_median_filter   >= 0)   opts.n_median_filter = n_median_filter;
     if (median_subsample  >= 0)   opts.median_subsample = median_subsample;

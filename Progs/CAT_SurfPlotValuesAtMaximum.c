@@ -13,15 +13,11 @@
 #include "CAT_SafeAlloc.h"
 #include "CAT_ArgvCheck.h"
 
-void
-usage(char *executable)
-{
-    char *usage_str = "\n\
-Usage: %s values_ref.txt output_values.txt values1.txt [values2.txt .. valuesn.txt]\n\n\
-     Plot values at maximum of reference for each file.\n\n";
+static const char synopsis[] = "values_ref.txt output_values.txt values1.txt [values2.txt .. valuesn.txt]";
 
-    fprintf(stderr, usage_str, executable);
-}
+static const char description[] = "Plot values at maximum of reference for each file.\n";
+
+static const CAT_Usage usage = { synopsis, description, NULL };
 
 int
 main(int argc, char *argv[])
@@ -32,20 +28,11 @@ main(int argc, char *argv[])
     int          n_files, n_values, i, j, max_index;
     double           output_value, *values, max_value;
 
-    initialize_argument_processing(argc, argv);
+    cat_parse_args(&argc, argv, &usage, 2, -1);
 
-    /* an argument that looks like an option is a typo: the tool takes
-       only positional arguments, so it would be read as a file name */
-    if (cat_check_unknown_options(argc, argv, argv[0]))
-    {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
-    if (!get_string_argument(NULL, &values_file) ||
-      !get_string_argument(NULL, &output_surface_file)) {
-        usage(argv[0]);
-        exit(EXIT_FAILURE);
-    }
+    initialize_argument_processing(argc, argv);
+    get_string_argument(NULL, &values_file);
+    get_string_argument(NULL, &output_surface_file);
 
     if (input_values_any_format(values_file, &n_values, &values) != OK) {
         fprintf(stderr, "Cannot read values in %s.\n", values_file);
