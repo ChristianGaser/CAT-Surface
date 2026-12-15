@@ -2475,6 +2475,17 @@ Weaknesses of the scheme itself, all CAT12's and all measured:
    removed `-oriented-filter` failed. `cat_parse_args()` calls
    `cat_check_unknown_options()` for that. A negative number is a value, not
    an option, so `-1` and `-0.5` positional arguments keep working.
+
+   **So are surplus positional arguments.** `max` is the largest number the
+   synopsis allows; -1 only for a tool whose last argument is a list of files.
+   Where some counts in between are invalid (outputs that come in pairs, a
+   count that depends on an option), the tool rejects them with
+   `cat_usage_error()` right after `cat_parse_args()`. Ignoring surplus
+   arguments is how a wrong call overwrote an input: `CAT_SurfDistance
+   -thickness th.gii surf.gii surf.gii out.txt` took the second `surf.gii` for
+   its output. Before changing what a tool accepts, check the callers: cat12
+   calls the binaries (`cat12/cat_surf_*.m`; old tool names there are frozen
+   binaries in `cat12/CAT.*`), T1Prep only the Python binding.
 5. **A library module never shares its file name with a CLI tool.** Every
    file name in `Lib/` and `Progs/` must be unique: `Lib/CAT_VolRealign.c`
    next to `Progs/CAT_VolRealign.c` was renamed to `Lib/CAT_Realign.c` for
