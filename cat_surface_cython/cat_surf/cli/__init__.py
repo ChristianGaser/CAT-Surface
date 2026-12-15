@@ -1314,9 +1314,10 @@ def surf_sulcus_depth(surface_file, sphere_file, output_values_file,
     ----------
     surface_file : str
         Central surface file.
-    sphere_file : str
-        Sphere file (read but not used in computation; kept for API
-        compatibility with the binary).
+    sphere_file : str or None
+        Not used: the convex hull needs no sphere.  Kept so that calls in
+        the older form of the binary (surface, sphere, output) still work;
+        the file is not read and may be None.
     output_values_file : str
         Output per-vertex values file.
     sqrt_transform : bool
