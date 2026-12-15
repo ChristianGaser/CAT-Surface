@@ -207,8 +207,109 @@ test_rotation_is_not_regularized(void)
     MU_ASSERT("rotated map: the featureless cap keeps the rotation", cap < 0.4);
 }
 
+/**
+ * \brief Register the bumpy surface through a given source sphere.
+ *
+ * Returns the status of CAT_WarpDemonsRegister(); also reports whether the
+ * output is the empty mesh promised on ERROR and whether the source sphere
+ * came back unchanged.
+ */
+static Status
+register_with(polygons_struct *surface, polygons_struct *src_sphere,
+              int *out_empty, int *sphere_unchanged)
+{
+    polygons_struct sphere, trg_surface, trg_sphere, before, out;
+    CAT_WarpDemonsOptions opt;
+    Status status;
+    int i, k;
+
+    make_sphere(&sphere);
+    copy_polygons(surface, &trg_surface);
+    copy_polygons(&sphere, &trg_sphere);
+    copy_polygons(src_sphere, &before);
+
+    CAT_WarpDemonsDefaults(&opt);
+    status = CAT_WarpDemonsRegister(surface, src_sphere, &trg_surface, &trg_sphere,
+                                    &out, &opt);
+
+    *out_empty = (out.n_points == 0 && out.n_items == 0);
+    *sphere_unchanged = 1;
+    for (i = 0; i < before.n_points; i++)
+        for (k = 0; k < 3; k++)
+            if (Point_coord(before.points[i], k) != Point_coord(src_sphere->points[i], k))
+                *sphere_unchanged = 0;
+
+    delete_polygons(&out); /* must be safe on ERROR as well */
+    delete_polygons(&sphere);
+    delete_polygons(&trg_surface);
+    delete_polygons(&trg_sphere);
+    delete_polygons(&before);
+    return status;
+}
+
+/**
+ * \brief A sphere whose inflation failed is refused before anything runs.
+ *
+ * Shuffling the vertices of a sphere keeps every vertex on it but leaves about
+ * half of the triangles flipped, as a failed inflation does. Such a sphere used
+ * to turn the warp NaN after the first pyramid level, and every later level
+ * then ran all of its iterations on NaN.
+ */
+static void
+test_tangled_sphere_is_refused(void)
+{
+    polygons_struct sphere, surface, tangled;
+    unsigned int state = 7;
+    int i, out_empty, unchanged;
+
+    make_bumps();
+    make_sphere(&sphere);
+    make_surface(&sphere, &surface);
+    copy_polygons(&sphere, &tangled);
+    for (i = tangled.n_points - 1; i > 0; i--)
+    {
+        int j = (int)(next_uniform(&state) * (i + 1));
+        Point tmp = tangled.points[i];
+        tangled.points[i] = tangled.points[j];
+        tangled.points[j] = tmp;
+    }
+
+    MU_ASSERT("tangled sphere: registration refused",
+              register_with(&surface, &tangled, &out_empty, &unchanged) == ERROR);
+    MU_ASSERT("tangled sphere: output is an empty mesh", out_empty);
+    MU_ASSERT("tangled sphere: input sphere left unchanged", unchanged);
+
+    delete_polygons(&sphere);
+    delete_polygons(&surface);
+    delete_polygons(&tangled);
+}
+
+/** \brief A NaN vertex in the source surface is refused, not registered. */
+static void
+test_nonfinite_surface_is_refused(void)
+{
+    polygons_struct sphere, surface, src_sphere;
+    int out_empty, unchanged;
+
+    make_bumps();
+    make_sphere(&sphere);
+    make_surface(&sphere, &surface);
+    copy_polygons(&sphere, &src_sphere);
+    Point_x(surface.points[surface.n_points / 2]) = NAN;
+
+    MU_ASSERT("NaN surface: registration refused",
+              register_with(&surface, &src_sphere, &out_empty, &unchanged) == ERROR);
+    MU_ASSERT("NaN surface: output is an empty mesh", out_empty);
+
+    delete_polygons(&sphere);
+    delete_polygons(&surface);
+    delete_polygons(&src_sphere);
+}
+
 int main(void)
 {
+    MU_RUN_TEST(test_tangled_sphere_is_refused);
+    MU_RUN_TEST(test_nonfinite_surface_is_refused);
     MU_RUN_TEST(test_rotation_is_not_regularized);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
