@@ -80,8 +80,12 @@ file that was asked for).
 The following libraries have been modified from their original versions:
 
 - **bicpl-surface**: Based on bicpl-1.4.6, with all volume function dependencies
-  removed (using NIfTI functions instead). ParseArgv.c added from minc-1.5.1.
+  removed (using NIfTI functions instead). ParseArgv.c added from minc-1.5.1;
+  three of its error messages lacked their line feed, so the usage line that
+  CAT's tools print after them ran on in the same line.
 - **volume_io**: From minc-1.5.1, geometry and utility functions only.
+  `Include/ParseArgv.h` has an include guard, since `CAT_ArgvCheck.h` includes
+  it and so do the tools.
 - **dartel**: Added more OpenMP support (now in `../deprecated/`).
 - **zlib**: 1.3.2 as released, except that `zconf.h` includes `unistd.h` on
   every non-Windows system, as zlib's own `./configure` would set it.

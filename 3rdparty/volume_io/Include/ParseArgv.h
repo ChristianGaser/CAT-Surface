@@ -18,6 +18,9 @@
  * $Header: /private-cvsroot/minc/libsrc/ParseArgv.h,v 6.5.2.1 2004/09/28 20:23:39 bert Exp $ SPRITE (Berkeley)
  */
 
+#ifndef PARSEARGV_H
+#define PARSEARGV_H
+
 #include "minc.h"
 /*
  * Definitions that allow this header file to be used either with or
@@ -91,3 +94,5 @@ MNCAPI int ParseArgv _ANSI_ARGS_((int *argcPtr, char **argv,
 #if defined(__cplusplus)
 }
 #endif
+
+#endif /* PARSEARGV_H */

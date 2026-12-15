@@ -185,7 +185,7 @@ ParseArgv(int *argcPtr,       /* Number of arguments in argv. Modified */
                   strtol(argv[srcIndex], &endPtr, 0);
                if ((endPtr == argv[srcIndex]) || (*endPtr != 0)) {
                   FPRINTF(stderr, 
-                  "expected integer argument for \"%s\" but got \"%s\"",
+                  "expected integer argument for \"%s\" but got \"%s\"\n",
                           infoPtr->key, argv[srcIndex]);
                   return TRUE;
                }
@@ -207,7 +207,7 @@ ParseArgv(int *argcPtr,       /* Number of arguments in argv. Modified */
                   strtol(argv[srcIndex], &endPtr, 0);
                if ((endPtr == argv[srcIndex]) || (*endPtr != 0)) {
                   FPRINTF(stderr, 
-                  "expected integer argument for \"%s\" but got \"%s\"",
+                  "expected integer argument for \"%s\" but got \"%s\"\n",
                           infoPtr->key, argv[srcIndex]);
                   return TRUE;
                }
@@ -246,7 +246,7 @@ ParseArgv(int *argcPtr,       /* Number of arguments in argv. Modified */
                   strtod(argv[srcIndex], &endPtr);
                if ((endPtr == argv[srcIndex]) || (*endPtr != 0)) {
                   FPRINTF(stderr, 
-       "expected floating-point argument for \"%s\" but got\"%s\"\n",
+       "expected floating-point argument for \"%s\" but got \"%s\"\n",
                           infoPtr->key, argv[srcIndex]);
                   return TRUE;
                }
@@ -285,7 +285,7 @@ ParseArgv(int *argcPtr,       /* Number of arguments in argv. Modified */
          PrintUsage (argTable, flags);
          return TRUE;
       default:
-         FPRINTF(stderr, "bad argument type %d in ArgvInfo",
+         FPRINTF(stderr, "bad argument type %d in ArgvInfo\n",
                  infoPtr->type);
          return TRUE;
       }
