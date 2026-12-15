@@ -49,6 +49,16 @@
  * matching the convention of the additive theta/phi update. */
 #define EXP_INVERSE 1
 
+/* An input sphere is refused when more than this fraction of its triangles
+ * flips under the radial projection the registration applies to it (centred on
+ * the vertex centroid). Measured that way, 32 T1Prep spheres (16 hemispheres,
+ * before and after registration) have at most 0.06% flipped triangles, and
+ * T1Prep 0.7.7's spheres without fold removal up to about 0.6%; three spheres
+ * whose inflation failed (radius CV 0.24-0.42 around the centroid, against
+ * 0.004-0.058) have 43-49%, i.e. a random orientation: projected onto the
+ * sphere they are no map at all. */
+#define MAX_FOLDED_FRACTION 0.05
+
 /* Sphere sample points for the finite-difference gradient below.
  *
  * Originally struct dartel_poly / init_dartel_poly() of
@@ -140,6 +150,131 @@ free_sphere_steps(struct sphere_steps *steps)
     if (steps->ptheta) { free(steps->ptheta); steps->ptheta = NULL; }
     if (steps->nphi)   { free(steps->nphi);   steps->nphi = NULL; }
     if (steps->pphi)   { free(steps->pphi);   steps->pphi = NULL; }
+}
+
+/**
+ * \brief Number of vertices with a NaN or infinite coordinate.
+ *
+ * \param p (in) mesh to check
+ * \return count of non-finite vertices
+ */
+static int
+count_nonfinite_points(polygons_struct *p)
+{
+    int i, count = 0;
+
+    for (i = 0; i < p->n_points; i++)
+        if (!isfinite(Point_x(p->points[i])) || !isfinite(Point_y(p->points[i])) ||
+            !isfinite(Point_z(p->points[i])))
+            count++;
+    return count;
+}
+
+/**
+ * \brief Number of NaN or infinite values in an array.
+ *
+ * \param v (in) double[n]
+ * \param n (in) number of values
+ * \return count of non-finite values
+ */
+static int
+count_nonfinite(const double *v, int n)
+{
+    int i, count = 0;
+
+    for (i = 0; i < n; i++)
+        if (!isfinite(v[i])) count++;
+    return count;
+}
+
+/**
+ * \brief Check that a mesh can serve as a spherical parameterization.
+ *
+ * The registration centres every sphere on its vertex centroid and projects it
+ * radially onto SPHERE_RADIUS. That is a map only if (nearly) every triangle
+ * keeps its orientation. A surface whose spherical inflation failed has about
+ * half of them flipped; its resampled pyramid levels then contain coincident
+ * vertices and zero-area triangles, whose barycentric weights are 0/0, and the
+ * warp turned NaN after the first level. Either orientation of the mesh is
+ * accepted: the minority orientation counts as flipped. The mesh is not
+ * modified, so a refused input is left as it was.
+ *
+ * \param sphere (in) mesh to check
+ * \param name   (in) "source" or "template", for the message
+ * \return OK if usable, ERROR (with a message on stderr) otherwise
+ */
+static Status
+check_input_sphere(polygons_struct *sphere, const char *name)
+{
+    int i, t, n = sphere->n_points, n_pos = 0, n_neg = 0, n_tri = 0, n_bad;
+    double cx = 0.0, cy = 0.0, cz = 0.0, sr = 0.0, sr2 = 0.0, mean_r, cv, folded;
+
+    if (n < 4 || sphere->n_items < 4) {
+        fprintf(stderr, "Spherical Demons: the %s sphere has no triangles.\n", name);
+        return ERROR;
+    }
+    n_bad = count_nonfinite_points(sphere);
+    if (n_bad > 0) {
+        fprintf(stderr, "Spherical Demons: the %s sphere has %d vertices with "
+                "non-finite coordinates.\n", name, n_bad);
+        return ERROR;
+    }
+
+    for (i = 0; i < n; i++) {
+        cx += Point_x(sphere->points[i]);
+        cy += Point_y(sphere->points[i]);
+        cz += Point_z(sphere->points[i]);
+    }
+    cx /= n; cy /= n; cz /= n;
+    for (i = 0; i < n; i++) {
+        double dx = Point_x(sphere->points[i]) - cx;
+        double dy = Point_y(sphere->points[i]) - cy;
+        double dz = Point_z(sphere->points[i]) - cz;
+        double r = sqrt(dx*dx + dy*dy + dz*dz);
+        sr += r; sr2 += r*r;
+    }
+    mean_r = sr / n;
+    cv = (mean_r > 0.0) ? sqrt(fmax(0.0, sr2/n - mean_r*mean_r)) / mean_r : 0.0;
+
+    for (t = 0; t < sphere->n_items; t++) {
+        double u[3][3], ex, ey, ez, fx, fy, fz, nx, ny, nz, s;
+        int k;
+
+        if (GET_OBJECT_SIZE(*sphere, t) != 3) continue;
+        for (k = 0; k < 3; k++) {
+            int idx = sphere->indices[POINT_INDEX(sphere->end_indices, t, k)];
+            double dx = Point_x(sphere->points[idx]) - cx;
+            double dy = Point_y(sphere->points[idx]) - cy;
+            double dz = Point_z(sphere->points[idx]) - cz;
+            double r = sqrt(dx*dx + dy*dy + dz*dz);
+            if (r < 1e-20) r = 1.0;
+            u[k][0] = dx/r; u[k][1] = dy/r; u[k][2] = dz/r;
+        }
+        ex = u[1][0] - u[0][0]; ey = u[1][1] - u[0][1]; ez = u[1][2] - u[0][2];
+        fx = u[2][0] - u[0][0]; fy = u[2][1] - u[0][1]; fz = u[2][2] - u[0][2];
+        nx = ey*fz - ez*fy; ny = ez*fx - ex*fz; nz = ex*fy - ey*fx;
+        s = nx*(u[0][0] + u[1][0] + u[2][0]) + ny*(u[0][1] + u[1][1] + u[2][1]) +
+            nz*(u[0][2] + u[1][2] + u[2][2]);
+        if (s > 0.0) n_pos++;
+        else if (s < 0.0) n_neg++;
+        n_tri++;
+    }
+    if (n_tri == 0) {
+        fprintf(stderr, "Spherical Demons: the %s sphere has no triangles.\n", name);
+        return ERROR;
+    }
+
+    folded = (double) (n_pos < n_neg ? n_pos : n_neg) / (double) n_tri;
+    if (folded > MAX_FOLDED_FRACTION) {
+        fprintf(stderr, "Spherical Demons: the %s sphere is not a spherical map: "
+                "%.1f%% of its triangles flip when it is projected onto a sphere "
+                "(at most %.0f%% accepted), and its radius varies by %.0f%% "
+                "(SD/mean) around its centroid. Its spherical inflation has "
+                "probably failed.\n", name, 100.0*folded,
+                100.0*MAX_FOLDED_FRACTION, 100.0*cv);
+        return ERROR;
+    }
+    return OK;
 }
 
 /**
@@ -748,8 +883,11 @@ spherical_exp_map_tangent(polygons_struct *ref_sphere,
  * \param mask_level        (in)  per-vertex cortex mask at this level's
  *                                resolution (0 excludes a vertex from the data
  *                                term), or NULL to include all vertices
+ * \return OK, or ERROR (message on stderr) if source and target differ in size,
+ *         a feature is not finite, or the similarity turns non-finite. On
+ *         ERROR \p warped_src_sphere still holds a mesh the caller must delete.
  */
-static void
+static Status
 warp_demon(polygons_struct *src, polygons_struct *src_sphere,
            polygons_struct *orig_sphere, polygons_struct *trg,
            polygons_struct *trg_sphere, polygons_struct *warped_src_sphere,
@@ -778,11 +916,13 @@ warp_demon(polygons_struct *src, polygons_struct *src_sphere,
     /* metric-distortion regularizer scratch (opt->l_dist) */
     int     use_dist = (opt->l_dist > 0.0);
     double **dist_orig = NULL, *dfx = NULL, *dfy = NULL, *dfz = NULL;
-    int n = src->n_points;
+    int n = src->n_points, n_bad_src, n_bad_trg;
+    Status status = OK;
 
     if (src->n_points != trg->n_points) {
         fprintf(stderr, "Source and target have different size!\n");
-        return;
+        initialize_polygons(warped_src_sphere, WHITE, NULL);
+        return ERROR;
     }
 
     curv_src0  = (double *) malloc(sizeof(double) * n);
@@ -932,7 +1072,20 @@ warp_demon(polygons_struct *src, polygons_struct *src_sphere,
 
     copy_polygons(src_sphere, warped_src_sphere);
 
-    for (it = 0; it < opt->iters; it++) {
+    /* A feature that is not finite here (a NaN vertex in the surface or in
+     * the warp carried over from the previous level) cannot be registered:
+     * the smoothing of the update spreads it to every vertex within a few
+     * iterations. */
+    n_bad_src = count_nonfinite(curv_src, n);
+    n_bad_trg = count_nonfinite(curv_trg, n);
+    if (n_bad_src > 0 || n_bad_trg > 0) {
+        fprintf(stderr, "Spherical Demons: the feature is not finite at %d "
+                "source and %d template vertices; stopping.\n",
+                n_bad_src, n_bad_trg);
+        status = ERROR;
+    }
+
+    for (it = 0; status == OK && it < opt->iters; it++) {
 
         polygons_struct *comp_sphere = src_sphere;
 
@@ -1191,6 +1344,17 @@ warp_demon(polygons_struct *src, polygons_struct *src_sphere,
             printf("%02d: CC=%5.4f diff=%g sigma_x=%g fwhm-flow=%g step=%g\n",
                    it+1, cc, sum_diff2, sigma_x, fwhm_flow, step_factor);
 
+        /* Stop at the first non-finite similarity. The test below cannot see
+         * it: every comparison with NaN is false, so count_break is reset and
+         * all iterations would run on a warp that can never become finite
+         * again. */
+        if (!isfinite(cc) || !isfinite(sum_diff2)) {
+            fprintf(stderr, "Spherical Demons: the similarity is not finite at "
+                    "iteration %d (CC=%g); stopping.\n", it+1, cc);
+            status = ERROR;
+            break;
+        }
+
         /* adaptive step size / convergence check */
         if (it >= 3) {
             if (cc < old_cc) {
@@ -1250,6 +1414,7 @@ warp_demon(polygons_struct *src, polygons_struct *src_sphere,
     free(v);
     free(Utheta);
     free(Uphi);
+    return status;
 }
 
 /**
@@ -1500,7 +1665,13 @@ report_warp_distortion(polygons_struct *orig, polygons_struct *warp)
  * \param trg_sphere        (in)  spherical parameterization of \p trg
  * \param warped_src_sphere (out) deformed source sphere at full input resolution
  * \param opt               (in)  registration options (see CAT_WarpDemonsDefaults)
- * \return OK on success, ERROR if the surface/sphere sizes are inconsistent
+ * \return OK on success; ERROR (with a message on stderr) if the surface and
+ *         sphere sizes are inconsistent, an input has non-finite coordinates, a
+ *         sphere is not a spherical map (more than MAX_FOLDED_FRACTION of its
+ *         triangles flip under radial projection, as after a failed inflation),
+ *         or the warp turns non-finite. On ERROR \p warped_src_sphere is an
+ *         empty mesh that can be passed to delete_polygons(), and a refused
+ *         input is left unmodified.
  */
 Status
 CAT_WarpDemonsRegister(polygons_struct *src, polygons_struct *src_sphere,
@@ -1511,12 +1682,34 @@ CAT_WarpDemonsRegister(polygons_struct *src, polygons_struct *src_sphere,
     polygons_struct *cur_sphere, rot_sphere;
     polygons_struct *sphere = src_sphere; /* source sphere the pyramid runs on */
     double rotation_matrix[9], fwhm_curv0;
-    int    i, level;
+    int    i, level, n_bad;
     int    *unf_nbr = NULL, **unf_nbrs = NULL;
+    Status status = OK;
 
     if (src->n_points != src_sphere->n_points ||
         trg->n_points != trg_sphere->n_points) {
         fprintf(stderr, "Surface and sphere must have matching size.\n");
+        initialize_polygons(warped_src_sphere, WHITE, NULL);
+        return ERROR;
+    }
+
+    /* Refuse inputs the registration cannot work on before anything is
+     * modified or the rotation search runs. A sphere whose inflation failed
+     * otherwise produced a NaN warp after the first pyramid level, and every
+     * later level then ran all its iterations on NaN. */
+    for (i = 0; i < 2; i++) {
+        n_bad = count_nonfinite_points(i == 0 ? src : trg);
+        if (n_bad > 0) {
+            fprintf(stderr, "Spherical Demons: the %s surface has %d vertices "
+                    "with non-finite coordinates.\n",
+                    i == 0 ? "source" : "template", n_bad);
+            initialize_polygons(warped_src_sphere, WHITE, NULL);
+            return ERROR;
+        }
+    }
+    if (check_input_sphere(src_sphere, "source") != OK ||
+        check_input_sphere(trg_sphere, "template") != OK) {
+        initialize_polygons(warped_src_sphere, WHITE, NULL);
         return ERROR;
     }
 
@@ -1601,7 +1794,7 @@ CAT_WarpDemonsRegister(polygons_struct *src, polygons_struct *src_sphere,
     cur_sphere = (polygons_struct *) malloc(sizeof(polygons_struct));
     copy_polygons(sphere, cur_sphere);
 
-    for (level = 0; level < opt->n_steps; level++) {
+    for (level = 0; status == OK && level < opt->n_steps; level++) {
         int np = (opt->level_points[level] > 0) ? opt->level_points[level]
                                                  : opt->n_points;
         int ctype = opt->curvtype[level < CAT_WARP_DEMONS_MAX_STEPS ?
@@ -1667,9 +1860,9 @@ CAT_WarpDemonsRegister(polygons_struct *src, polygons_struct *src_sphere,
                    orig_sphere.n_points, ctype, fwhm_level,
                    mask_level ? ", cortex-masked" : "");
 
-        warp_demon(&sm_src, &sm_src_sphere, &orig_sphere, &sm_trg,
-                   &sm_trg_sphere, &level_warped, &steps_src, &steps_trg,
-                   ctype, opt, fwhm_level, fwhm_disp_level, mask_level);
+        status = warp_demon(&sm_src, &sm_src_sphere, &orig_sphere, &sm_trg,
+                            &sm_trg_sphere, &level_warped, &steps_src, &steps_trg,
+                            ctype, opt, fwhm_level, fwhm_disp_level, mask_level);
 
         /* Carry this level's warp up to the full input resolution, stored as the
          * FORWARD map (source grid -> warped position). The next level pulls the
@@ -1678,11 +1871,25 @@ CAT_WarpDemonsRegister(polygons_struct *src, polygons_struct *src_sphere,
          * map. Interpolate level_warped parameterized by orig_sphere to get g;
          * the previous (orig_sphere, level_warped) order produced the inverse
          * g^{-1}, so every level past the first was fed the opposite warp. */
-        objects = resample_surface_to_target_sphere(&level_warped, &orig_sphere,
-                                                     sphere, NULL, NULL, 0, 0);
-        delete_polygons(cur_sphere);
-        copy_polygons(get_polygons_ptr(objects[0]), cur_sphere);
-        delete_object_list(1, objects);
+        if (status == OK) {
+            objects = resample_surface_to_target_sphere(&level_warped, &orig_sphere,
+                                                         sphere, NULL, NULL, 0, 0);
+            delete_polygons(cur_sphere);
+            copy_polygons(get_polygons_ptr(objects[0]), cur_sphere);
+            delete_object_list(1, objects);
+
+            /* Interpolating in a zero-area triangle of orig_sphere gives 0/0
+             * weights; that is how a failed inflation turned the warp NaN. */
+            n_bad = count_nonfinite_points(cur_sphere);
+            if (n_bad > 0) {
+                fprintf(stderr, "Spherical Demons: the warp is not finite at %d "
+                        "vertices after level %d; stopping.\n", n_bad, level+1);
+                status = ERROR;
+            }
+        } else {
+            fprintf(stderr, "Spherical Demons: stopped at level %d of %d.\n",
+                    level+1, opt->n_steps);
+        }
 
         free_sphere_steps(&steps_src);
         free_sphere_steps(&steps_trg);
@@ -1693,6 +1900,15 @@ CAT_WarpDemonsRegister(polygons_struct *src, polygons_struct *src_sphere,
         delete_polygons(&orig_sphere);
         delete_polygons(&level_warped);
         if (mask_level != NULL) free(mask_level);
+    }
+
+    if (status != OK) {
+        delete_polygons(cur_sphere);
+        free(cur_sphere);
+        if (sphere != src_sphere)
+            delete_polygons(&rot_sphere);
+        initialize_polygons(warped_src_sphere, WHITE, NULL);
+        return ERROR;
     }
 
     /* Optional fold-removal post-step. Up-sampling the warp onto an irregular
@@ -1730,12 +1946,20 @@ CAT_WarpDemonsRegister(polygons_struct *src, polygons_struct *src_sphere,
         delete_all_polygon_point_neighbours(unf_nbr, unf_nbrs);
     }
 
-    compute_polygon_normals(warped_src_sphere);
+    n_bad = count_nonfinite_points(warped_src_sphere);
+    if (n_bad > 0) {
+        fprintf(stderr, "Spherical Demons: the output sphere is not finite at %d "
+                "vertices.\n", n_bad);
+        delete_polygons(warped_src_sphere);
+        initialize_polygons(warped_src_sphere, WHITE, NULL);
+        status = ERROR;
+    } else
+        compute_polygon_normals(warped_src_sphere);
 
     delete_polygons(cur_sphere);
     free(cur_sphere);
     if (sphere != src_sphere)
         delete_polygons(&rot_sphere);
 
-    return OK;
+    return status;
 }

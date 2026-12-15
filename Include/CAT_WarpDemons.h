@@ -141,10 +141,23 @@ void CAT_WarpDemonsDefaults(CAT_WarpDemonsOptions *opt);
  * \param src_sphere        (in)  spherical parameterization of src
  * \param trg               (in)  template cortical surface mesh
  * \param trg_sphere        (in)  spherical parameterization of trg
+ * Inputs are checked before anything runs: a surface with non-finite
+ * coordinates, or a sphere of which more than 5% of the triangles flip when it
+ * is projected radially onto a sphere (as after a failed spherical inflation),
+ * is refused. The registration also stops at the first non-finite feature,
+ * similarity or warp instead of iterating on NaN.
+ *
+ * \param src               (in)  source cortical surface mesh
+ * \param src_sphere        (in)  spherical parameterization of src
+ * \param trg               (in)  template cortical surface mesh
+ * \param trg_sphere        (in)  spherical parameterization of trg
  * \param warped_src_sphere (out) deformed source sphere (caller-allocated,
- *                                overwritten with the registration result)
+ *                                overwritten with the registration result;
+ *                                an empty mesh that delete_polygons() accepts
+ *                                on ERROR)
  * \param opt               (in)  registration options
- * \return OK on success, ERROR on invalid input or failure
+ * \return OK on success; ERROR (with a message on stderr) on invalid input, a
+ *         sphere that is not a spherical map, or a non-finite warp
  */
 Status CAT_WarpDemonsRegister(polygons_struct *src, polygons_struct *src_sphere,
                               polygons_struct *trg, polygons_struct *trg_sphere,
