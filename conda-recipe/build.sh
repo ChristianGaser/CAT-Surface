@@ -43,18 +43,10 @@ make -j"${CPU_COUNT:-1}" libCAT.la
 
 # ---------------------------------------------------------------------------
 # Step 2 — build the Cython extension against the freshly built libCAT.a
-#
-# On macOS, CAT_LIBOMP_PREFIX points setup.py to conda-forge's llvm-openmp
-# (installed in $PREFIX by the host dependency).  conda-build then patches
-# the baked-in @rpath entries to $PREFIX/lib via install_name_tool so
-# dyld resolves libomp.dylib from the active conda environment at runtime.
+# (libCAT threads with pthreads only, so no OpenMP runtime is needed)
 # ---------------------------------------------------------------------------
 export CAT_SURFACE_ROOT="${SRC_DIR}"
 export CAT_BUILD_DIR="${CAT_BUILD}"
-
-if [[ "$(uname)" == "Darwin" ]]; then
-    export CAT_LIBOMP_PREFIX="${PREFIX}"
-fi
 
 cd "${SRC_DIR}/cat_surface_cython"
 "${PYTHON}" -m pip install . \
