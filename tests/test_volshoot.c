@@ -584,6 +584,7 @@ run4(Subject4 *s, float **tpl, int merge_from, int merge_level, float *y)
     model.update = subject4_update;
     model.merge_from = merge_from;
     model.merge_level = merge_level;
+    model.loglik = NULL;
     return CAT_VolShootFit(&model, dims, M, NULL, t, dims, M, 0.0, &o, y, NULL, NULL, NULL);
 }
 
@@ -681,6 +682,153 @@ test_model_merge(void)
     free(wm);
 }
 
+/* ------------------------------------------------------------------ */
+/* Step control (CAT_VolShootOpts.step_control)                        */
+/* ------------------------------------------------------------------ */
+
+/** \brief CAT_VolShootModel.loglik that no step can improve: the deformation
+ *  is penalised by its distance from the identity. */
+static int
+loglik_identity(void *ctx, const CAT_VolShootLevel *lv, double *ll)
+{
+    const int *d = lv->dims;
+    size_t n = (size_t)d[0] * d[1] * d[2];
+    double s = 0.0;
+    int i, j, k;
+
+    (void)ctx;
+    for (k = 0; k < d[2]; k++)
+        for (j = 0; j < d[1]; j++)
+            for (i = 0; i < d[0]; i++)
+            {
+                size_t v = i + (size_t)d[0] * (j + (size_t)d[1] * k);
+                double dx = lv->y[v] - (i + 1), dy = lv->y[n + v] - (j + 1);
+                double dz = lv->y[2 * n + v] - (k + 1);
+                s += dx * dx + dy * dy + dz * dz;
+            }
+    *ll = -1e9 * s;
+    return 0;
+}
+
+/** \brief CAT_VolShootModel.loglik that every step improves. */
+static int
+loglik_any(void *ctx, const CAT_VolShootLevel *lv, double *ll)
+{
+    (void)ctx;
+    *ll = lv->unchanged ? 0.0 : 1e30;
+    return 0;
+}
+
+/** \brief run4() with a loglik and step control. */
+static int
+run4_step(Subject4 *s, float **tpl, int (*loglik)(void *, const CAT_VolShootLevel *, double *),
+          int step_control, float *y, CAT_VolShootInfo *info)
+{
+    const float *t[CAT_SHOOT_NTEMPLATES];
+    CAT_VolShootModel model;
+    CAT_VolShootOpts o;
+    double M[16];
+    int dims[3] = {NX, NY, NZ}, l;
+
+    for (l = 0; l < CAT_SHOOT_NTEMPLATES; l++) t[l] = tpl[l];
+    grid_matrix(M);
+    CAT_VolShootOptionsInit(&o);
+    o.regstr = 1.0;
+    o.nits = 20;
+    o.n_threads = 2;
+    o.step_control = step_control;
+    model.n_cls = NC4;
+    model.ctx = s;
+    model.update = subject4_update;
+    model.merge_from = 0;
+    model.merge_level = 0;
+    model.loglik = loglik;
+    return CAT_VolShootFit(&model, dims, M, NULL, t, dims, M, 0.0, &o, y, NULL, NULL, info);
+}
+
+/* A step that does not lower the objective is halved and finally undone, and
+ * the registration goes on; a step that lowers it is kept as it is. */
+static void
+test_step_control(void)
+{
+    float **tpl = (float **)malloc(sizeof(float *) * CAT_SHOOT_NTEMPLATES);
+    float *y0 = (float *)malloc(sizeof(float) * 3 * NV), *y1 = (float *)malloc(sizeof(float) * 3 * NV);
+    Subject4 moved = {3.0, 27.0};
+    CAT_VolShootInfo i0, i1;
+    double M[16], off = 0.0, moves;
+    int l, c, i, j, k, r0, r1;
+
+    grid_matrix(M);
+    for (l = 0; l < CAT_SHOOT_NTEMPLATES; l++)
+    {
+        tpl[l] = (float *)malloc(sizeof(float) * NC4 * NV);
+        for (k = 0; k < NZ; k++)
+            for (j = 0; j < NY; j++)
+                for (i = 0; i < NX; i++)
+                {
+                    size_t v = i + (size_t)NX * (j + (size_t)NY * k);
+                    double p[NC4];
+                    phantom4(M[0] * i + M[3], M[5] * j + M[7], M[10] * k + M[11], 27.0, p);
+                    for (c = 0; c < NC4; c++) tpl[l][c * NV + v] = (float)p[c];
+                }
+        if (l < CAT_SHOOT_NTEMPLATES - 1)
+            for (c = 0; c < NC4; c++) box_smooth(tpl[l] + c * NV, CAT_SHOOT_NTEMPLATES - 1 - l);
+    }
+
+    /* without step control the subject is registered */
+    r0 = run4_step(&moved, tpl, NULL, 1, y0, &i0);
+    MU_ASSERT("step control: shooting without a loglik succeeds", r0 == 0);
+    MU_ASSERT("step control: needs a loglik", i0.step_halvings == 0 && i0.steps_reverted == 0);
+    for (k = 0; k < NZ; k++)
+        for (j = 0; j < NY; j++)
+            for (i = 0; i < NX; i++)
+            {
+                size_t v = i + (size_t)NX * (j + (size_t)NY * k);
+                double dx = y0[v] - i, dy = y0[NV + v] - j, dz = y0[2 * NV + v] - k;
+                double dd = sqrt(dx * dx + dy * dy + dz * dz);
+                if (dd > off) off = dd;
+            }
+    moves = off;
+    MU_ASSERT("step control: the subject moves the field", moves > 0.5);
+
+    /* no step improves: every one is undone, the field stays the identity */
+    r1 = run4_step(&moved, tpl, loglik_identity, 1, y1, &i1);
+    MU_ASSERT("step control: shooting with step control succeeds", r1 == 0);
+    off = 0.0;
+    for (k = 0; k < NZ; k++)
+        for (j = 0; j < NY; j++)
+            for (i = 0; i < NX; i++)
+            {
+                size_t v = i + (size_t)NX * (j + (size_t)NY * k);
+                double dx = y1[v] - i, dy = y1[NV + v] - j, dz = y1[2 * NV + v] - k;
+                double dd = sqrt(dx * dx + dy * dy + dz * dz);
+                if (dd > off) off = dd;
+            }
+    if (!(off < 1e-3) || i1.steps_reverted != i1.iterations)
+        printf("  step control: %d of %d steps undone, field %.4f voxels from the identity\n",
+               i1.steps_reverted, i1.iterations, off);
+    MU_ASSERT("step control: steps that do not improve are undone", i1.steps_reverted == i1.iterations);
+    MU_ASSERT("step control: each after the shortest step was tried",
+              i1.step_halvings == CAT_SHOOT_MAX_HALVINGS * i1.iterations);
+    MU_ASSERT("step control: undone steps leave the identity", off < 1e-3);
+    MU_ASSERT("step control: an undone step does not end the level",
+              i1.iterations == i0.iterations);
+
+    /* every step improves: the registration is that without step control */
+    r1 = run4_step(&moved, tpl, loglik_any, 1, y1, &i1);
+    MU_ASSERT("step control: steps that improve are kept as they are",
+              r1 == 0 && i1.step_halvings == 0 && i1.steps_reverted == 0 &&
+                  memcmp(y0, y1, sizeof(float) * 3 * NV) == 0);
+    r1 = run4_step(&moved, tpl, loglik_identity, 0, y1, &i1);
+    MU_ASSERT("step control: 0 takes every step",
+              r1 == 0 && memcmp(y0, y1, sizeof(float) * 3 * NV) == 0);
+
+    for (l = 0; l < CAT_SHOOT_NTEMPLATES; l++) free(tpl[l]);
+    free(tpl);
+    free(y0);
+    free(y1);
+}
+
 static void
 test_invalid(void)
 {
@@ -694,6 +842,7 @@ test_invalid(void)
     MU_ASSERT("defaults: regstr 1", o.regstr == 1.0);
     MU_ASSERT("defaults: half of CAT's regularisation", o.reg_scale == 0.5);
     MU_ASSERT("defaults: 64 iterations", o.nits == 64);
+    MU_ASSERT("defaults: step control", o.step_control == 1);
     MU_ASSERT("invalid: no maps", CAT_VolShoot(NULL, 2, dims, M, NULL, NULL, dims, M, 1.5,
                                                NULL, &o, y, NULL, NULL, NULL) == 1);
     {
@@ -756,6 +905,7 @@ int main(void)
     MU_RUN_TEST(test_hydro);
     MU_RUN_TEST(test_label);
     MU_RUN_TEST(test_model_merge);
+    MU_RUN_TEST(test_step_control);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
 }
