@@ -16,6 +16,10 @@
 /** Number of templates of a shooting series (Template_0 .. Template_4). */
 #define CAT_SHOOT_NTEMPLATES 5
 
+/** Halvings of a Gauss-Newton step before CAT_VolShootOpts::step_control
+ *  undoes it: the shortest step tried is 1/16 of the full one. */
+#define CAT_SHOOT_MAX_HALVINGS 4
+
 /** Largest number of tissue classes that can be registered (GM, WM, CSF). */
 #define CAT_SHOOT_MAXCLASSES 3
 
@@ -52,6 +56,15 @@ typedef struct
                           as CAT does (1) */
     int hotspot;     /**< filter local Jacobian hot spots of the velocity,
                           as CAT does (1) */
+    int step_control; /**< with a data model (CAT_VolShootFit()) that has a
+                           loglik(): keep a Gauss-Newton step only if it does
+                           not raise the penalised log-likelihood of the image,
+                           else halve it up to CAT_SHOOT_MAX_HALVINGS times
+                           and, if that does not help, undo it (1); 0 takes
+                           every step, as CAT does.  Tissue maps
+                           (CAT_VolShoot()) and levels with merged classes
+                           (CAT_VolShootModel::merge_from) always take every
+                           step. */
     int n_threads;   /**< worker threads; <= 0 uses the library default */
     int verbose;     /**< 1 prints CAT's iteration log to stdout */
 } CAT_VolShootOpts;
@@ -68,6 +81,8 @@ typedef struct
     double ll_reg;                           /**< final regularisation term */
     int hydro_levels;                        /**< levels with the ventricle class */
     int hotspot_corrections;                 /**< iterations that filtered u */
+    int step_halvings;                       /**< steps halved by step_control */
+    int steps_reverted;                      /**< steps undone by step_control */
     double det_min;                          /**< smallest Jacobian determinant */
     double det_max;                          /**< largest Jacobian determinant */
 } CAT_VolShootInfo;
@@ -157,6 +172,10 @@ typedef struct
                                  on the template side the registration voxel on
                                  the input side it pulls from */
     const float *dt;        /**< dims: Jacobian determinants of y */
+    int unchanged;          /**< 1: y and dt are those of the previous call
+                                 to update() or loglik() on this level, so
+                                 whatever depends on them alone need not be
+                                 computed again */
 } CAT_VolShootLevel;
 
 /**
@@ -203,6 +222,15 @@ typedef struct
                           fewer than two classes from it on: every class by
                           itself on every level */
     int merge_level; /**< first level, 0-based, with the merged classes */
+    /** Optional (NULL): the log-likelihood of the data under the priors
+     *  deformed by lv->y, with the parameters of the last update() -- not
+     *  re-estimated -- as an integral over the image: the sum over the voxels
+     *  it is evaluated at, each times the volume in mm^3 it stands for.  It
+     *  must not change what update() estimates.  Step control
+     *  (CAT_VolShootOpts::step_control) needs it; a value that is not finite
+     *  rejects the step it was asked for.
+     *  \return 0, or non-zero to stop the registration with that code */
+    int (*loglik)(void *ctx, const CAT_VolShootLevel *lv, double *ll);
 } CAT_VolShootModel;
 
 /**
@@ -212,6 +240,9 @@ typedef struct
  * safeguards, without the ventricle class -- driven by the class likelihoods
  * of \p model.  The level is left early as soon as the matching term
  * improves by less than the threshold of opts->regstr, whatever its value.
+ * With opts->step_control and a model->loglik, a step that would lower the
+ * penalised log-likelihood of the image is halved and finally undone (the
+ * schedule goes on); without them every step is taken, as CAT does.
  *
  * \param model     (in)  the data model
  * \param dims      (in)  input grid dimensions
@@ -230,7 +261,7 @@ typedef struct
  * \param jac       (out) optional (NULL), as CAT_VolShoot()
  * \param info      (out) optional (NULL) summary of the run
  * \return 0 on success, 1 on invalid input, 2 on memory failure, or the
- *         non-zero code model->update() returned
+ *         non-zero code model->update() or model->loglik() returned
  */
 int CAT_VolShootFit(const CAT_VolShootModel *model, const int dims[3],
                     const double mat[16], const double affine[16],

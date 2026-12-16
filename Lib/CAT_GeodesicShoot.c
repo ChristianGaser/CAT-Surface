@@ -1696,6 +1696,7 @@ CAT_VolShootOptionsInit(CAT_VolShootOpts *opts)
     opts->reg_scale = 0.5;
     opts->hydro = 1;
     opts->hotspot = 1;
+    opts->step_control = 1;
     opts->n_threads = 0;
     opts->verbose = 0;
 }
@@ -1844,24 +1845,144 @@ CAT_VolShootLabelTemplate(const float *tpl, const int tdims[3], float *label)
     for (i = 0; i < n; i++) label[i] = 1.0f + tpl[i] + 2.0f * tpl[n + i];
 }
 
+/* The state of the registration as a data model sees it. */
+static void
+level_state(CAT_VolShootLevel *lv, const Level *Lv, int ti, int it, int start,
+            int unchanged, const float *y, const float *dt)
+{
+    lv->level = ti;
+    lv->iteration = it;
+    lv->start = start;
+    memcpy(lv->dims, Lv->rd, sizeof(int) * 3);
+    lv->res = Lv->res;
+    memcpy(lv->to_input, Lv->Mrregs, sizeof(double) * 16);
+    memcpy(lv->to_template, Lv->Mads, sizeof(double) * 16);
+    lv->y = y;
+    lv->dt = dt;
+    lv->unchanged = unchanged;
+}
+
 /* Hand the state of the registration to a data model, which refreshes its
  * class likelihoods f and the log class weights. */
 static int
 model_update(const CAT_VolShootModel *model, const Level *Lv, int ti, int it,
-             int start, const float *y, const float *dt, float *f, double *logw)
+             int start, int unchanged, const float *y, const float *dt, float *f,
+             double *logw)
 {
     CAT_VolShootLevel lv;
 
-    lv.level = ti;
-    lv.iteration = it;
-    lv.start = start;
-    memcpy(lv.dims, Lv->rd, sizeof(int) * 3);
-    lv.res = Lv->res;
-    memcpy(lv.to_input, Lv->Mrregs, sizeof(double) * 16);
-    memcpy(lv.to_template, Lv->Mads, sizeof(double) * 16);
-    lv.y = y;
-    lv.dt = dt;
+    level_state(&lv, Lv, ti, it, start, unchanged, y, dt);
     return model->update(model->ctx, &lv, f, logw);
+}
+
+/* The log-likelihood of the data under the priors deformed by y, with the
+ * parameters of the model's last update, in units of the registration
+ * voxels of the level: the scale of the matching term of shoot_update(). */
+static int
+model_loglik(const CAT_VolShootModel *model, const Level *Lv, int ti, int it,
+             int unchanged, const float *y, const float *dt, double *ll)
+{
+    CAT_VolShootLevel lv;
+    int ret;
+
+    level_state(&lv, Lv, ti, it, 0, unchanged, y, dt);
+    ret = model->loglik(model->ctx, &lv, ll);
+    *ll /= Lv->res * Lv->res * Lv->res;
+    return ret;
+}
+
+/* The regularisation 0.5 u'Lu as shoot_update() computes it; m receives
+ * Lu (3 n floats). */
+static double
+reg_energy(const int d[3], const float *u, const double prm[8], float *m)
+{
+    size_t n = (size_t)d[0] * d[1] * d[2], i;
+    double l2 = 0.0;
+
+    gw_vel2mom(d, (float *)u, prm, m);
+    for (i = 0; i < 3 * n; i++) l2 += (double)(m[i] * u[i]);
+    return 0.5 * l2;
+}
+
+/* What step control needs besides the state after the step. */
+typedef struct
+{
+    const CAT_VolShootModel *model;
+    const Level *Lv;
+    int ti, it;         /* level, iterations run so far */
+    Shoot *S;
+    const double *prm;  /* regularisation of this iteration */
+    int int_N;          /* its Euler steps */
+    const float *u0, *y0, *dt0; /* the state before the step */
+    float *du, *m;      /* 3 n floats each: the step, scratch */
+} StepCtl;
+
+/* Step control of a data model (CAT_VolShootOpts.step_control).  u, y, J and
+ * dt hold the state after the Gauss-Newton step, c the state before it,
+ * whose objective is F0.  The objective is the one the step is meant to
+ * lower, -log p(image | priors under y, parameters) + 0.5 u'Lu with the
+ * parameters of the model fixed, and its likelihood is the model's own,
+ * evaluated in the image (model_loglik()).  The step is kept if that does
+ * not rise.  Otherwise it is halved, up to CAT_SHOOT_MAX_HALVINGS times, and
+ * if no shorter step lowers it either, the state before the step is
+ * restored (*reverted = 1).  An objective that is not finite rejects the
+ * step as well.  *F_full receives the objective of the full step.  J is not
+ * restored -- nothing reads it before the next shoot3d().
+ *
+ * A step that is undone does not end the level: the regularisation of the
+ * schedule falls from one iteration to the next, so the next iteration
+ * solves another problem.
+ *
+ * Why the image: shoot_update() measures the match in the template,
+ * -sum_x dt(x) log s(y(x)), and treats dt as fixed.  Its fixed point is then
+ * not a minimum of that sum -- on a healthy brain the steps from the third
+ * level on raised it by 1e-4 to 4e-4 of its value -- and once voxels fold
+ * (dt < 0) it is not even bounded below: a runaway lowered it by 90%.  The
+ * likelihood in the image has neither problem, and it is what the model's
+ * EM maximises.  On the same healthy brain it fell in 58 of 62 steps, and
+ * the exceptions rose by 2e-6 to 9e-5 per voxel; five steps of the runaway
+ * raised it by 2e-4 to 2e-2 per voxel a level before it blew up.
+ *
+ * Why at all: the step of the multinomial matching cannot be trusted for a
+ * data model.  Its Hessian bounds that of the softmax, but the pulled
+ * likelihoods are linearised through the template gradient, and the class
+ * likelihoods themselves follow the deformation between iterations.  Where
+ * the intensities do not separate two classes (soft tissue and grey matter
+ * in a T1 image) nothing then stops a step that moves the prior of one into
+ * the other, and every model update makes the next such step larger: the
+ * registration runs away (Jacobian determinants beyond 1000). */
+static int
+step_control(const StepCtl *c, double F0, float *u, float *y, float *J, float *dt,
+             int *halvings, int *reverted, double *F_full)
+{
+    const int *d = c->Lv->rd;
+    size_t n = (size_t)d[0] * d[1] * d[2], i;
+    double ll, F, alpha = 1.0;
+    int h, ret;
+
+    *halvings = 0;
+    *reverted = 0;
+    if ((ret = model_loglik(c->model, c->Lv, c->ti, c->it, 0, y, dt, &ll))) return ret;
+    F = -ll + reg_energy(d, u, c->prm, c->m);
+    *F_full = F;
+    if (F <= F0) return 0;
+    for (i = 0; i < 3 * n; i++) c->du[i] = u[i] - c->u0[i];
+    for (h = 1; h <= CAT_SHOOT_MAX_HALVINGS; h++)
+    {
+        alpha *= 0.5;
+        for (i = 0; i < 3 * n; i++) u[i] = c->u0[i] + (float)alpha * c->du[i];
+        if ((ret = shoot3d(c->S, d, u, c->prm, c->int_N, y, J))) return ret;
+        jac_det(d, J, dt);
+        if ((ret = model_loglik(c->model, c->Lv, c->ti, c->it, 0, y, dt, &ll))) return ret;
+        F = -ll + reg_energy(d, u, c->prm, c->m);
+        *halvings = h;
+        if (F <= F0) return 0;
+    }
+    memcpy(u, c->u0, sizeof(float) * 3 * n);
+    memcpy(y, c->y0, sizeof(float) * 3 * n);
+    memcpy(dt, c->dt0, sizeof(float) * n);
+    *reverted = 1;
+    return 0;
 }
 
 /* The registration of CAT_VolShootEx() and CAT_VolShootFit(): tissue maps
@@ -1892,6 +2013,9 @@ shoot_run(const float *const cls[], int n_cls, const int dims[3],
     size_t ntpl = (size_t)tdims[0] * tdims[1] * tdims[2], nmax, n = 0;
     float *f = NULL, *u = NULL, *y = NULL, *J = NULL, *dt = NULL, *work = NULL;
     float *t1 = NULL, *t2 = NULL, *t3 = NULL, *bgexp = NULL;
+    float *sc = NULL; /* step control: u, y and dt before the step, the step,
+                         scratch */
+    int unchanged = 0;  /* y is that of the model's last update or loglik */
     unsigned char *msk = NULL;
     double *coef[CAT_SHOOT_MODEL_MAXCLASSES];
     double logw[CAT_SHOOT_MODEL_MAXCLASSES];
@@ -2128,6 +2252,15 @@ shoot_run(const float *const cls[], int n_cls, const int dims[3],
     t3 = (float *)malloc(sizeof(float) * nmax);
     bgexp = (float *)malloc(sizeof(float) * nmax);
     msk = (unsigned char *)malloc(nmax);
+    if (model && model->loglik && opts.step_control)
+    {
+        sc = (float *)malloc(sizeof(float) * 13 * nmax);
+        if (!sc)
+        {
+            ret = 2;
+            goto done;
+        }
+    }
     for (k = 0; k < maxc; k++) coef[k] = (double *)malloc(sizeof(double) * nmax);
     if (!f || !u || !y || !J || !dt || !work || !t1 || !t2 || !t3 || !bgexp ||
         !msk || shoot_alloc(&S, nmax) || (has_ich && ich_alloc(&I, nmax)))
@@ -2156,7 +2289,9 @@ shoot_run(const float *const cls[], int n_cls, const int dims[3],
     {
         int lvl_change = (it == 1 || tmpl_no[it - 1] != tmpl_no[it - 2]);
         int nfilt = 0, nonfinite; /* passes of CAT's hot-spot filter loop */
-        double extdt;
+        int reverted = 0;         /* step control undid the step */
+        int ctl;                  /* step control on this iteration */
+        double extdt, ll_img = 0.0;
 
         if (lvl_change)
         {
@@ -2440,7 +2575,7 @@ shoot_run(const float *const cls[], int n_cls, const int dims[3],
             }
             if (model)
             {
-                ret = model_update(model, Lv, ti, n_done, 1, y, dt, f, logw);
+                ret = model_update(model, Lv, ti, n_done, 1, 0, y, dt, f, logw);
                 if (ret) goto done;
             }
         }
@@ -2455,6 +2590,21 @@ shoot_run(const float *const cls[], int n_cls, const int dims[3],
 
         llo[0] = ll[0];
         llo[1] = ll[1];
+        unchanged = 0;
+        /* not with merged classes: their step leaves out the force between
+         * them, so the likelihood of all classes would hold the boundaries
+         * the merging is meant to release */
+        ctl = sc && !(model->merge_from > 0 && model->n_cls - model->merge_from >= 2 &&
+                      ti >= model->merge_level);
+        if (ctl)
+        {
+            memcpy(sc, u, sizeof(float) * 3 * n);
+            memcpy(sc + 3 * n, y, sizeof(float) * 3 * n);
+            memcpy(sc + 6 * n, dt, sizeof(float) * n);
+            /* the model's last update saw this y */
+            ret = model_loglik(model, &L[ti], ti, n_done, 1, y, dt, &ll_img);
+            if (ret) goto done;
+        }
         ret = shoot_update(&S, &T, f, u, y, dt, prm, scale, &ll[0], &ll[1], work, &I, ich,
                            model ? logw : NULL,
                            (model && ti >= model->merge_level) ? model->merge_from : 0);
@@ -2462,6 +2612,38 @@ shoot_run(const float *const cls[], int n_cls, const int dims[3],
         ret = shoot3d(&S, L[ti].rd, u, prm, int_N, y, J);
         if (ret) goto done;
         jac_det(L[ti].rd, J, dt);
+        if (ctl)
+        {
+            StepCtl c;
+            double F0 = -ll_img + ll[1], F1;
+            int halvings;
+
+            c.model = model;
+            c.Lv = &L[ti];
+            c.ti = ti;
+            c.it = n_done;
+            c.S = &S;
+            c.prm = prm;
+            c.int_N = int_N;
+            c.u0 = sc;
+            c.y0 = sc + 3 * n;
+            c.dt0 = sc + 6 * n;
+            c.du = sc + 7 * n;
+            c.m = sc + 10 * n;
+            ret = step_control(&c, F0, u, y, J, dt, &halvings, &reverted, &F1);
+            if (ret) goto done;
+            unchanged = !reverted;
+            if (info)
+            {
+                info->step_halvings += halvings;
+                info->steps_reverted += reverted;
+            }
+            if (opts.verbose && halvings)
+                printf("      step control: the full step raised the objective by %.3g per "
+                       "voxel, %s\n", (F1 - F0) / (double)n,
+                       reverted ? "step undone"
+                                : (halvings == 1 ? "step halved" : "step halved repeatedly"));
+        }
         extdt = ext_det(dt, n, &nonfinite);
 
         if (opts.verbose)
@@ -2479,6 +2661,7 @@ shoot_run(const float *const cls[], int n_cls, const int dims[3],
             /* RD202101: correction of local hot spots by smoothing */
             double vr = 3.0 / L[ti].res, dtl = 60;
             if (info) info->hotspot_corrections++;
+            unchanged = 0;
             hotspot_first(u, dt, L[ti].rd, vr, sched[it - 1], t1, t2, msk);
             ret = shoot3d(&S, L[ti].rd, u, prm, int_N, y, J);
             if (ret) goto done;
@@ -2530,7 +2713,7 @@ shoot_run(const float *const cls[], int n_cls, const int dims[3],
          * its parameters with the new deformation (a new level asks itself) */
         if (model && it <= nits && tmpl_no[it - 1] == ti + 1)
         {
-            ret = model_update(model, &L[ti], ti, n_done, 0, y, dt, f, logw);
+            ret = model_update(model, &L[ti], ti, n_done, 0, unchanged, y, dt, f, logw);
             if (ret) goto done;
         }
     }
@@ -2632,6 +2815,7 @@ done:
     free(t3);
     free(bgexp);
     free(msk);
+    free(sc);
     for (k = 0; k < CAT_SHOOT_MODEL_MAXCLASSES; k++) free(coef[k]);
     tplderiv_free(&T);
     ich_free(&I);
@@ -2673,7 +2857,9 @@ CAT_VolShootEx(const float *const cls[], int n_cls, const int dims[3],
  *
  * The grids, schedule and safeguards of CAT_VolShoot(), driven by class
  * likelihoods that the model re-estimates at every iteration: each
- * Gauss-Newton step is an EM step for the deformation.
+ * Gauss-Newton step is an EM step for the deformation.  With
+ * opts->step_control and a model->loglik, a step is kept only if it does not
+ * lower the penalised log-likelihood of the image (step_control()).
  *
  * \param model     (in)  the data model
  * \param dims      (in)  input grid dimensions
@@ -2690,7 +2876,7 @@ CAT_VolShootEx(const float *const cls[], int n_cls, const int dims[3],
  * \param jac_out   (out) optional (NULL), as CAT_VolShoot()
  * \param info      (out) optional (NULL) summary of the run
  * \return 0 on success, 1 on invalid input, 2 on memory failure, or the
- *         non-zero code model->update() returned
+ *         non-zero code model->update() or model->loglik() returned
  */
 int
 CAT_VolShootFit(const CAT_VolShootModel *model, const int dims[3],
