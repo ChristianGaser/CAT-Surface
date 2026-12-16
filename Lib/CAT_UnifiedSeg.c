@@ -2739,8 +2739,11 @@ model_update(void *ctx, const CAT_VolShootLevel *lv, float *f, double *logw)
         par_for(lv->dims[2], S->nthreads, regimage_range, &c);
     }
     t0 = wall_time();
-    lattice_invdef(S, lv);
-    lattice_priors(S);
+    if (!lv->unchanged)
+    {
+        lattice_invdef(S, lv);
+        lattice_priors(S);
+    }
     S->t_prior += wall_time() - t0;
     if (!S->initialised)
     {
@@ -2766,6 +2769,30 @@ model_update(void *ctx, const CAT_VolShootLevel *lv, float *f, double *logw)
     par_for(lv->dims[2], S->nthreads, regfill_range, &c);
     S->t_fill += wall_time() - t0;
     for (k = 0; k < KB; k++) logw[k] = log(S->G.wp[k]);
+    return 0;
+}
+
+/* CAT_VolShootModel.loglik: the log-likelihood of the lattice under the
+ * priors of the deformation of lv, with the parameters as they are, times
+ * the volume of a lattice voxel.  It leaves the priors of that deformation
+ * on the lattice, which the next update reuses if the deformation is kept.
+ * A value that is not finite is passed on: it rejects the step. */
+static int
+model_loglik(void *ctx, const CAT_VolShootLevel *lv, double *ll)
+{
+    State *S = (State *)ctx;
+    const Lattice *L = &S->L;
+    double t0 = wall_time(), vol = 1.0;
+    int r;
+
+    if (!lv->unchanged)
+    {
+        lattice_invdef(S, lv);
+        lattice_priors(S);
+    }
+    S->t_prior += wall_time() - t0;
+    for (r = 0; r < 3; r++) vol *= L->vx[r] * (double)L->sk[r];
+    *ll = estep(&S->L, &S->G, 0, S->acc, S->nthreads) * vol;
     return 0;
 }
 
@@ -5953,6 +5980,7 @@ CAT_UnifiedSegEx(const float *src, const int dims[3], const double mat[16],
     model.n_cls = KB;
     model.ctx = &S;
     model.update = model_update;
+    model.loglik = model_loglik;
     /* The last level, that of the sharpest template, can match the first
      * classes each by itself and the others as one (shoot_classes).  That
      * does not hold the merged classes where the levels before put them:
@@ -5976,6 +6004,9 @@ CAT_UnifiedSegEx(const float *src, const int dims[3], const double mat[16],
     {
         printf("Shooting: %d iterations, Jacobian determinants %.3f .. %.3f\n", info.iterations,
                info.det_min, info.det_max);
+        if (info.step_halvings || info.steps_reverted || info.hotspot_corrections)
+            printf("Shooting: %d steps halved, %d undone, %d hot-spot corrections\n",
+                   info.step_halvings, info.steps_reverted, info.hotspot_corrections);
         printf("Log-likelihood per voxel %.6f\n", S.ll / (double)S.L.nm);
         printf("Model updates: priors %.1f, EM %.1f, bias %.1f (%d steps, %d CG iterations), "
                "likelihoods %.1f s\n", S.t_prior, S.t_em, S.t_bias, S.n_bias, S.n_cg, S.t_fill);
@@ -6287,7 +6318,8 @@ CAT_UnifiedSegWriteJson(const char *file, const CAT_UnifiedSegResult *res,
             res->shoot.level_iterations[4]);
     json_num(fp, "det_min", "%.6g", res->shoot.det_min, ", ");
     json_num(fp, "det_max", "%.6g", res->shoot.det_max, ", ");
-    fprintf(fp, "\"hotspot_corrections\": %d},\n", res->shoot.hotspot_corrections);
+    fprintf(fp, "\"hotspot_corrections\": %d, \"step_halvings\": %d, \"steps_reverted\": %d},\n",
+            res->shoot.hotspot_corrections, res->shoot.step_halvings, res->shoot.steps_reverted);
     fprintf(fp, "  \"deformation\": {\"from_label\": %s", res->deform ? "true" : "false");
     if (res->deform)
     {
@@ -6316,6 +6348,7 @@ CAT_UnifiedSegWriteJson(const char *file, const CAT_UnifiedSegResult *res,
     json_num(fp, "regstr", "%g", opts->shoot.regstr, ", ");
     json_num(fp, "reg_scale", "%g", opts->shoot.reg_scale, ", ");
     json_num(fp, "lowres", "%g", opts->shoot.lowres, ", ");
+    fprintf(fp, "\"step_control\": %s, ", opts->shoot.step_control ? "true" : "false");
     fprintf(fp, "\"affine_weight\": %s, \"tpl_first\": %d, \"tpl_affine\": %d, ",
             opts->affine_weight ? "true" : "false", opts->tpl_first, opts->tpl_affine);
     json_num(fp, "wp_reg", "%g", opts->wp_reg, ", ");

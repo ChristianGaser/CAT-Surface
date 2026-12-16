@@ -146,6 +146,8 @@ static ArgvInfo argTable[] = {
      "Shooting: 1 runs every scheduled iteration, (0,1) leaves a level early."},
     {"-reg-scale", ARGV_FLOAT, (char *)1, (char *)&opts.shoot.reg_scale,
      "Shooting: factor on the regularisation; smaller values deform more."},
+    {"-step-control", ARGV_INT, (char *)1, (char *)&opts.shoot.step_control,
+     "Shooting: 1 keeps a Gauss-Newton step only if it does not lower the\n\t\t\tpenalised likelihood of the image, else halves it and finally\n\t\t\tundoes it; 0 takes every step, as CAT does, which can let the\n\t\t\tdeformation run away."},
     {"-lowres", ARGV_FLOAT, (char *)1, (char *)&opts.shoot.lowres,
      "Shooting: coarsest registration resolution in mm."},
     {"-nits", ARGV_INT, (char *)1, (char *)&opts.shoot.nits,
