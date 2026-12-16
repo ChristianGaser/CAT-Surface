@@ -2057,6 +2057,7 @@ def vol_unified_seg_defaults():
         "pve_head": bool(o.pve_head),
         "regstr": o.shoot.regstr,
         "reg_scale": o.shoot.reg_scale,
+        "step_control": bool(o.shoot.step_control),
         "lowres": o.shoot.lowres,
         "nits": o.shoot.nits,
         "deform": bool(o.deform),
@@ -2077,7 +2078,8 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
                     sanlm_strength=None, sanlm_rician=None, mrf=None,
                     cleanup=None, pve=None, pve_gm_tol=None, pve_gm_vote=None,
                     pve_mrf=None, pve_head=None,
-                    regstr=None, reg_scale=None, lowres=None, nits=None,
+                    regstr=None, reg_scale=None, step_control=None,
+                    lowres=None, nits=None,
                     deform=None, deform_templates=None, deform_regstr=None,
                     deform_reg_scale=None, resegment=None,
                     n_threads=None, int verbose=0, bint prob=True,
@@ -2254,6 +2256,14 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         depends on it.
     regstr, reg_scale, lowres, nits : optional
         Settings of the shooting.
+    step_control : bool, optional
+        True (default): a Gauss-Newton step of the shooting is kept only if
+        it does not lower the penalised log-likelihood of the image (with
+        the parameters of the mixture held); otherwise it is halved, and if
+        that does not help either, undone.  False takes every step, as CAT
+        does, which lets the deformation run away where intensities do not
+        separate two classes.  ``params["shooting"]`` counts the halved
+        (``step_halvings``) and undone (``steps_reverted``) steps.
     deform : bool, optional
         Where ``y``, ``iy`` and ``jac`` come from.  True (default): a second
         registration, CAT's shooting (``CAT_VolShoot``) of the GM and WM of
@@ -2397,6 +2407,8 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         opts.shoot.regstr = float(regstr)
     if reg_scale is not None:
         opts.shoot.reg_scale = float(reg_scale)
+    if step_control is not None:
+        opts.shoot.step_control = 1 if step_control else 0
     if lowres is not None:
         opts.shoot.lowres = float(lowres)
     if nits is not None:
@@ -2564,6 +2576,8 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
             "det_min": res.shoot.det_min,
             "det_max": res.shoot.det_max,
             "hotspot_corrections": res.shoot.hotspot_corrections,
+            "step_halvings": res.shoot.step_halvings,
+            "steps_reverted": res.shoot.steps_reverted,
         },
         "deformation": ({
             "from_label": True,

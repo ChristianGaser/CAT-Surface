@@ -1054,7 +1054,8 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
                     est_filtered=None, skullstripped=None,
                     mrf=None, cleanup=None, pve=None, pve_gm_tol=None,
                     pve_gm_vote=None, pve_mrf=None,
-                    pve_head=None, regstr=None, reg_scale=None, lowres=None,
+                    pve_head=None, regstr=None, reg_scale=None,
+                    step_control=None, lowres=None,
                     nits=None, deform=None, deform_template_files=None,
                     deform_regstr=None, deform_reg_scale=None, resegment=None,
                     n_threads=None, verbose=0):
@@ -1084,8 +1085,8 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
     biasfwhm, biasreg, wp_reg, tol, affreg, affine, affine_mode, mask_file,
     affine_weight, tpl_first, tpl_affine, shoot_classes, est_noise, box,
     ornlm, ornlm_strength, est_filtered, skullstripped, mrf, cleanup, pve,
-    pve_gm_tol, pve_gm_vote, pve_mrf, pve_head, regstr, reg_scale, lowres,
-    nits, n_threads, verbose
+    pve_gm_tol, pve_gm_vote, pve_mrf, pve_head, regstr, reg_scale,
+    step_control, lowres, nits, n_threads, verbose
         ``-sanlm``, ``-sanlm-strength``, ``-rician``, ``-noise``,
         ``-noise-seed``, ``-ngaus``, ``-samp``, ``-bias-model``, ``-biasfwhm``,
         ``-biasreg``, ``-wp-reg``, ``-tol``, ``-affreg``, ``-affine`` (a 4x4
@@ -1099,6 +1100,7 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
         ``-cleanup``, ``-no-pve`` (``pve=False``), ``-pve-gm-tol``,
         ``-pve-gm-vote``, ``-pve-mrf``,
         ``-pve-head`` (``pve_head=True``), ``-regstr``, ``-reg-scale``,
+        ``-step-control`` (``step_control=False``: ``-step-control 0``),
         ``-lowres``, ``-nits``, ``-threads`` and ``-verbose`` (2: ``-debug``).
         ``None`` uses the library defaults.
     deform, deform_template_files, deform_regstr, deform_reg_scale, resegment
@@ -1184,7 +1186,7 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
         mrf=mrf, cleanup=cleanup, pve=pve, pve_gm_tol=pve_gm_tol,
         pve_gm_vote=pve_gm_vote, pve_mrf=pve_mrf,
         pve_head=pve_head, regstr=regstr,
-        reg_scale=reg_scale, lowres=lowres,
+        reg_scale=reg_scale, step_control=step_control, lowres=lowres,
         nits=nits, deform=deform, deform_templates=deform_templates,
         deform_regstr=deform_regstr, deform_reg_scale=deform_reg_scale,
         resegment=resegment, n_threads=n_threads, verbose=verbose,

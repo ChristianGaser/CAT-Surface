@@ -1149,6 +1149,8 @@ def test_vol_unified_seg():
           d["deform_reg_scale"] == 1.0 and d["resegment"] is False,
           str({k: d.get(k) for k in ("deform", "deform_regstr",
                                       "deform_reg_scale", "resegment")}))
+    check("the shooting keeps a step only if it improves the fit",
+          d["step_control"] is True, str(d.get("step_control")))
 
     res = cat_surf.vol_unified_seg(image, templates, mat, mat, fractions=True,
                                    bias=True, deformation=True, inverse=True,
@@ -1160,6 +1162,10 @@ def test_vol_unified_seg():
         return 2.0 * ((hard == k) & (truth == k)).sum() / \
             ((hard == k).sum() + (truth == k).sum())
 
+    check("the shooting reports the steps it halved and undid",
+          all(isinstance(res["params"]["shooting"].get(k), int)
+              for k in ("step_halvings", "steps_reverted")),
+          str(res["params"]["shooting"]))
     check("class maps are uint8 on the image grid",
           prob.shape == shape + (6,) and prob.dtype == np.uint8)
     check("the posteriors sum to one",

@@ -858,6 +858,7 @@ cdef extern from "CAT_GeodesicShoot.h":
         double reg_scale
         int hydro
         int hotspot
+        int step_control
         int n_threads
         int verbose
     ctypedef struct CAT_VolShootInfo:
@@ -868,6 +869,8 @@ cdef extern from "CAT_GeodesicShoot.h":
         double ll_reg
         int hydro_levels
         int hotspot_corrections
+        int step_halvings
+        int steps_reverted
         double det_min
         double det_max
     void CAT_VolShootOptionsInit(CAT_VolShootOpts *opts)
