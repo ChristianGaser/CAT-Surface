@@ -2171,6 +2171,98 @@ is worse than without it (Aarhus: GM+WM 0.925 -> 0.919; 0.913 with the filter an
 `-no-ornlm` is the setting for R1 and MP2RAGE images. The filter adds 1.6 s at 1 mm (IXI: 17.5
 -> 18.9 s) and 4.5 s at 0.75 mm (HR075: 16.6 -> 21.1 s), six threads.
 
+### Step control of the coupled shooting (`step_control`)
+
+`CAT_VolShoot` takes every Gauss-Newton step, as CAT does, and so did the coupled shooting. With
+a data model that let the deformation run away. NKI-RS sub-NKIeA00039488 through T1Prep's
+setting (`regstr` 1, `reg_scale` 0.5, 0.5 mm grid): levels 0-2 are normal, on level 3 the
+log-likelihood of the image starts to oscillate, on level 4 it collapses (-4.675 -> -5.13 per
+voxel), CAT's hot-spot filter fires seven times without stopping it, and the result has Jacobian
+determinants up to 1638 and 18 folded voxels: 300 ml of the brain became bone and soft tissue.
+One scan in 250, whose soft-tissue Gaussian sat on grey matter (279 +- 34 against 279 +- 29),
+so the intensities could not hold the brain of the templates in place. The failure is chaotic:
+rounding the grid affine to float32 (1e-8) or moving it by 1e-5 mm avoided it, and so did
+`regstr` 0.5 or `reg_scale` 1 on the same input.
+
+`step_control` (default 1; `-step-control`, `step_control=`) keeps a step only if it does not
+raise the objective the step is meant to lower, -log p(image | priors under y) + 0.5 u'Lu with
+the Gaussians, class weights and bias field held. The likelihood is the model's own, an E-step
+on the estimation lattice (`CAT_VolShootModel::loglik`); the priors of a step that is kept are
+reused by the next update. A step that raises it is halved, up to four times, and then undone.
+The schedule goes on after an undone step: its regularisation falls with every iteration, so the
+next iteration solves another problem. `params["shooting"]` counts `step_halvings` and
+`steps_reverted`. `CAT_VolShoot` and levels with merged classes (`shoot_classes`, whose step
+leaves out the force between them) take every step as before.
+
+**The objective must be measured in the image, not in the template.** The first version used
+the matching term the step itself reports, -sum dt log s in the template. On a healthy brain
+(a monitor run that evaluated it at every step) the steps raise that term by 1e-4 to 4e-4 of its
+value from level 2 on -- the step treats dt as fixed, so its fixed point is no minimum of that
+sum -- and the rule halved and undid steps throughout, which ended levels early like `regstr`
+0.5 (32 halvings in 37 iterations on the failing scan). Once voxels fold it is not even bounded
+below: the runaway lowered it by 90%. The likelihood in the image fell in 58 of 62 steps of the
+same healthy brain; the exceptions rose by 2e-6 to 9e-5 nats per voxel. Five of the 13 steps of
+the runaway on level 3 raised it, by 2e-4 to 2e-2, a level before the determinants blew up; on
+level 4 the rises reached 0.67.
+
+| | ll per voxel | Jacobian max | hot-spot corrections | halved / undone | GM (ml) |
+| --- | --- | --- | --- | --- | --- |
+| failing scan, without | -5.363 | 1638 | 7 | | 808.9 |
+| **failing scan** | **-4.658** | **5.2** | **0** | 19 / 1 | **881.5** |
+| the same, affine rounded to float32, without | -4.662 | 15.2 | 1 | | 879.2 |
+| the same, with | -4.659 | 4.0 | 0 | 4 / 0 | 882.2 |
+| healthy NKI scan, without | -4.1049 | 3.80 | 0 | | 903.4 |
+| healthy NKI scan, with | -4.1053 | 3.76 | 0 | 11 / 2 | 903.5 |
+
+The 1e-8 perturbation no longer decides the result (0.7 ml of GM between the two affines).
+
+On healthy brains at T1Prep's setting the rule barely acts. This was measured on the 19 adults
+under 40 of ds005270, through T1Prep's second pass on its 0.5 mm grid:
+
+- It halved steps in 9 of them and undid one step in 6, usually a single step halved four times
+  and then undone.
+- No hot-spot correction fired with or without it, and the largest determinant was 4.4-6.6
+  either way.
+- The class volumes moved by at most 1.0 ml (GM) and 0.5 ml (WM). Runs without a halving are
+  bit-identical.
+
+**`regstr` stays at 1 in T1Prep.** The runaway needed it -- 0.5 avoided the runaway on the
+failing input -- but it did not cause it, and it is what keeps young brains from losing grey
+matter. On the same 19 adults, `regstr` 0.5 moves 33-64 ml of the label's GM to CSF in 7 of them
+(mean over all 19: GM -17.8 ml, CSF +13.7 ml; 22 iterations against 47-63). It does so with step
+control and without it alike: the two agree within 0.1 ml. The class maps point the other way
+(GM +15 ml at 0.5), so judge this on the label map. The loss is in the partial-volume label, the
+deficit found earlier in the age validation, which was traced to template CSF that the early
+level switch leaves in narrow sulci.
+
+There is no tolerance. A tolerance of about 1e-4 per voxel would keep healthy brains at T1Prep's
+setting on CAT's path, but three things speak against it:
+
+- It would sit between the largest healthy rise (9e-5) and the smallest rise of the runaway
+  (2.3e-4), a gap measured on two subjects.
+- At the library defaults healthy rises reach 1.7e-4 (below), so it would not keep those runs
+  on CAT's path either.
+- The strict rule costs healthy brains at most a millilitre.
+
+At the library defaults (`regstr` 0.5, `reg_scale` 1, the image's own resolution) the rule acts
+far more often, and only on level 0. On the nine control images with a CAT `p0` it halved 15-37
+steps and undid 2-4 of the 14 iterations there, and none of the two per level after it. The
+rises are small (HR075: 5e-6 to 1.7e-4 per voxel). They are not the noise of the estimation:
+without it HR075 halves 31 steps instead of 19. More likely they come from the resolution: the
+step on the coarse grid of template 0 lowers its own objective while the finer lattice of the
+image loses a little. The results do not move:
+
+- Dice against CAT's `p0` and the label RMSE agree within 0.001 on eight images (mean RMSE
+  0.2590 both), the volumes within 1 ml, and the levels end after the same iterations.
+- The exception is the motion scan: CSF Dice 0.343 -> 0.335, RMSE 0.4455 -> 0.4532, GM -3.4 ml.
+  One run each, so this may be the chaotic sensitivity described above rather than the rule.
+- The largest determinant rises on four images (HR075 14.6 -> 16.2, averaged scan 7.9 -> 9.1).
+  So a determinant threshold for a runaway holds only for the setting it was calibrated on:
+  T1Prep's 20 sits above 3.8-6.6 for healthy brains at its own setting, not at these.
+
+It costs one more likelihood per step and one per halving, +3 to +7 s per image here. That was
+measured while the machine was heavily loaded, so it is not a clean timing.
+
 ### Merged classes on the last shooting level (`shoot_classes`, off by default)
 
 `shoot_classes` 2 lets the last level of the shooting, the one on the sharpest template, match
