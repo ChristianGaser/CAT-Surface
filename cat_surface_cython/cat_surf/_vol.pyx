@@ -2188,7 +2188,8 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         prior.  -1 (default) decides from the image: it is stripped if
         fewer than half of the voxels where the registered templates have
         bone or soft tissue hold data (``params["head_coverage"]``, from
-        the first affine registration).  A stripped image is then registered
+        the first affine registration; voxels beyond the template volume,
+        where it has no head to compare with, do not count).  A stripped image is then registered
         a second time as a brain alone -- the voxels without data as an
         intensity of their own -- and that registration is kept if fewer
         than half of those voxels hold data under it too.  It does not
