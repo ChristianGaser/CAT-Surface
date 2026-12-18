@@ -544,6 +544,15 @@ tpl_load(Tpl *T, int level, int nthreads)
     T->level = level;
 }
 
+/* Whether template voxel (x, y, z), 0-based, lies in the volume, where the
+ * template is sampled rather than stood in for by bg1 or bg2.  False for NaN. */
+static int
+tpl_inside(const Tpl *T, double x, double y, double z)
+{
+    return x >= 0.0 && x <= T->d[0] - 1 && y >= 0.0 && y <= T->d[1] - 1 && z >= 0.0 &&
+           z <= T->d[2] - 1;
+}
+
 /* The log template at template voxel (x, y, z), 0-based, with the quadratic
  * B-spline kernel on its samples, as spm_sample_priors8.m does (degree 2 on
  * coefficients of degree 1): smooth, with continuous derivatives g (may be
@@ -556,8 +565,7 @@ tpl_sample(const Tpl *T, double x, double y, double z, double a[KB], double g[KB
     size_t ix[3][3];
     int i, j, k, kx, ky, kz;
 
-    if (!(x >= 0.0 && x <= T->d[0] - 1 && y >= 0.0 && y <= T->d[1] - 1 && z >= 0.0 &&
-          z <= T->d[2] - 1))
+    if (!tpl_inside(T, x, y, z))
     {
         const double *bg = (z < 0.0) ? T->bg1 : T->bg2;
         for (k = 0; k < KB; k++)
@@ -2320,9 +2328,17 @@ head_only(double b[KB])
  * alone hold data in 2-39% of these voxels (six real ones, and nine brains
  * masked with their brain mask as it is and dilated by 2 and 5 mm); heads in
  * 84-100%, also on a background of zeros, and in 54-82% with the face cut
- * away and nothing left below the cerebellum.  cov gets that share (-1 with
- * too little head in the field of view to tell).  The template of the affine
- * registration must be loaded. */
+ * away and nothing left below the cerebellum (T1Prep's templates of 2026-11;
+ * with its NKI templates of 2026-12, whose head reaches further out, 2-35%,
+ * 78-100% and 51-82%).  Only voxels that the
+ * registration puts inside the template volume count: beyond it the prior
+ * is the mean of its bottom or top slice, which says nothing about where the
+ * head ends.  With more than half of bone and soft tissue in the bottom slice,
+ * every voxel below the volume would be head, and a field of view that
+ * reaches far below it on a background of zeros would count those zeros as
+ * head without data (a head at 29% instead of 96%, then segmented as a
+ * brain).  cov gets that share (-1 with too little head in the field of view
+ * to tell).  The template of the affine registration must be loaded. */
 static int
 detect_skullstripped(const State *S, double *cov)
 {
@@ -2344,6 +2360,7 @@ detect_skullstripped(const State *S, double *cov)
                 for (r = 0; r < 3; r++)
                     t[r] = S->Tvox[r * 4] * x + S->Tvox[r * 4 + 1] * y + S->Tvox[r * 4 + 2] * z +
                            S->Tvox[r * 4 + 3];
+                if (!tpl_inside(&S->tpl, t[0], t[1], t[2])) continue;
                 tpl_sample(&S->tpl, t[0], t[1], t[2], a, NULL);
                 softmax_k(a, NULL, b, NULL);
                 if (!(b[C_BONE] + b[C_SOFT] > 0.5)) continue;

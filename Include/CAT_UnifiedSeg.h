@@ -160,8 +160,8 @@ typedef struct
                              (default): decided from the image -- stripped if
                              fewer than half of the voxels where the
                              templates under the affine registration have
-                             bone or soft tissue hold data; 0: never,
-                             1: always */
+                             bone or soft tissue (inside the template
+                             volume) hold data; 0: never, 1: always */
     int est_filtered;   /**< 1 (default): with ornlm, the affine registration
                              and the parameters use the filtered image too,
                              with est_noise on top, as CAT-SPM does; 0: the
@@ -305,11 +305,11 @@ typedef struct
     double ornlm_weight;    /**< weight the filtered image got (0..1) */
     int skullstripped;      /**< the image was segmented as skull-stripped */
     double head_coverage;   /**< share of the voxels where the templates have
-                                 bone or soft tissue that hold data under the
-                                 first affine registration, which decides
-                                 that (with skullstripped 1: under the
-                                 registration as a brain alone; -1: not
-                                 computed) */
+                                 bone or soft tissue, inside their volume,
+                                 that hold data under the first affine
+                                 registration, which decides that (with
+                                 skullstripped 1: under the registration
+                                 as a brain alone; -1: not computed) */
     int pve_done;       /**< partial volumes were estimated */
     int pve_head_done;  /**< partial volumes of the head were estimated */
     double pve_mean[3]; /**< intensity of pure CSF, GM and WM */
