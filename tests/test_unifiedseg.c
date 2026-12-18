@@ -246,22 +246,22 @@ is_hot(int i, int j, int k, const double t[3])
 static double hot_factor = 1.0; /* brightness of these voxels */
 
 /**
- * \brief The image with noise of SD sd and the bias field, and the class of
- *        every voxel (truth).
+ * \brief The image on grid d with voxel-to-world matrix M, with noise of SD
+ *        sd and the bias field, and the class of every voxel (truth).
  */
 static void
-make_image(float *img, unsigned char *truth, double sd, int with_bias)
+make_image_on(float *img, unsigned char *truth, double sd, int with_bias, const int d[3],
+              const double M[16])
 {
-    double M[16], p[NCLS], s[3], t[3];
+    double p[NCLS], s[3], t[3];
     unsigned long long state = 12345ULL;
     int i, j, k, c;
 
-    grid_matrix(IX, IY, IZ, IVOX, M);
-    for (k = 0; k < IZ; k++)
-        for (j = 0; j < IY; j++)
-            for (i = 0; i < IX; i++)
+    for (k = 0; k < d[2]; k++)
+        for (j = 0; j < d[1]; j++)
+            for (i = 0; i < d[0]; i++)
             {
-                size_t v = i + (size_t)IX * (j + (size_t)IY * k);
+                size_t v = i + (size_t)d[0] * (j + (size_t)d[1] * k);
                 double val = 0.0;
                 int best = 0;
                 s[0] = M[0] * i + M[3];
@@ -290,6 +290,17 @@ make_image(float *img, unsigned char *truth, double sd, int with_bias)
                 img[v] = (float)((val > 0.2) ? val : 0.2);
                 if (truth) truth[v] = (unsigned char)best;
             }
+}
+
+/** \brief make_image_on() on the image grid of the phantom. */
+static void
+make_image(float *img, unsigned char *truth, double sd, int with_bias)
+{
+    const int d[3] = {IX, IY, IZ};
+    double M[16];
+
+    grid_matrix(IX, IY, IZ, IVOX, M);
+    make_image_on(img, truth, sd, with_bias, d, M);
 }
 
 /** \brief Dice coefficient of class c between the largest posterior and the truth. */
@@ -1654,6 +1665,86 @@ test_cropped_head(void)
     free_templates(tpl);
 }
 
+/* Beyond the template volume the prior is the mean of its bottom slice, and
+ * that slice decides nothing about whether an image is skull-stripped.  With
+ * a little more than half of bone and soft tissue in it, as in templates that
+ * end in the neck, every voxel below the volume was head to the detection,
+ * and a field of view that reaches far below it on a background of zeros
+ * counted those zeros as head without data: a whole head came out at 29% and
+ * was segmented as a brain.  The phantom's head on zeros, with the image
+ * reaching 50 mm further down, is a head whichever side of one half the
+ * bottom slice falls on. */
+#define BELOW 14 /* slices of the image added below the phantom's grid */
+static void
+test_below_template_box(void)
+{
+    /* bone, soft tissue and air of the bottom slice: bone and soft tissue
+     * just below and just above one half */
+    static const double neck[2][3] = {{0.04, 0.45, 0.51}, {0.04, 0.47, 0.49}};
+    float **tpl = make_templates();
+    const int d[3] = {IX, IY, IZ + BELOW}, tdims[3] = {TX, TY, TZ};
+    const size_t n = (size_t)d[0] * d[1] * d[2], nxy = (size_t)TX * TY;
+    float *img = (float *)malloc(sizeof(float) * n);
+    unsigned char *truth = (unsigned char *)malloc(n);
+    const float *t[CAT_SHOOT_NTEMPLATES];
+    double M[16], Mt[16], s[3], tp[3], cov[2] = {-2.0, -2.0};
+    size_t v, nbelow = 0, nhead = 0;
+    int i, j, k, c, l, h, ret[2] = {-1, -1}, ss[2] = {-1, -1};
+    CAT_UnifiedSegOpts o;
+    CAT_UnifiedSegResult res;
+
+    grid_matrix(IX, IY, IZ, IVOX, M);
+    M[11] -= BELOW * IVOX; /* the same top, BELOW slices further down */
+    grid_matrix(TX, TY, TZ, TVOX, Mt);
+    make_image_on(img, truth, 2.0, 1, d, M);
+    for (k = 0; k < d[2]; k++)
+        for (j = 0; j < d[1]; j++)
+            for (i = 0; i < d[0]; i++)
+            {
+                v = i + (size_t)d[0] * (j + (size_t)d[1] * k);
+                if (truth[v] == 5) img[v] = 0.0f;
+                nhead += (truth[v] == 3 || truth[v] == 4);
+                s[0] = M[0] * i + M[3];
+                s[1] = M[5] * j + M[7];
+                s[2] = M[10] * k + M[11];
+                to_template(s, tp);
+                nbelow += (tp[2] < Mt[11]);
+            }
+    /* with all of them taken for head the coverage would be below one half */
+    MU_ASSERT("the image reaches further below the templates than its head is large", nbelow > nhead);
+
+    for (l = 0; l < CAT_SHOOT_NTEMPLATES; l++) t[l] = tpl[l];
+    for (h = 0; h < 2; h++)
+    {
+        for (l = 0; l < CAT_SHOOT_NTEMPLATES; l++)
+            for (v = 0; v < nxy; v++)
+                for (c = 0; c < NCLS; c++)
+                    tpl[l][c * NT + v] =
+                        (float)(((c < 3 ? 0.0 : neck[h][c - 3]) + 1e-4) / (1.0 + NCLS * 1e-4));
+        phantom_options(&o);
+        ret[h] = CAT_UnifiedSeg(img, d, M, t, tdims, Mt, NULL, NULL, &o, NULL, NULL, NULL, NULL,
+                                NULL, NULL, NULL, NULL, &res);
+        if (!ret[h])
+        {
+            ss[h] = res.skullstripped;
+            cov[h] = res.head_coverage;
+        }
+        CAT_UnifiedSegResultFree(&res);
+    }
+    MU_ASSERT("the head is segmented", ret[0] == 0 && ret[1] == 0);
+    if (!ret[0] && !ret[1])
+    {
+        MU_ASSERT("it is not taken for skull-stripped", ss[0] == 0 && ss[1] == 0);
+        MU_ASSERT("it holds data where a head on zeros does", cov[0] > 0.84 && cov[1] > 0.84);
+        MU_ASSERT("whatever the bottom slice holds", fabs(cov[0] - cov[1]) < 0.01);
+    }
+
+    free(img);
+    free(truth);
+    free_templates(tpl);
+}
+#undef BELOW
+
 /* A skull-stripped image is recognised, and segmented with the brain classes
  * alone where it holds data and with none outside; voxels without data that
  * the brain encloses keep their prior.  An image with its head is not taken
@@ -1968,6 +2059,7 @@ int main(void)
     MU_RUN_TEST(test_gm_vote);
     MU_RUN_TEST(test_skullstripped);
     MU_RUN_TEST(test_cropped_head);
+    MU_RUN_TEST(test_below_template_box);
     MU_RUN_TEST(test_shoot_classes);
     MU_RUN_TEST(test_two_stage_deformation);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
