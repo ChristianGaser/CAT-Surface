@@ -3823,7 +3823,8 @@ cdef class _NiftiHeader:
         ``CAT_VolPartition -vox`` does (``write_resampled()`` in
         Progs/CAT_VolPartition.c): the sform is this header's times the
         lattice in single precision, the qform likewise if the header has
-        one, and the voxel size is ``vox``.
+        one, and the voxel size is ``vox``.  A header with neither gets an
+        sform.
         """
         cdef nifti_image *out
         cdef mat44 A
@@ -3853,6 +3854,9 @@ cdef class _NiftiHeader:
                                        &out.qoffset_x, &out.qoffset_y,
                                        &out.qoffset_z, &dx, &dy, &dz,
                                        &out.qfac)
+            # voxel sizes alone cannot say where the lattice starts
+            if self.nii.sform_code <= 0 and self.nii.qform_code <= 0:
+                out.sform_code = 1  # NIFTI_XFORM_SCANNER_ANAT
             self._write(path, data, DT_FLOAT32, out, ovox)
         finally:
             nifti_image_free(out)
