@@ -2917,7 +2917,10 @@ cleans up after it. `CAT_SegmentAmap()` is libCAT's `Amap()` with what that need
   labels, and the estimation runs on the bounding box of the brain, so the result does not
   depend on the field of view (asserted: same labels in a larger volume and with the brain
   at the border);
-- brain voxels without data take no part and become CSF (CAT12 fills them with noise);
+- brain voxels without data (not finite, or not above 0) take no part and keep their
+  initial label (CAT12 fills them with noise). The unified segmentation gives such voxels
+  the label of its priors on purpose, and AMAP has nothing to replace it with; they used
+  to become CSF, which made a hole of every masked lesion;
 - the label of a mixed voxel is computed in single precision from the tissue means, not in
   the 255 steps of `Pve5()`;
 - **the limit** (`limit`, on): AMAP only replaces the label where the initial label map
@@ -3015,19 +3018,77 @@ from 0.763 to 0.479 mm. CAT12's simple LAS in front gives the lowest bias (-0.23
 
 **No MRF.** With a weight of 0.1 the MAE is worse in 9 of 9 (by 0.05-0.09 mm, 0.31 mm on
 sii39) and r lower in 9 of 9. CAT12's weight is adaptive and at most 0.075; that rule was
-not ported, so its own setting is untested here.
+not ported, so its own setting is untested here. The weight scales a `beta` that
+`MrfPrior()` estimates from the label map, and for three classes that estimate counts the
+neighbour configurations into shifted cells: only `f[0]` and `f[1]` are set per voxel, the
+other two indices keep the 7 their initialisation loops ended at, so the class differences
+in the regression are off by constants (+2, +3, +1). Indexing the inner dimensions of a
+`[7][7][7][7]` table with 7 is also out of bounds, which UBSan stops at: the sanitizer job
+failed there as soon as a test called `Amap()`. CAT12's `MrfPrior.c` is the same code and its weights were calibrated with
+it, so the cells are kept and only their address is computed in the open (`mrf_cell()`;
+`CAT_VolAmap -mrf 0.1` writes the same bytes). Counted in the right cells, `beta` is 0.72 /
+0.74 / 0.77 instead of 1.21 / 0.96 / 1.13 on IXI199, HR075 and ADNI_005, lower by 22-40%,
+which acts like a weaker `-mrf`: at 0.1 it changes 0.15-0.35% of the rounded labels and
+takes 2-4 ml from grey matter to white matter.
+That fix is open, for CAT12 too; without `-mrf` nothing depends on it. "No MRF" above is a
+statement about this `beta`, not about a Potts prior as such.
 
-Two defects in `Amap()` found on the way, both fixed: the accumulation worker read the
-intensity limits `thresh[]` that nothing ever set (now -HUGE / HUGE: the label map says
-which voxels count; `CAT_VolAmap` writes the same bytes as before on two images with two
-settings each), and a lattice wider than the volume made the accumulators allocate `sub`^3
-and exit with a memory error (now clamped to the largest dimension, which is one estimate).
+**The mask reaches every stage.** `-mask` used to be handed to the unified segmentation
+only: a masked lesion kept the label of the priors there, LAS then took its voxels as
+samples and AMAP relabelled them by their intensity. Now what the mask takes out is not
+finite for LAS (no sample, 0 in the LAS image) and thereby no data for AMAP. On IXI199 with
+a ball of 857 white matter voxels darkened to 30%: with the mask its label is 2.96-3.00 and
+the brain more than 10 voxels away differs from the run without a lesion by 0.0008 on
+average (2206 of 1.38 million voxels by more than 0.1); without the mask it is CSF and the
+rest differs by 0.0048 (12778 voxels). One synthetic lesion, no real one.
+
+Defects in `Amap()` found on the way and fixed, with `CAT_VolAmap` writing the same bytes
+as before (IXI199: default, `-sub 96`, `-use-median`, `-multistep`, `-mrf 0.1`, 15 files):
+
+- the accumulation worker read the intensity limits `thresh[]` that nothing ever set (now
+  -HUGE / HUGE: the label map says which voxels count);
+- a lattice wider than the volume made the accumulators allocate `sub`^3 and exit with a
+  memory error (now clamped to the largest dimension, which is one estimate; the first
+  step of `-multistep` too);
+- every lattice point of every class got a buffer of (2 `sub` + 1)^3 doubles for the
+  values themselves, which only `-use-median` reads: 136 MB each at a step of 128 voxels,
+  i.e. tens of GB of address space at 0.5 mm that macOS and Linux map lazily and another
+  system would refuse, and a product that overflowed an `int` from a step of 645 voxels
+  on. It is allocated for the median only now, and no larger than the volume. Peak memory
+  of `CAT_VolAmap` on IXI199: 513 -> 474 MB, with `-multistep` 1396 -> 474 MB;
+- `ComputeInitialPveLabelSub()` read `mean[]` / `var[]` from the stack before the first
+  lattice point with a level for every class (now 0). A lattice point with fewer than
+  `AMAP_MIN_VOXELS` + 1 voxels of a class still has no level for it, and the first labelling
+  then takes that of the voxel before: with a step of 8 voxels the ball of `test_segment.c`
+  loses 2600 CSF voxels to grey matter, with 16 or more nothing. Keep `sub` at 16 voxels or
+  more; nothing enforces it.
+
+`Amap()` still ends the process when it cannot allocate (as `CAT_Las()` and
+`CAT_Partition()` do through `SAFE_MALLOC`), so "2: out of memory" of `CAT_Segment()` covers
+its own buffers and the unified segmentation only.
 
 A third defect concerns every tool: `write_nifti_float()`, `write_nifti_float_4d()` and
 `write_nifti_double()` returned success when the output could not be opened, because
 `nifti_image_write()` returns nothing and only prints -- `CAT_VolLas -las missing/x.nii`
 exited 0 without a file. They now test that the files of the header can be opened and
-return 0 (`tests/test_nifti.c`). A write that fails later (a full disk) is still not seen.
+return 0 (`check_nifti_writable()`, `tests/test_nifti.c`); the test changes no file and
+leaves none behind. `CAT_SegmentIOWriteBytes()` and `CAT_SegmentIOWriteDeformation()`, which
+call `nifti_image_write()` themselves, had the same defect one commit longer (`-prob`, `-y`
+and `-iy` of `CAT_VolSegment` and `CAT_VolUnifiedSeg`). A write that fails later (a full
+disk) is still not seen.
+
+A `-vox` map of a volume without sform and qform lost where its lattice starts, since the
+header then holds voxel sizes only; `CAT_SegmentIOWriteLattice()` and the binding's copy of
+it give such an output an sform.
+
+**New tests go through the address sanitizer on Linux before they are handed over.**
+`test_segment.c` wrote two results of 56^3 voxels into buffers of a smaller volume, 896
+floats too far. macOS did not notice -- large blocks are page-rounded there -- and glibc
+aborted with `free(): invalid pointer` in the CI. With that fixed, UBSan stopped the same
+test in `MrfPrior()` (above), which no test had reached before. The build job also showed an
+assertion of `test_unifiedseg.c` that compared a float sum for equality (`x0 + x1 + x2 - lo -
+hi` against the middle value): it held on macOS and on Linux aarch64 and failed on x86-64
+(under Rosetta; the hosted logs could not be read).
 
 Not done: CAT12's cleanup after AMAP (`cat_main_clean_gwc1639`, `cat_main_cleanup`; the
 unified segmentation's cleanup acts before it here, and the limit keeps AMAP from adding
