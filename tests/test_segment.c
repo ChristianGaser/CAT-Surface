@@ -1,5 +1,7 @@
 #include "minunit.h"
 #include "CAT_Segment.h"
+#include "CAT_SegmentIO.h"
+#include "CAT_NiftiLib.h"
 #include "useg_phantom.h"
 
 #include <math.h>
@@ -315,7 +317,7 @@ test_amap_limit(void)
     free(rad);
 }
 
-/* Voxels of the brain without data are CSF and take no part. */
+/* Voxels of the brain without data keep their initial label and take no part. */
 static void
 test_amap_nodata(void)
 {
@@ -345,12 +347,12 @@ test_amap_nodata(void)
         if (label[i] > (float)CAT_SEGMENT_NO_TISSUE && !(isfinite(img[i]) && img[i] > 0.0f))
         {
             n++;
-            if (out[i] != 1.0f)
+            if (out[i] != label[i])
                 ok = 0;
         }
     }
     MU_ASSERT("the phantom has tissue without data", n > 100);
-    MU_ASSERT("tissue without data becomes CSF, and no label is NaN", ok);
+    MU_ASSERT("tissue without data keeps its initial label, and no label is NaN", ok);
     free(label);
     free(img);
     free(out);
@@ -370,6 +372,7 @@ test_amap_field_of_view(void)
     float *o2 = (float *)malloc(sizeof(float) * n2);
     float *l3 = (float *)malloc(sizeof(float) * n3), *i3 = (float *)malloc(sizeof(float) * n3);
     float *o3 = (float *)malloc(sizeof(float) * n3);
+    float *wide1 = (float *)malloc(sizeof(float) * BV), *wide2 = (float *)malloc(sizeof(float) * BV);
     CAT_SegmentAmapOpts opt;
     int x, y, z, same2 = 1, same3 = 1, touches = 0;
 
@@ -407,11 +410,13 @@ test_amap_field_of_view(void)
     CAT_SegmentAmapOptionsInit(&opt);
     opt.sub = 100000;
     MU_ASSERT("runs with one lattice point",
-              CAT_SegmentAmap(img, label, bd, vx1, &opt, o2, NULL, NULL, NULL, NULL) == 0);
+              CAT_SegmentAmap(img, label, bd, vx1, &opt, wide1, NULL, NULL, NULL, NULL) == 0);
     opt.sub = 500;
     MU_ASSERT("runs with another width beyond the volume",
-              CAT_SegmentAmap(img, label, bd, vx1, &opt, o3, NULL, NULL, NULL, NULL) == 0);
-    MU_ASSERT("which gives the same", memcmp(o2, o3, sizeof(float) * BV) == 0);
+              CAT_SegmentAmap(img, label, bd, vx1, &opt, wide2, NULL, NULL, NULL, NULL) == 0);
+    MU_ASSERT("which gives the same", memcmp(wide1, wide2, sizeof(float) * BV) == 0);
+    free(wide1);
+    free(wide2);
     free(label);
     free(img);
     free(out);
@@ -543,6 +548,35 @@ test_chain_arguments(void)
     MU_ASSERT("... and leaves a result that can be freed", res.lh.map == NULL && res.rh.map == NULL);
     CAT_SegmentResultFree(&res);
     CAT_SegmentResultFree(NULL);
+    chain_options(&o);
+    o.amap_opts.sub = 0;
+    MU_ASSERT("an invalid option of AMAP is rejected",
+              CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL, NULL,
+                          NULL, &res) == 1);
+    MU_ASSERT("... before the unified segmentation has run", res.time_useg == 0.0);
+    o.amap = 0;
+    MU_ASSERT("... and is no error without AMAP",
+              CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL, NULL,
+                          NULL, &res) == 0);
+    CAT_SegmentResultFree(&res);
+    {
+        /* an atlas that names the left side only: the partition fails, after
+           the unified segmentation has filled its result */
+        unsigned short *atlas = make_atlas();
+        size_t i;
+
+        for (i = 0; i < NT; i++)
+            if (atlas[i] == 41 || atlas[i] == 42)
+                atlas[i] = (unsigned short)((atlas[i] == 41) ? 2 : 3);
+        phantom_priors(tpl, atlas, &pr);
+        MU_ASSERT("an atlas without a right hemisphere fails in the partition",
+                  CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL,
+                              NULL, NULL, &res) == 6);
+        MU_ASSERT("... and leaves nothing to free",
+                  res.uniseg.bias_coef == NULL && res.lh.map == NULL && res.rh.map == NULL);
+        free(atlas);
+        phantom_priors(tpl, NULL, &pr);
+    }
     MU_ASSERT("the report needs a file and a result",
               CAT_SegmentWriteJson(NULL, &res, NULL, NULL) == 1 &&
                   CAT_SegmentWriteJson("test_segment_report.json", NULL, NULL, NULL) == 1);
@@ -811,6 +845,125 @@ test_chain_without_atlas(void)
     free_templates(tpl);
 }
 
+/*
+ * What a mask takes out carries no data in any stage: a lesion in white
+ * matter as dark as CSF keeps the label of the priors, where AMAP would
+ * call it CSF by its intensity.
+ */
+static void
+test_chain_mask(void)
+{
+    float **tpl = make_templates();
+    float *img = (float *)malloc(sizeof(float) * NI), *label = (float *)malloc(sizeof(float) * NI);
+    float *las = (float *)malloc(sizeof(float) * NI);
+    unsigned char *truth = (unsigned char *)malloc(NI), *mask = (unsigned char *)malloc(NI);
+    CAT_SegmentPriors pr;
+    CAT_SegmentOpts o;
+    CAT_SegmentResult res;
+    double M[16], lmin = 3.0, lasmax = 0.0;
+    int x, y, z, rc, n = 0;
+    size_t i;
+
+    make_image(img, truth, 2.0, 1);
+    memset(mask, 1, NI);
+    for (z = IZ / 2 - 2; z <= IZ / 2 + 2; z++)
+        for (y = IY / 2 - 2; y <= IY / 2 + 2; y++)
+            for (x = IX / 2 - 2; x <= IX / 2 + 2; x++)
+            {
+                i = x + (size_t)IX * (y + (size_t)IY * z);
+                if (truth[i] == 1)
+                {
+                    mask[i] = 0;
+                    img[i] *= 0.35f;
+                    n++;
+                }
+            }
+    MU_ASSERT("the phantom has white matter for a lesion", n >= 20);
+
+    grid_matrix(IX, IY, IZ, IVOX, M);
+    phantom_priors(tpl, NULL, &pr);
+    chain_options(&o);
+    rc = CAT_Segment(img, idims, M, NULL, &pr, mask, &o, label, NULL, NULL, las, NULL, NULL, NULL,
+                     &res);
+    MU_ASSERT("the chain runs with a mask", rc == 0 && res.las_done && res.amap_done);
+    for (i = 0; i < NI && !rc; i++)
+        if (!mask[i])
+        {
+            if ((double)label[i] < lmin)
+                lmin = (double)label[i];
+            if (fabs((double)las[i]) > lasmax)
+                lasmax = fabs((double)las[i]);
+        }
+    MU_ASSERT("the lesion keeps the white matter of the priors", !rc && lmin > 2.5);
+    MU_ASSERT("... and is no data for the local normalisation", !rc && lasmax == 0.0);
+    if (!rc)
+        CAT_SegmentResultFree(&res);
+    free(img);
+    free(label);
+    free(las);
+    free(truth);
+    free(mask);
+    free_templates(tpl);
+}
+
+/* The writers of the tools say when they could not write. */
+static void
+test_io_writers(void)
+{
+    const int d[3] = {4, 3, 2};
+    unsigned char bytes[24];
+    float vox[72];
+    const double I[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const double start[3] = {2.25, 0.0, 1.0}, step[3] = {0.5, 0.5, 0.5}, mm[3] = {0.5, 0.5, 0.5};
+    float map[24], *back = NULL;
+    nifti_image *hdr = nifti_simple_init_nim(), *rd;
+    int od[3] = {4, 3, 2}, k;
+
+    memset(bytes, 0, sizeof(bytes));
+    for (k = 0; k < 72; k++)
+        vox[k] = (float)k;
+    for (k = 0; k < 24; k++)
+        map[k] = (float)k;
+    hdr->nx = hdr->dim[1] = d[0];
+    hdr->ny = hdr->dim[2] = d[1];
+    hdr->nz = hdr->dim[3] = d[2];
+    hdr->dx = hdr->dy = hdr->dz = hdr->pixdim[1] = hdr->pixdim[2] = hdr->pixdim[3] = 1.0f;
+
+    MU_ASSERT("class maps into a missing folder fail",
+              CAT_SegmentIOWriteBytes("no_such_directory/p.nii", bytes, d, 1, hdr) == 1);
+    MU_ASSERT("a deformation into a missing folder fails",
+              CAT_SegmentIOWriteDeformation("no_such_directory/y.nii", vox, d, I, hdr) == 1);
+    MU_ASSERT("a lattice map into a missing folder fails",
+              CAT_SegmentIOWriteLattice("no_such_directory/l.nii", map, od, start, step, mm, hdr) ==
+                  1);
+    MU_ASSERT("class maps into this folder are written",
+              CAT_SegmentIOWriteBytes("test_segment_bytes.nii", bytes, d, 1, hdr) == 0);
+    MU_ASSERT("a deformation too",
+              CAT_SegmentIOWriteDeformation("test_segment_y.nii", vox, d, I, hdr) == 0);
+
+    /* a volume without sform and qform: the lattice still says where it starts */
+    hdr->sform_code = hdr->qform_code = 0;
+    memset(&hdr->sto_xyz, 0, sizeof(hdr->sto_xyz));
+    hdr->sto_xyz.m[0][0] = hdr->sto_xyz.m[1][1] = hdr->sto_xyz.m[2][2] = hdr->sto_xyz.m[3][3] = 1.0f;
+    MU_ASSERT("a lattice map is written",
+              CAT_SegmentIOWriteLattice("test_segment_lattice.nii", map, od, start, step, mm, hdr) ==
+                  0);
+    rd = read_nifti_float("test_segment_lattice.nii", &back, 0);
+    MU_ASSERT("... and read", rd != NULL && back != NULL);
+    if (rd)
+    {
+        MU_ASSERT("a lattice of a volume without world matrix keeps its start and step",
+                  fabs(rd->sto_xyz.m[0][3] - 2.25) < 1e-6 && fabs(rd->sto_xyz.m[2][3] - 1.0) < 1e-6 &&
+                      fabs(rd->sto_xyz.m[0][0] - 0.5) < 1e-6 && fabs(rd->sto_xyz.m[1][1] - 0.5) < 1e-6);
+        nifti_image_free(rd);
+    }
+    free(back);
+    nifti_image_free(hdr);
+    remove("test_segment_bytes.nii");
+    remove("test_segment_y.nii");
+    remove("test_segment_lattice.nii");
+}
+
 int
 main(void)
 {
@@ -822,6 +975,8 @@ main(void)
     MU_RUN_TEST(test_chain_arguments);
     MU_RUN_TEST(test_chain);
     MU_RUN_TEST(test_chain_without_atlas);
+    MU_RUN_TEST(test_chain_mask);
+    MU_RUN_TEST(test_io_writers);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
 }

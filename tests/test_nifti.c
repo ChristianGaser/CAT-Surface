@@ -183,6 +183,40 @@ test_writers_drop_the_time_dimension(void)
               write_nifti_float(flt, fimg, DT_FLOAT32, 1.0, dims, vox, nii) &&
                   read_raw_header(flt, dim, &size) && size == 352 + (long)sizeof(float) * NVOX);
 
+    /* the test for it changes no file and leaves none behind */
+    {
+        nifti_image pair;
+        char fname[] = "test_nifti_pair.hdr", iname[] = "no_such_directory/pair.img";
+        char fresh[] = "test_nifti_fresh.nii", kept[64];
+        FILE *fp;
+
+        memset(&pair, 0, sizeof(pair));
+        pair.fname = fname;
+        pair.iname = iname;
+        MU_ASSERT("a pair whose image file cannot be opened is not writable",
+                  !check_nifti_writable(&pair));
+        fp = fopen(fname, "rb");
+        MU_ASSERT("... and no empty header file is left", fp == NULL);
+        if (fp)
+            fclose(fp);
+        remove(fname);
+
+        pair.fname = pair.iname = fresh;
+        MU_ASSERT("a new file is writable", check_nifti_writable(&pair));
+        fp = fopen(fresh, "rb");
+        MU_ASSERT("... and the test does not leave it behind", fp == NULL);
+        if (fp)
+            fclose(fp);
+        remove(fresh);
+
+        strcpy(kept, flt);
+        pair.fname = pair.iname = kept;
+        MU_ASSERT("a file that exists is writable", check_nifti_writable(&pair));
+        MU_ASSERT("... and is neither removed nor changed",
+                  read_raw_header(flt, dim, &size) && size == 352 + (long)sizeof(float) * NVOX);
+        MU_ASSERT("no header is not writable", !check_nifti_writable(NULL));
+    }
+
     nifti_image_free(nii);
     free(img);
     remove(src);

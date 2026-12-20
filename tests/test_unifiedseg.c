@@ -1220,7 +1220,7 @@ test_gm_vote(void)
     CAT_UnifiedSegOpts o;
     CAT_UnifiedSegResult r0, r1;
     double way, lo, hi, x[3];
-    int ret0, ret1, k;
+    int ret0, ret1;
 
     make_image(img, truth, 2.0, 1);
     phantom_options(&o);
@@ -1241,16 +1241,13 @@ test_gm_vote(void)
         x[0] = r1.pve_gm_fit;
         x[1] = r1.pve_gm_hist;
         x[2] = r1.pve_gm_spatial;
-        lo = hi = x[0];
-        for (k = 1; k < 3; k++)
-        {
-            if (x[k] < lo) lo = x[k];
-            if (x[k] > hi) hi = x[k];
-        }
-        MU_ASSERT("the value taken is the middle one of the three",
-                  (r1.pve_mean[1] == x[0] || r1.pve_mean[1] == x[1] || r1.pve_mean[1] == x[2]) &&
-                  r1.pve_mean[1] >= lo && r1.pve_mean[1] <= hi &&
-                  (x[0] + x[1] + x[2] - lo - hi) == r1.pve_mean[1]);
+        /* The middle one by comparing, not as the sum less the smallest and
+           the largest: that is the middle value only up to rounding, so the
+           equality held or failed with the last bits of the three values. */
+        lo = (x[0] < x[1]) ? x[0] : x[1];
+        hi = (x[0] < x[1]) ? x[1] : x[0];
+        way = (x[2] < lo) ? lo : ((x[2] > hi) ? hi : x[2]);
+        MU_ASSERT("the value taken is the middle one of the three", r1.pve_mean[1] == way);
         MU_ASSERT("the model's own value is still reported", r1.pve_gm_fit == r0.pve_gm_fit);
         MU_ASSERT("the class maps do not depend on it", !memcmp(p0, p1, NCLS * NI));
     }
