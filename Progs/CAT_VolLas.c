@@ -40,7 +40,7 @@ static ArgvInfo argTable[] = {
      "The local levels of CSF, GM and WM in the units of the image (3 volumes)."},
 
     {"-samples", ARGV_STRING, (char *)1, (char *)&samples_file,
-     "The voxels the levels were estimated from: 1 CSF, 2 GM, 3 WM; +16 grey matter by -subcortical, +32 rejected as an outlier."},
+     "The voxels the levels were estimated from: 1 CSF, 2 GM, 3 WM; +16 grey matter by -subcortical."},
 
     {NULL, ARGV_HELP, NULL, NULL, "Local levels:"},
 
@@ -56,8 +56,6 @@ static ArgvInfo argTable[] = {
     {"-fwhm-csf", ARGV_FLOAT, (char *)1, (char *)&opt.fwhm_csf,
      "The same for CSF (0: the global CSF level times the relative white matter level)."},
 
-    {"-gm-max", ARGV_FLOAT, (char *)1, (char *)&opt.gm_max,
-     "The local grey matter level stays below this share of the way from the global grey to the white matter level."},
 
     {"-support", ARGV_FLOAT, (char *)1, (char *)&opt.support,
      "Gaussian-weighted volume of samples in mm^3 a local level needs; with less, kernels of twice the width and finally the global level take over."},
@@ -82,8 +80,6 @@ static ArgvInfo argTable[] = {
     {"-div-pct", ARGV_FLOAT, (char *)1, (char *)&opt.div_pct,
      "Percentile of the absolute divergence of the gradient direction within the brain above which a voxel is no sample (0: no limit)."},
 
-    {"-outlier", ARGV_FLOAT, (char *)1, (char *)&opt.outlier,
-     "Samples that differ from a first estimate of their level by more than this factor are dropped (1: keep all)."},
 
     {NULL, ARGV_HELP, NULL, NULL, "Deep grey matter:"},
 
@@ -138,7 +134,8 @@ classification with one intensity per tissue fits everywhere.\n\
 \n\
 Examples:\n\
     %s -las las.nii corrected.nii label.nii\n\
-    %s -las las.nii -subcortical 1 -atlas cat.nii -iy iy.nii corrected.nii label.nii\n\
+    %s -las las.nii -subcortical 1 -atlas cat.nii -iy iy.nii \\\n\
+        corrected.nii label.nii\n\
     %s -las las.nii -simple -prob classes.nii corrected.nii label.nii\n";
 
 static const CAT_Usage usage = {synopsis, description, argTable};
@@ -206,9 +203,8 @@ int main(int argc, char *argv[])
         cat_usage_error(argv[0], &usage, "-pure must be above 0 and at most 0.5.");
     if (!isfinite(opt.res) || opt.res <= 0.0 || !isfinite(opt.support) || opt.support <= 0.0)
         cat_usage_error(argv[0], &usage, "-res and -support must be > 0.");
-    if (!isfinite(opt.gm_max) || opt.gm_max <= 0.0 || opt.gm_max >= 1.0 ||
-        !isfinite(opt.sub_max) || opt.sub_max <= 0.0 || opt.sub_max >= 1.0)
-        cat_usage_error(argv[0], &usage, "-gm-max and -sub-max must lie between 0 and 1.");
+    if (!isfinite(opt.sub_max) || opt.sub_max <= 0.0 || opt.sub_max >= 1.0)
+        cat_usage_error(argv[0], &usage, "-sub-max must lie between 0 and 1.");
     for (k = 0; k < 3; k++)
         if (!isfinite(opt.peaks[k]) || opt.peaks[k] < 0.0)
             cat_usage_error(argv[0], &usage, "-peaks must be three numbers >= 0.");

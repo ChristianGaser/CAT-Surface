@@ -41,6 +41,8 @@
 #define LAS_GUARD_MIN_MM3 500.0 /* the guards are dropped for a tissue ... */
 #define LAS_GUARD_MIN_SHARE 0.05 /* ... they leave less than this of */
 #define LAS_FWHM2SD 2.3548200450309493
+#define LAS_GM_MAX 0.9      /* the local grey matter level stays below this share of
+                               the way from the global grey to the white matter level */
 
 /* coarse grid the levels are estimated on: cells of s voxels */
 typedef struct
@@ -440,23 +442,20 @@ las_value(const las_pass *p, size_t i, int x, int y, int z)
 }
 
 /**
- * \brief Level of one tissue: median, two passes of the normalised
- *        convolution, and the rejection of outliers between them.
+ * \brief Level of one tissue: the normalised convolution of its samples.
  *
- * \param p       (in)  volumes; p->tis is updated: rejected samples get
- *                      CAT_LAS_SAMPLE_DROPPED
+ * \param p       (in)  volumes
  * \param tissue  (in)  CAT_LAS_SAMPLE_CSF, _GM or _WM
  * \param target  (in)  level where no kernel holds samples
  * \param opt     (in)  options
  * \param fwhm    (in)  FWHM of the finest kernel
  * \param voxvol  (in)  volume of a voxel in mm^3
  * \param out     (out) level per cell
- * \param dropped (out) weighted number of voxels the first pass rejected
  * \return 0, or 2 if the tissue has no samples
  */
 static int
 las_level(const las_pass *p, int tissue, double target, const CAT_LasOptions *opt, double fwhm,
-          double voxvol, float *out, double *dropped)
+          double voxvol, float *out)
 {
     const int *d = p->dims;
     const las_grid *g = p->g;
@@ -464,12 +463,11 @@ las_level(const las_pass *p, int tissue, double target, const CAT_LasOptions *op
     float *num = SAFE_CALLOC(float, g->n), *den = SAFE_CALLOC(float, g->n);
     double *dnum = SAFE_CALLOC(double, g->n), *dden = SAFE_CALLOC(double, g->n);
     long cnt = 0;
-    int pass, x, y, z;
+    int x, y, z;
     size_t i, b;
 
-    *dropped = 0.0;
     for (i = 0; i < n; i++)
-        cnt += ((p->tis[i] & 15) == tissue && !(p->tis[i] & CAT_LAS_SAMPLE_DROPPED));
+        cnt += ((p->tis[i] & 15) == tissue);
     if (cnt < 1)
     {
         free(num);
@@ -479,52 +477,30 @@ las_level(const las_pass *p, int tissue, double target, const CAT_LasOptions *op
         return 2;
     }
 
-    for (pass = 0; pass < 2; pass++)
+    for (z = 0, i = 0; z < d[2]; z++)
     {
-        memset(dnum, 0, sizeof(double) * g->n);
-        memset(dden, 0, sizeof(double) * g->n);
-        for (z = 0, i = 0; z < d[2]; z++)
+        const size_t bz = (size_t)(z / g->s[2]) * g->d[0] * g->d[1];
+
+        for (y = 0; y < d[1]; y++)
         {
-            const size_t bz = (size_t)(z / g->s[2]) * g->d[0] * g->d[1];
+            const size_t by = bz + (size_t)(y / g->s[1]) * g->d[0];
 
-            for (y = 0; y < d[1]; y++)
+            for (x = 0; x < d[0]; x++, i++)
             {
-                const size_t by = bz + (size_t)(y / g->s[1]) * g->d[0];
-
-                for (x = 0; x < d[0]; x++, i++)
-                {
-                    double v;
-
-                    if ((p->tis[i] & 15) != tissue || (p->tis[i] & CAT_LAS_SAMPLE_DROPPED))
-                        continue;
-                    v = las_value(p, i, x, y, z);
-                    if (pass == 1)
-                    {
-                        /* out holds the level of the first pass */
-                        const double f = (double)las_at(out, g, p->ip, x, y, z);
-
-                        if (!(v <= f * opt->outlier && v * opt->outlier >= f))
-                        {
-                            p->tis[i] |= CAT_LAS_SAMPLE_DROPPED;
-                            *dropped += (double)p->wgt[i];
-                            continue;
-                        }
-                    }
-                    b = by + (size_t)(x / g->s[0]);
-                    dnum[b] += (double)p->wgt[i] * v;
-                    dden[b] += (double)p->wgt[i];
-                }
+                if ((p->tis[i] & 15) != tissue)
+                    continue;
+                b = by + (size_t)(x / g->s[0]);
+                dnum[b] += (double)p->wgt[i] * las_value(p, i, x, y, z);
+                dden[b] += (double)p->wgt[i];
             }
         }
-        for (b = 0; b < g->n; b++)
-        {
-            num[b] = (float)dnum[b];
-            den[b] = (float)dden[b];
-        }
-        las_field(num, den, g, fwhm, opt->support, voxvol, target, out);
-        if (!(opt->outlier > 1.0))
-            break;
     }
+    for (b = 0; b < g->n; b++)
+    {
+        num[b] = (float)dnum[b];
+        den[b] = (float)dden[b];
+    }
+    las_field(num, den, g, fwhm, opt->support, voxvol, target, out);
     free(num);
     free(den);
     free(dnum);
@@ -532,21 +508,28 @@ las_level(const las_pass *p, int tissue, double target, const CAT_LasOptions *op
     return 0;
 }
 
+/**
+ * \brief Set the options of CAT_Las() to their defaults.
+ *
+ * The kernel widths are those that predicted left-out parts of the image
+ * best (see the header); no peaks, so the global levels are estimated from
+ * the label windows.
+ *
+ * \param opt (out) options
+ */
 void CAT_LasOptionsInit(CAT_LasOptions *opt)
 {
     opt->peaks[0] = opt->peaks[1] = opt->peaks[2] = 0.0;
     opt->strength = 1.0;
-    opt->fwhm_wm = 30.0;
-    opt->fwhm_gm = 20.0;
+    opt->fwhm_wm = 8.0;
+    opt->fwhm_gm = 12.0;
     opt->fwhm_csf = 0.0;
     opt->res = 2.0;
     opt->pure = 0.25;
     opt->grad_wm = 0.10;
     opt->grad_gm = 0.20;
     opt->div_pct = 85.0;
-    opt->outlier = 1.2;
     opt->support = 100.0;
-    opt->gm_max = 0.9;
     opt->subcortical = 0;
     opt->sub_max = 0.75;
     opt->grad_hom = 0.05;
@@ -586,6 +569,34 @@ las_window(double l, double pure, float *w)
     return (*w > 0.0f) ? t : 0;
 }
 
+/**
+ * \brief Local adaptive segmentation: map an image through local tissue levels.
+ *
+ * Steps: (1) global levels as the medians of the label windows, unless given;
+ * (2) samples of each tissue, voxels of its label window that lie neither on
+ * an edge nor on a thin structure; (3) the white matter level by normalised
+ * convolution on a coarse grid, with wider kernels and finally the global
+ * level where a kernel holds too few samples; (4) the levels of grey matter
+ * and CSF the same way as ratios to it; (5) the piecewise linear mapping onto
+ * background 0, CSF 1/3, GM 2/3, WM 1.  The local levels are not scaled to
+ * the global ones.
+ *
+ * \param src       (in)  image, x fastest; NaN and Inf are no data
+ * \param label     (in)  label map: 0 background, 1 CSF, 2 GM, 3 WM
+ * \param atlas     (in)  CAT's atlas on the image grid; only read with
+ *                        options->subcortical 1, otherwise NULL
+ * \param dims      (in)  {nx, ny, nz}
+ * \param voxelsize (in)  voxel size in mm
+ * \param options   (in)  options; NULL: the defaults
+ * \param las       (out) locally normalised image; NULL to skip
+ * \param global    (out) globally normalised image after division by the
+ *                        relative white matter level; NULL to skip
+ * \param fields    (out) 3 volumes: levels of CSF, GM and WM; NULL to skip
+ * \param samples   (out) sample map (CAT_LAS_SAMPLE_*); NULL to skip
+ * \param res       (out) what was estimated; NULL to skip
+ * \return 0 on success, 1 for invalid arguments, 2 if a tissue has no
+ *         samples or the peaks do not increase from CSF to GM to WM
+ */
 int CAT_Las(const float *src, const float *label, const unsigned char *atlas, const int dims[3],
             const double voxelsize[3], const CAT_LasOptions *options, float *las, float *global,
             float *fields, unsigned char *samples, CAT_LasResult *res)
@@ -612,7 +623,7 @@ int CAT_Las(const float *src, const float *label, const unsigned char *atlas, co
     if (!(voxelsize[0] > 0.0) || !(voxelsize[1] > 0.0) || !(voxelsize[2] > 0.0) ||
         !(opt.pure > 0.0) || opt.pure > 0.5 || !(opt.res > 0.0) || !(opt.fwhm_wm > 0.0) ||
         !(opt.fwhm_gm > 0.0) || !(opt.support > 0.0) || !(opt.strength >= 0.0) ||
-        opt.strength > 1.0 || !(opt.gm_max > 0.0) || !(opt.gm_max < 1.0) ||
+        opt.strength > 1.0 ||
         opt.subcortical < 0 || opt.subcortical > 2 || (opt.subcortical == 1 && !atlas) ||
         !(opt.sub_max > 0.0) || !(opt.sub_max < 1.0))
         return 1;
@@ -818,22 +829,18 @@ int CAT_Las(const float *src, const float *label, const unsigned char *atlas, co
     pass.g = &g;
     pass.ip = &ip;
     pass.wref = NULL;
-    ret = las_level(&pass, CAT_LAS_SAMPLE_WM, T[2], &opt, opt.fwhm_wm, voxvol, Fw, &r.dropped_ml[2]);
+    ret = las_level(&pass, CAT_LAS_SAMPLE_WM, T[2], &opt, opt.fwhm_wm, voxvol, Fw);
     pass.wref = Fw;
     if (!ret)
-        ret = las_level(&pass, CAT_LAS_SAMPLE_GM, T[1] / T[2], &opt, opt.fwhm_gm, voxvol, Fg,
-                        &r.dropped_ml[1]);
+        ret = las_level(&pass, CAT_LAS_SAMPLE_GM, T[1] / T[2], &opt, opt.fwhm_gm, voxvol, Fg);
     if (!ret && opt.fwhm_csf > 0.0)
     {
         Fc = SAFE_MALLOC(float, g.n);
-        ret = las_level(&pass, CAT_LAS_SAMPLE_CSF, T[0] / T[2], &opt, opt.fwhm_csf, voxvol, Fc,
-                        &r.dropped_ml[0]);
+        ret = las_level(&pass, CAT_LAS_SAMPLE_CSF, T[0] / T[2], &opt, opt.fwhm_csf, voxvol, Fc);
     }
-    for (t = 0; t < 3; t++)
-        r.dropped_ml[t] *= voxvol / 1000.0;
 
     /* 6. the mapping */
-    gcap = (T[1] + opt.gm_max * (T[2] - T[1])) / T[2];
+    gcap = (T[1] + LAS_GM_MAX * (T[2] - T[1])) / T[2];
     glow = (T[0] + 0.5 * (T[1] - T[0])) / T[2];
     ccap = (T[0] + 0.5 * (T[1] - T[0])) / T[1];
     for (t = 0; t < 3; t++)
@@ -923,9 +930,9 @@ int CAT_Las(const float *src, const float *label, const unsigned char *atlas, co
 
         printf("LAS: peaks CSF/GM/WM %.4g / %.4g / %.4g\n", T[0], T[1], T[2]);
         for (t = 2; t >= 0; t--)
-            printf("LAS: %s samples %7.1f ml%s, rejected %5.1f ml, level %.3f - %.3f (SD %.4f)\n",
-                   name[t], r.sample_ml[t], r.guards_off[t] ? " (guards off)" : "",
-                   r.dropped_ml[t], r.level_min[t], r.level_max[t], r.level_sd[t]);
+            printf("LAS: %s samples %7.1f ml%s, level %.3f - %.3f (SD %.4f)\n", name[t],
+                   r.sample_ml[t], r.guards_off[t] ? " (guards off)" : "", r.level_min[t],
+                   r.level_max[t], r.level_sd[t]);
         if (opt.subcortical)
             printf("LAS: grey matter samples by region %.1f ml\n", r.region_ml);
     }
@@ -941,6 +948,22 @@ int CAT_Las(const float *src, const float *label, const unsigned char *atlas, co
     return ret;
 }
 
+/**
+ * \brief Bring an atlas from template space onto the grid of an image.
+ *
+ * Nearest neighbour sampling: every voxel of the image takes the label at
+ * its position in the template, world2vox times (iy_x, iy_y, iy_z, 1).
+ *
+ * \param atlas     (in)  atlas labels, x fastest
+ * \param adims     (in)  its dimensions
+ * \param world2vox (in)  row-major 4x4 matrix from the positions in iy to
+ *                        the voxels of the atlas (0-based)
+ * \param iy        (in)  3 volumes on the image grid: the position in the
+ *                        template
+ * \param n         (in)  number of voxels of the image
+ * \param out       (out) atlas on the image grid; 0 where the position lies
+ *                        outside the atlas or is not finite
+ */
 void CAT_LasAtlasToImage(const unsigned char *atlas, const int adims[3], const double world2vox[16],
                          const float *iy, size_t n, unsigned char *out)
 {
@@ -1053,6 +1076,28 @@ las_simple_class_median(const float *vol, const unsigned char *cls, size_t n)
     return med;
 }
 
+/**
+ * \brief The simplified LAS of CAT12, cat_main_LASsimple.m, step by step.
+ *
+ * In single precision and in the order of the MATLAB function, so that the
+ * result is MATLAB's to rounding: per class the field of its intensities by
+ * cat12_vol_approx(), outliers against the field dropped, the field made
+ * again, smoothed by 4 * (1 - lasstr) voxels and scaled to the peak; then
+ * the piecewise linear mapping.  Everything is counted in voxels.
+ *
+ * \param src     (in)  bias-corrected image, x fastest
+ * \param cls_gm  (in)  grey matter class, 0..255
+ * \param cls_wm  (in)  white matter class
+ * \param cls_csf (in)  CSF class
+ * \param dims    (in)  {nx, ny, nz}
+ * \param peaks   (in)  intensity of CSF, GM and WM; a value that is not > 0,
+ *                      or NULL: the median of the class
+ * \param lasstr  (in)  LASstr of the MATLAB function
+ * \param las     (out) locally normalised image; NULL to skip
+ * \param fields  (out) 3 volumes: the fields of the darkest, the middle and
+ *                      the brightest tissue; NULL to skip
+ * \return 0 on success, 1 for invalid arguments, 2 if a class has no voxels
+ */
 int CAT_LasSimple(const float *src, const unsigned char *cls_gm, const unsigned char *cls_wm,
                   const unsigned char *cls_csf, const int dims[3], const double peaks[3],
                   double lasstr, float *las, float *fields)

@@ -34,7 +34,6 @@ extern "C"
 #define CAT_LAS_SAMPLE_GM 2      /**< sample of the grey matter level */
 #define CAT_LAS_SAMPLE_WM 3      /**< sample of the white matter level */
 #define CAT_LAS_SAMPLE_REGION 16 /**< added: grey matter sample by region, not by label */
-#define CAT_LAS_SAMPLE_DROPPED 32 /**< added: rejected as an outlier of the first pass */
 
     /**
      * \brief Options of CAT_Las().  Initialise with CAT_LasOptionsInit().
@@ -51,9 +50,13 @@ extern "C"
                                 1: the local levels, in between: their
                                 geometric blend */
         double fwhm_wm;    /**< FWHM in mm of the kernel the local white matter
-                                level is averaged with */
+                                level is averaged with.  Narrow on purpose:
+                                levels from half of the image predicted the
+                                other half best at 6-8 mm, and worse with
+                                every step up to 48 mm */
         double fwhm_gm;    /**< the same for grey matter, whose level is
-                                estimated relative to that of white matter */
+                                estimated relative to that of white matter;
+                                best at 8-12 mm in the same test */
         double fwhm_csf;   /**< the same for CSF; 0: the CSF level is the
                                 global one times the relative white matter
                                 level */
@@ -71,16 +74,10 @@ extern "C"
                                 gradient direction within the brain above
                                 which a voxel is no sample (vessels, meninges,
                                 sulcal fundi); <= 0 or >= 100: no limit */
-        double outlier;    /**< samples that differ from the level of a first
-                                pass by more than this factor are dropped and
-                                the level is estimated again; <= 1: one pass */
         double support;    /**< Gaussian-weighted volume of samples in mm^3 a
                                 local level needs; with less, the level of a
                                 kernel twice as wide takes over step by step,
                                 and finally the global one */
-        double gm_max;     /**< the local grey matter level stays below this
-                                share of the way from the global grey matter
-                                to the white matter level */
         int subcortical;   /**< grey matter samples of the deep nuclei, whose
                                 tissue is brighter than cortex and labelled as
                                 a mixture with white matter: 0 none, 1 the
@@ -107,7 +104,6 @@ extern "C"
                                    and WM in ml */
         double region_ml;     /**< of the grey matter samples, those by region
                                    (subcortical) */
-        double dropped_ml[3]; /**< volume the first pass rejected */
         int guards_off[3];    /**< 1: the gradient and divergence limits left
                                    too few samples and were not applied */
         double level_min[3];  /**< smallest local level relative to the global
