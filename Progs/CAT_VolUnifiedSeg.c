@@ -301,7 +301,7 @@ main(int argc, char *argv[])
     for (k = 0; k < CAT_SHOOT_NTEMPLATES; k++)
     {
         nifti_image *h;
-        char *tn = (argc == 3) ? CAT_SegmentIOSeriesName(argv[2], k) : NULL;
+        char *tn = (argc == 3) ? CAT_SegmentIOTemplateName(argv[2], k) : NULL;
         const char *name = (argc == 3) ? tn : argv[2 + k];
         if (!name)
         {

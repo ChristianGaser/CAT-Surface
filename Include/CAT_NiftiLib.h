@@ -102,6 +102,19 @@ int write_fsl_matrix(const char *filename, const double m[16]);
  */
 void init_nifti_header(nifti_image *nii_ptr);
 /**
+ * \brief Whether the files a header names can be opened for writing.
+ *
+ * nifti_image_write() returns nothing and only prints a message when it
+ * cannot open its output, so a writer has to ask first.  No file is changed
+ * and none is left behind.  A write that fails later (a full disk) is not
+ * seen.
+ *
+ * \param nii_ptr (in) header with its file names set (nifti_set_filenames())
+ * \return 1 if every file can be opened for writing, 0 otherwise (the name is
+ *         printed to stderr)
+ */
+int check_nifti_writable(const nifti_image *nii_ptr);
+/**
  * \brief Write double-precision volume data to NIfTI file with type conversion.
  *
  * The file always holds a single 3D volume, also when the template header comes

@@ -109,7 +109,11 @@ label_fractions(double l, double f[3])
  * label of a mixed voxel is computed here, in single precision, the way
  * Pve5() computes it in 255 steps: by the position of its intensity between
  * the means of the two tissues.  With opt->limit the initial label stays
- * wherever it holds no grey or white matter.
+ * wherever it holds no grey or white matter.  A brain voxel without data
+ * (not finite, or not above 0) takes no part and keeps its initial label.
+ *
+ * Amap() ends the process if it cannot allocate its lattice; 2 is returned
+ * for the buffers of this function only.
  *
  * \param src       (in)  normalised image, x fastest
  * \param label0    (in)  initial label map: 0 background, 1 CSF, 2 GM, 3 WM,
@@ -198,7 +202,7 @@ int CAT_SegmentAmap(const float *src, const float *label0, const int dims[3],
     }
 
     /* image and initial classes inside the box; a brain voxel without data
-       stays class 0 and takes no part */
+       stays class 0, takes no part and keeps its initial label */
     for (z = 1; z < cd[2] - 1; z++)
         for (y = 1; y < cd[1] - 1; y++)
         {
@@ -238,7 +242,9 @@ int CAT_SegmentAmap(const float *src, const float *label0, const int dims[3],
     mc = m5[CSFLABEL - 1];
     mg = m5[GMLABEL - 1];
     mw = m5[WMLABEL - 1];
-    if (rc || !isfinite(mc) || !isfinite(mg) || !isfinite(mw) || !(mc < mg) || !(mg < mw))
+    /* Amap() leaves the mean of a tissue at 0 if no voxel ends as that tissue */
+    if (rc || !isfinite(mc) || !isfinite(mg) || !isfinite(mw) || !(mc > 0.0) || !(mc < mg) ||
+        !(mg < mw))
     {
         free(csrc);
         free(clab);
@@ -268,10 +274,10 @@ int CAT_SegmentAmap(const float *src, const float *label0, const int dims[3],
                 const int cx = x - lo[0];
                 float out;
 
-                if (l0 >= 0.5f && inside && cx >= 1 && cx < cd[0] - 1)
+                if (l0 >= 0.5f && inside && cx >= 1 && cx < cd[0] - 1 && clab[ci + cx])
                 {
                     const double v = (double)csrc[ci + cx];
-                    double a = 1.0, w; /* no data: CSF */
+                    double a = 1.0, w;
 
                     switch (clab[ci + cx])
                     {
@@ -304,6 +310,8 @@ int CAT_SegmentAmap(const float *src, const float *label0, const int dims[3],
                     else
                         out = (float)a;
                 }
+                else if (l0 >= 0.5f)
+                    out = l0; /* no data: nothing to replace the initial label with */
                 else
                     out = opt.limit ? l0 : 0.0f;
 
@@ -400,21 +408,28 @@ finish_hemi(float *map, const int dims[3], const double voxelsize[3], double vox
  *                        of mat
  * \param priors    (in)  templates and atlases
  * \param mask      (in)  optional (NULL) mask: zero where the image carries
- *                        no data
+ *                        no data (lesions).  Such voxels take no part in any
+ *                        stage and keep the label the priors give them
  * \param opts      (in)  options; NULL: the defaults
  * \param label     (out) optional (NULL): the final label map
  * \param prob      (out) optional (NULL): fractions of GM, WM and CSF times
  *                        255
  * \param corrected (out) optional (NULL): bias-corrected image
- * \param las       (out) optional (NULL): locally normalised image
+ * \param las       (out) optional (NULL): locally normalised image; 0 where
+ *                        the mask is zero
  * \param y         (out) optional (NULL): deformation, template to image
  * \param iy        (out) optional (NULL): inverse deformation
  * \param jac       (out) optional (NULL): Jacobian determinant
  * \param res       (out) summary and hemisphere maps; release with
- *                        CAT_SegmentResultFree()
- * \return 0 on success, 1 invalid arguments, 2 out of memory, 3 the unified
- *         segmentation failed, 4 the local normalisation failed, 5 AMAP
- *         failed, 6 the partition failed
+ *                        CAT_SegmentResultFree().  After a failure it holds
+ *                        nothing that has to be freed
+ * \return 0 on success, 1 invalid arguments (those of the local
+ *         normalisation and the partition are only found by their stages,
+ *         after the unified segmentation has run), 2 out of memory (for the
+ *         buffers of this function and of the unified segmentation; the
+ *         other stages end the process), 3 the unified segmentation failed,
+ *         4 the local normalisation failed, 5 AMAP failed, 6 the partition
+ *         failed
  */
 int CAT_Segment(const float *src, const int dims[3], const double mat[16],
                 const double voxelsize[3], const CAT_SegmentPriors *priors,
@@ -444,6 +459,10 @@ int CAT_Segment(const float *src, const int dims[3], const double mat[16],
         CAT_SegmentOptionsInit(&o);
     if (dims[0] < 2 || dims[1] < 2 || dims[2] < 2 || !isfinite(o.vox) || o.vox < 0.0 ||
         !isfinite(o.border) || o.border < 0.0)
+        return 1;
+    /* before the unified segmentation runs, not after it */
+    if (o.amap && (o.amap_opts.n_iters < 1 || o.amap_opts.sub < 1 || !(o.amap_opts.mrf >= 0.0) ||
+                   o.amap_opts.n_iters_icm < 0))
         return 1;
     for (k = 0; k < 3; k++)
     {
@@ -541,7 +560,25 @@ int CAT_Segment(const float *src, const int dims[3], const double mat[16],
             ret = 2;
             goto done;
         }
-        rc = CAT_Las(cor, lab, NULL, dims, vox, &o.las, lasb, NULL, NULL, NULL, &res->las);
+        if (mask)
+        {
+            /* What the mask takes out carries no data in this stage either:
+               not finite, it is no sample and maps to 0, which AMAP reads as
+               no data in turn.  The corrected image itself keeps it. */
+            float *cm = (float *)malloc(sizeof(float) * n);
+
+            if (!cm)
+            {
+                ret = 2;
+                goto done;
+            }
+            for (i = 0; i < n; i++)
+                cm[i] = mask[i] ? cor[i] : (float)NAN;
+            rc = CAT_Las(cm, lab, NULL, dims, vox, &o.las, lasb, NULL, NULL, NULL, &res->las);
+            free(cm);
+        }
+        else
+            rc = CAT_Las(cor, lab, NULL, dims, vox, &o.las, lasb, NULL, NULL, NULL, &res->las);
         res->time_las = wall_time() - t1;
         if (rc)
         {
@@ -651,6 +688,8 @@ done:
     res->time_total = wall_time() - t0;
     if (ret)
     {
+        /* nothing is left for the caller to free */
+        CAT_UnifiedSegResultFree(&res->uniseg);
         free(res->lh.map);
         free(res->rh.map);
         res->lh.map = NULL;

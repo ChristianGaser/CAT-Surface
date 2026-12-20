@@ -41,6 +41,20 @@ extern "C"
     float *CAT_SegmentIORead(const char *file, int dims[3], int *nvol, nifti_image **hdr);
 
     /**
+     * \brief Name of the k-th template of the series a single name stands
+     *        for.
+     *
+     * The last "_0_" of the name becomes "_k_" (Template_0_GS.nii ->
+     * Template_3_GS.nii); a comma in it is part of the path.
+     *
+     * \param first (in) the name of template 0
+     * \param k     (in) index of the template, from 0 to 9
+     * \return the name (free() it), or NULL if first holds no "_0_" or
+     *         memory ran out
+     */
+    char *CAT_SegmentIOTemplateName(const char *first, int k);
+
+    /**
      * \brief Name of the k-th template of a series.
      *
      * A single name stands for its series: the last "_0_" in it becomes
@@ -117,7 +131,8 @@ extern "C"
      * Such as the hemisphere maps of CAT_PartitionResample(): the header is
      * that of the volume with its sform (and its qform, if it has one)
      * multiplied by the map from the voxels of the lattice to those of the
-     * volume.
+     * volume.  A volume that has neither gets an sform, since voxel sizes
+     * alone cannot say where the lattice starts.
      *
      * \param file  (in) output file
      * \param map   (in) the map, x fastest

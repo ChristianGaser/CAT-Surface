@@ -62,9 +62,18 @@ float *CAT_SegmentIORead(const char *file, int dims[3], int *nvol, nifti_image *
     return data;
 }
 
-/* Template_0 -> Template_k by replacing the last "_0_" */
-static char *
-template_name(const char *first, int k)
+/**
+ * \brief Name of the k-th template of the series a single name stands for.
+ *
+ * The last "_0_" of the name becomes "_k_"; a comma in it is part of the
+ * path.
+ *
+ * \param first (in) the name of template 0
+ * \param k     (in) index of the template, from 0 to 9
+ * \return the name (free() it), or NULL if first holds no "_0_" or memory
+ *         ran out
+ */
+char *CAT_SegmentIOTemplateName(const char *first, int k)
 {
     const char *p = NULL, *q = first;
     char *name;
@@ -95,7 +104,7 @@ char *CAT_SegmentIOSeriesName(const char *list, int k)
     int i;
 
     if (!strchr(list, ','))
-        return template_name(list, k);
+        return CAT_SegmentIOTemplateName(list, k);
     for (i = 0; i < k; i++)
     {
         p = strchr(p, ',');
@@ -214,7 +223,7 @@ int CAT_SegmentIOWriteBytes(const char *file, unsigned char *data, const int dim
     nim->scl_inter = 0.0f;
     nim->cal_min = 0.0f;
     nim->cal_max = 1.0f;
-    if (nifti_set_filenames(nim, file, 0, 1))
+    if (nifti_set_filenames(nim, file, 0, 1) || !check_nifti_writable(nim))
     {
         nifti_image_free(nim);
         return 1;
@@ -274,7 +283,7 @@ int CAT_SegmentIOWriteDeformation(const char *file, const float *vox, const int 
     nim->scl_slope = 1.0f;
     nim->scl_inter = 0.0f;
     nim->intent_code = NIFTI_INTENT_VECTOR;
-    if (nifti_set_filenames(nim, file, 0, 1))
+    if (nifti_set_filenames(nim, file, 0, 1) || !check_nifti_writable(nim))
     {
         free(mm);
         nifti_image_free(nim);
@@ -309,6 +318,11 @@ mat44_product(mat44 a, mat44 b)
 
 /**
  * \brief Write a map that lies on a sub-lattice of a volume.
+ *
+ * The header is that of the volume with its sform (and its qform, if it has
+ * one) multiplied by the map from the voxels of the lattice to those of the
+ * volume.  A volume that has neither gets an sform, since voxel sizes alone
+ * cannot say where the lattice starts.
  *
  * \param file  (in) output file
  * \param map   (in) the map, x fastest
@@ -350,6 +364,10 @@ int CAT_SegmentIOWriteLattice(const char *file, float *map, const int odims[3],
                                &out->qoffset_x, &out->qoffset_y, &out->qoffset_z, &dx, &dy, &dz,
                                &out->qfac);
     }
+    /* a volume without sform and qform has its voxel sizes only, which
+       cannot say where a sub-lattice starts: the sform says it */
+    if (hdr->sform_code <= 0 && hdr->qform_code <= 0)
+        out->sform_code = NIFTI_XFORM_SCANNER_ANAT;
     ok = write_nifti_float(file, map, DT_FLOAT32, 1.0, od, ovox, out);
     nifti_image_free(out);
     return ok ? 0 : 1;

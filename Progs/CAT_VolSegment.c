@@ -84,13 +84,13 @@ static ArgvInfo argTable[] = {
     {"-no-ornlm", ARGV_CONSTANT, (char *)0, (char *)&opts.uniseg.ornlm,
      "Do not denoise the image first; for unmasked R1 or MP2RAGE images, whose\n\t\t\tbackground the filter takes for tissue."},
     {"-mask", ARGV_STRING, (char *)1, (char *)&mask_file,
-     "Mask on the image grid: voxels where it is zero carry no data (lesions)."},
+     "Mask on the image grid: voxels where it is zero carry no data (lesions).\n\t\t\tThey take no part in any stage and keep the label of the priors."},
 
     {NULL, ARGV_HELP, NULL, NULL, "Other:"},
     {"-vox", ARGV_FLOAT, (char *)1, (char *)&opts.vox,
      "Voxel size in mm of -lh and -rh, which are cropped to the hemisphere; 0: the\n\t\t\tgrid of the image."},
     {"-threads", ARGV_INT, (char *)1, (char *)&opts.uniseg.n_threads,
-     "Number of worker threads; 0 or less: the library's default."},
+     "Number of threads of the unified segmentation, which takes nearly all of\n\t\t\tthe time; 0 or less: the library's default."},
     {"-verbose", ARGV_CONSTANT, (char *)1, (char *)&opts.verbose,
      "Print the stages and what they estimated."},
     {NULL, ARGV_END, NULL, NULL, NULL}};

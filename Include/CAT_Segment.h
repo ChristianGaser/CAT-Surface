@@ -43,7 +43,13 @@ extern "C"
                               as in CAT12).  A distance beyond the size of
                               the brain is one estimate for all of it.  The
                               tissue volumes depend on it: grey matter by up
-                              to 47 ml between 32 mm and one estimate */
+                              to 47 ml between 32 mm and one estimate.  Keep
+                              it at 16 voxels or more: a lattice point with
+                              fewer than AMAP_MIN_VOXELS + 1 voxels of a
+                              tissue has no level for it, and the first
+                              labelling then takes that of the voxel before
+                              (8 voxels on the test phantom: 2600 CSF voxels
+                              become grey matter) */
         double mrf;      /**< weight of the Markov random field (0: none) */
         int n_iters_icm; /**< iterations of the iterated conditional modes,
                               with mrf > 0 */
@@ -202,7 +208,8 @@ extern "C"
      *    of one voxel, so the lattice follows the brain and not the field of
      *    view;
      *  - voxels of the brain without data (not finite or not above 0) take
-     *    no part and become CSF, where CAT12 fills them with noise;
+     *    no part and keep their initial label, where CAT12 fills them with
+     *    noise;
      *  - the label map is computed in single precision from the fractions,
      *    not in 255 steps;
      *  - with opt->limit the result only replaces the initial label where
@@ -226,9 +233,10 @@ extern "C"
      * \param limited_ml (out) optional (NULL): volume in ml AMAP called grey
      *                        or white matter (label >= 1.5) that opt->limit
      *                        left as it was
-     * \return 0 on success, 1 for invalid arguments, 2 if memory ran out, 3
-     *         if a tissue has no voxels in the initial label map or the
-     *         estimation failed
+     * \return 0 on success, 1 for invalid arguments, 2 if memory ran out
+     *         (for the buffers of this function; Amap() ends the process if
+     *         it cannot allocate its lattice), 3 if a tissue has no voxels
+     *         in the initial label map or the estimation failed
      */
     int CAT_SegmentAmap(const float *src, const float *label0, const int dims[3],
                         const double voxelsize[3], const CAT_SegmentAmapOpts *opt,
@@ -269,7 +277,10 @@ extern "C"
      *                        the columns of mat
      * \param priors    (in)  templates and atlases
      * \param mask      (in)  optional (NULL) mask on the image grid: voxels
-     *                        where it is zero carry no data (lesions)
+     *                        where it is zero carry no data (lesions).  They
+     *                        take no part in any stage -- no sample of the
+     *                        local normalisation, not classified by AMAP --
+     *                        and keep the label the priors give them
      * \param opts      (in)  options; NULL: the defaults
      * \param label     (out) optional (NULL), dims: the final label map, 0
      *                        background, 1 CSF, 2 GM, 3 WM, partial volumes
@@ -280,7 +291,8 @@ extern "C"
      *                        the unified segmentation without
      * \param corrected (out) optional (NULL), dims: bias-corrected image
      * \param las       (out) optional (NULL), dims: locally normalised image
-     *                        (background 0, CSF 1/3, GM 2/3, WM 1)
+     *                        (background 0, CSF 1/3, GM 2/3, WM 1); 0 where
+     *                        the mask is zero
      * \param y         (out) optional (NULL), tdims x 3: for every template
      *                        voxel the image voxel (0-based) it pulls from
      * \param iy        (out) optional (NULL), dims x 3: for every image voxel
@@ -289,12 +301,17 @@ extern "C"
      *                        y (see CAT_UnifiedSeg())
      * \param res       (out) summary, and the hemisphere maps if
      *                        priors->atlas is given; release with
-     *                        CAT_SegmentResultFree()
-     * \return 0 on success, 1 for invalid arguments, 2 if memory ran out, 3
-     *         if the unified segmentation failed, 4 if the local
-     *         normalisation failed (a tissue has no samples), 5 if AMAP
-     *         failed, 6 if the partition failed (the atlas names no
-     *         hemisphere on the image, or nothing is left of one)
+     *                        CAT_SegmentResultFree().  After a failure it
+     *                        holds nothing that has to be freed
+     * \return 0 on success, 1 for invalid arguments (those of the local
+     *         normalisation and the partition are only found by their
+     *         stages, after the unified segmentation has run), 2 if memory
+     *         ran out (for the buffers of this function and of the unified
+     *         segmentation; the other stages end the process), 3 if the
+     *         unified segmentation failed, 4 if the local normalisation
+     *         failed (a tissue has no samples), 5 if AMAP failed, 6 if the
+     *         partition failed (the atlas names no hemisphere on the image,
+     *         or nothing is left of one)
      */
     int CAT_Segment(const float *src, const int dims[3], const double mat[16],
                     const double voxelsize[3], const CAT_SegmentPriors *priors,

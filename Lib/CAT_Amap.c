@@ -8,6 +8,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <math.h>
 #include "CAT_Amap.h"
 #include "CAT_Vol.h"
@@ -78,7 +79,8 @@ gmv_accum_worker(void *p)
 
                             struct ipoint *pi = &a.ir[ind];
 
-                            pi->arr[pi->n] = val;
+                            if (pi->arr)
+                                pi->arr[pi->n] = val;
                             pi->n++;
                             pi->s += val;
                             pi->ss += val * val;
@@ -110,7 +112,7 @@ gmv_reduce_worker(void *p)
                 if (pi->n == 1)
                 {
                     a.r[ind].var = 0.0;
-                    a.r[ind].mean = pi->arr[0];
+                    a.r[ind].mean = pi->s; /* the one value */
                 }
                 else
                 {
@@ -155,8 +157,23 @@ static void GetMeansVariances(float *src, unsigned char *label, int n_classes,
         exit(EXIT_FAILURE);
     }
 
-    /* maximal size of neighbourhood per grid point */
-    const int sz_cube = (2 * sub + 1) * (2 * sub + 1) * (2 * sub + 1);
+    /* The values themselves are needed for the median only; the mean and the
+       variance come from sums.  A buffer of (2 sub + 1)^3 doubles per grid
+       point used to be allocated and filled either way: with a step of 128
+       voxels that is 136 MB of address space per grid point and class, and
+       the product overflowed an int from a step of 645 voxels on.  A
+       neighbourhood holds no more voxels than the volume does. */
+    size_t sz_cube = 0;
+
+    if (use_median)
+    {
+        const size_t side = 2 * (size_t)sub + 1;
+        const size_t nvox = (size_t)dims[0] * (size_t)dims[1] * (size_t)dims[2];
+
+        sz_cube = nvox;
+        if (side <= nvox / side && side * side <= nvox / side)
+            sz_cube = side * side * side;
+    }
 
     /* init accumulators + arr-buffer */
     for (i = 0; i < n_classes; ++i)
@@ -167,8 +184,8 @@ static void GetMeansVariances(float *src, unsigned char *label, int n_classes,
             ir[ind].n = 0;
             ir[ind].s = 0.0;
             ir[ind].ss = 0.0;
-            ir[ind].arr = (double *)malloc((size_t)sz_cube * sizeof(double));
-            if (!ir[ind].arr)
+            ir[ind].arr = use_median ? (double *)malloc(sz_cube * sizeof(double)) : NULL;
+            if (use_median && !ir[ind].arr)
             {
                 printf("Memory allocation error\n");
                 exit(EXIT_FAILURE);
@@ -439,6 +456,34 @@ void Pve5(float *src, unsigned char *prob, unsigned char *label, double *mean, i
  * Comments to raja@cns.mpg.de, 15.10.96
  */
 
+/* Cells of the count table per class: 7 values (0 to 6 neighbours) for each
+ * of four neighbour counts. */
+#define MRF_CELLS (7 * 7 * 7 * 7)
+
+/**
+ * \brief Position of a neighbour configuration in the count table of MrfPrior().
+ *
+ * The table has room for the neighbour counts of four classes besides the
+ * first.  A count that n_classes does not use is 7, not 0: the original code
+ * indexed a [7][7][7][7] table with the values its clearing loops had left
+ * behind, one past the end of the two inner dimensions.  With three classes the
+ * configuration (f0, f1) of a voxel is therefore counted 56 cells further on,
+ * in (f0, f1 + 1, 1, 0), and beta is estimated from class differences that are
+ * off by constants (+2, +3 and +1 for the three pairs of classes).  CAT12's
+ * MrfPrior.c does the same and the weights of the MRF were chosen with that
+ * beta, so the cells are kept; computing the position here only makes the
+ * addressing defined.
+ *
+ * \param c  (in) class index, 0-based
+ * \param f  (in) four neighbour counts, 0 to 6, or 7 where unused
+ * \return position in a table of MAX_NC * MRF_CELLS counts; with fewer than
+ *         three classes it can lie beyond the cells of class c
+ */
+static long mrf_cell(int c, const int *f)
+{
+    return (long)c * MRF_CELLS + ((f[0] * 7L + f[1]) * 7L + f[2]) * 7L + f[3];
+}
+
 /**
  * \brief Estimate Markov Random Field (MRF) prior parameters from label configuration.
  *
@@ -460,8 +505,8 @@ void MrfPrior(unsigned char *label, int n_classes, double *alpha, double *beta, 
 {
     int i, j, k, x, y, z;
     int fi, fj;
-    long color[MAX_NC][7][7][7][7];
-    long area;
+    long color[MAX_NC * MRF_CELLS];
+    long area, cell;
 
     int f[MAX_NC - 1], plab, zero, iBG;
     int n, z_area, y_dims;
@@ -471,14 +516,7 @@ void MrfPrior(unsigned char *label, int n_classes, double *alpha, double *beta, 
 
     /* initialize configuration counts */
     if (beta != NULL)
-    {
-        for (i = 0; i < n_classes; i++)
-            for (f[0] = 0; f[0] < 7; f[0]++)
-                for (f[1] = 0; f[1] < 7; f[1]++)
-                    for (f[2] = 0; f[2] < 7; f[2]++)
-                        for (f[3] = 0; f[3] < 7; f[3]++)
-                            color[i][f[0]][f[1]][f[2]][f[3]] = 0;
-    }
+        memset(color, 0, sizeof(color));
 
     /* calculate configuration counts */
     n = 0;
@@ -504,6 +542,10 @@ void MrfPrior(unsigned char *label, int n_classes, double *alpha, double *beta, 
 
                 if (beta != NULL)
                 {
+                    /* a count that n_classes does not use is 7, not 0: see
+                       mrf_cell() */
+                    for (i = 0; i < 4; i++)
+                        f[i] = 7;
                     for (i = 1; i < n_classes; i++)
                     {
                         f[i - 1] = 0;
@@ -521,7 +563,9 @@ void MrfPrior(unsigned char *label, int n_classes, double *alpha, double *beta, 
                         if ((int)label[((z + 1) * area) + y_dims + x] == iBG)
                             f[i - 1]++;
                     }
-                    color[zero - 1][f[0]][f[1]][f[2]][f[3]]++;
+                    cell = mrf_cell(zero - 1, f);
+                    if (cell >= 0 && cell < MAX_NC * MRF_CELLS)
+                        color[cell]++;
                 }
             }
         }
@@ -553,12 +597,12 @@ void MrfPrior(unsigned char *label, int n_classes, double *alpha, double *beta, 
                             for (j = 0; j < i; j++)
                             {
                                 n++;
-                                if (color[i][f[0]][f[1]][f[2]][f[3]] < TH_COLOR ||
-                                    color[j][f[0]][f[1]][f[2]][f[3]] < TH_COLOR)
+                                if (color[mrf_cell(i, f)] < TH_COLOR ||
+                                    color[mrf_cell(j, f)] < TH_COLOR)
                                     continue;
 
-                                L = log(((double)color[i][f[0]][f[1]][f[2]][f[3]]) /
-                                        (double)color[j][f[0]][f[1]][f[2]][f[3]]);
+                                L = log(((double)color[mrf_cell(i, f)]) /
+                                        (double)color[mrf_cell(j, f)]);
 
                                 if (i == 0)
                                     fi = 6 - f[0] - f[1] - f[2] - f[3];
@@ -729,6 +773,12 @@ static void ComputeInitialPveLabelSub(float *src, unsigned char *label, unsigned
 
     area = dims[0] * dims[1];
     vol = area * dims[2];
+
+    /* A grid point without a mean for a class leaves the values of the voxel
+       before in place; before the first valid one that used to be whatever
+       the stack held. */
+    for (i = 0; i < MAX_NC; i++)
+        mean[i] = var[i] = 0.0;
 
     /* find grid point conversion factor */
     sub_1 = 1.0 / ((double)sub);
@@ -1258,6 +1308,8 @@ int Amap(float *src, unsigned char *label, unsigned char *prob, double *mean,
         int max_dim = MAX(dims[0], MAX(dims[1], dims[2]));
         int s1 = MAX(1, sub / 4);
         int s2 = sub;
+        if (s1 > max_dim)
+            s1 = max_dim;
         if (s2 > max_dim)
             s2 = max_dim;
 

@@ -426,36 +426,60 @@ static void set_output_filenames(nifti_image *nim, const char *basename,
 }
 
 
-/*
- * Whether the files of a header can be opened for writing.
+/**
+ * \brief Whether the files a header names can be opened for writing.
+ *
  * nifti_image_write() returns nothing and only prints a message when it
- * cannot open its output, so the writers here used to report success without
- * a file.  An output that does not exist yet is created empty by this test
- * and written right after it.
+ * cannot open its output, so a writer has to ask first.  The files are opened
+ * for appending, which changes none that exists; one the test had to create is
+ * removed again, so a pair whose second file cannot be opened leaves no empty
+ * first one behind.  A write that fails later (a full disk) is not seen.
+ *
+ * \param nii_ptr (in) header with its file names set (nifti_set_filenames())
+ * \return 1 if every file can be opened for writing, 0 otherwise (the name is
+ *         printed to stderr)
  */
-static int
-output_is_writable(const nifti_image *nii)
+int check_nifti_writable(const nifti_image *nii_ptr)
 {
     const char *names[2];
-    int i;
+    int created[2] = {0, 0}, i, ok = 1;
 
-    names[0] = nii->fname;
-    names[1] = (nii->iname && nii->fname && strcmp(nii->iname, nii->fname)) ? nii->iname : NULL;
-    for (i = 0; i < 2; i++)
+    if (!nii_ptr)
+        return 0;
+    names[0] = nii_ptr->fname;
+    names[1] = (nii_ptr->iname && nii_ptr->fname && strcmp(nii_ptr->iname, nii_ptr->fname))
+                   ? nii_ptr->iname
+                   : NULL;
+    for (i = 0; i < 2 && ok; i++)
     {
         FILE *fp;
 
         if (!names[i])
             continue;
+        fp = fopen(names[i], "rb");
+        if (fp)
+            fclose(fp);
+        else
+            created[i] = 1; /* if the test below makes it */
         fp = fopen(names[i], "ab");
         if (!fp)
         {
             fprintf(stderr, "Cannot write %s.\n", names[i]);
-            return 0;
+            created[i] = 0;
+            ok = 0;
         }
-        fclose(fp);
+        else
+        {
+            /* only an empty file can be the test's own */
+            if (created[i] && (fseek(fp, 0L, SEEK_END) || ftell(fp) != 0L))
+                created[i] = 0;
+            fclose(fp);
+        }
     }
-    return 1;
+    for (i = 0; i < 2; i++)
+        if (created[i])
+            remove(names[i]);
+    return ok;
 }
 
 /**
@@ -770,7 +794,7 @@ int write_nifti_double(const char *output_filename, double image[], int data_typ
     set_output_filenames(nii_ptr, basename, extension);
     free(basename);
 
-    written = output_is_writable(nii_ptr);
+    written = check_nifti_writable(nii_ptr);
     if (written)
         nifti_image_write(nii_ptr);
 
@@ -1091,7 +1115,7 @@ static int write_nifti_float_volumes(const char *output_filename, float image[],
     set_output_filenames(nii_ptr, basename, extension);
     free(basename);
 
-    written = output_is_writable(nii_ptr);
+    written = check_nifti_writable(nii_ptr);
     if (written)
         nifti_image_write(nii_ptr);
 
