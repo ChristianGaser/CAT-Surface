@@ -149,6 +149,8 @@ Below is a summary of the available command-line programs in CAT-Surface, each d
 | **CAT_VolAverage**              | Averages volumes (`-mean`; each volume of a 4D file is one sample), optionally writing the standard deviation and z-scores. `-select labels.txt=2` uses only the volumes whose label in a text file (one per volume) has one of the given values, e.g. the controls of a 4D file of z-maps. |
 | **CAT_VolLayerSmooth**          | Smooths within cortical layers, along iso-depth contours, without crossing the GM/WM or GM/CSF boundary. |
 | **CAT_VolOrnlm**                | Optimized blockwise non-local means (ORNLM) denoising with Rician correction; the strength follows the noise estimated from the image. |
+| **CAT_VolLas**                  | Local adaptive segmentation (LAS): maps a bias-corrected T1 image onto the label scale through tissue levels that vary over the image, from the corrected image and label map of `CAT_VolUnifiedSeg`. `-simple` is CAT12's simple LAS. |
+| **CAT_VolPartition**            | Splits a label map into the two hemisphere maps the surface tools start from: the other hemisphere, cerebellum and brainstem become CSF, deep nuclei and lateral ventricles white matter. Atlases come through the `-iy` of `CAT_VolUnifiedSeg`; `-vox 0.5` writes the maps on 0.5 mm voxels for `CAT_VolThicknessPbt`. |
 
 ### Thin structures and the sheetness family
 

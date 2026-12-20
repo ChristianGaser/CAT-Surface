@@ -2533,6 +2533,339 @@ Weaknesses of the scheme itself, all CAT12's and all measured:
   the mask depends on the resolution; and the intensity of the dominant tissue is the centre
   of a histogram bin.
 
+## Local adaptive segmentation (`CAT_VolLas`, `Include/CAT_Las.h`)
+
+LAS maps a bias-corrected T1 image onto the label scale (background 0, CSF 1/3, GM 2/3, WM 1)
+through tissue levels that vary over the image, so that a classification with one intensity
+per tissue fits everywhere. The inputs are what `CAT_VolUnifiedSeg` writes (`-corrected`,
+`-label`, for `-simple` also `-prob`), and `CAT_VolUnifiedSeg -las <file>` / `-las-simple`
+run it on the segmentation in memory. `-las` is `CAT_VolLas` on `-corrected` and `-label`, bit
+for bit (phantom and ADNI_005); `-las-simple` gets the means of the partial volume model as
+peaks, as CAT hands its simple LAS the Gaussians of SPM. `CAT_VolLas` alone takes 1.4 s on a
+1 mm image.
+
+| function | what it is | front-end |
+| --- | --- | --- |
+| `CAT_LasSimple()` | `cat_main_LASsimple.m` of CAT12, step by step: single precision, counted in voxels, `cat12_vol_approx` | `CAT_VolLas -simple`, `CAT_VolUnifiedSeg -las-simple` |
+| `CAT_Las()` | an estimator of its own | `CAT_VolLas`, `CAT_VolUnifiedSeg -las` |
+
+On the inputs of a CAT12 run (IXI199, dumped from a shadowed `cat_main1639.m`) the port
+reproduces CAT's simple LAS to float rounding (max |diff| 8.3e-7 on a scale of 0-2).
+
+`CAT_Las()` takes its samples from the label map: voxels within `pure` (0.25) of 1, 2 or 3,
+with a weight that falls to 0 at the edge of that window, that lie neither on an edge
+(relative gradient above `grad_wm` 0.10 / `grad_gm` 0.20 per mm) nor on a thin structure
+(|divergence| of the gradient direction above its 85th percentile, `div_pct`). T1Prep's
+`apply_LAS` selects the same way. The levels are a normalised convolution of the samples on a
+2 mm grid; where a kernel holds less than `support` the level of a kernel twice as wide takes
+over, and finally the global one, so nothing is extrapolated from distant voxels. The white
+matter level comes first (`fwhm_wm` 8 mm); grey matter (`fwhm_gm` 12 mm) and CSF are
+estimated as ratios to it. Above white matter the mapping keeps the GM-WM slope.
+
+**The test is a spatial hold-out.** The levels are estimated from the samples in every other
+12 mm cube of a checkerboard and scored in the cubes left out: SD over the cubes of the median
+of deep white matter (target 3) and of the intensity at the central surface (target 2), x100.
+Seven images, all from the label map and corrected image of `CAT_VolUnifiedSeg`:
+
+| image | WM: global | simple | `CAT_Las` | GM: global | simple | `CAT_Las` |
+| --- | --- | --- | --- | --- | --- | --- |
+| HR075 | 8.77 | 3.88 | 3.86 | 18.48 | 13.77 | 11.72 |
+| ADNI_005 | 10.40 | 4.69 | 4.19 | 10.37 | 11.33 | 9.02 |
+| averaged scan | 8.41 | 4.97 | 3.48 | 11.68 | 9.84 | 8.27 |
+| 7 T | 6.50 | 3.62 | 2.72 | 17.16 | 14.06 | 12.60 |
+| motion scan (ADHD200) | 9.06 | 6.42 | 4.88 | 23.02 | 19.30 | 20.82 |
+| yv98 | 5.31 | 3.73 | 3.67 | 15.76 | 13.31 | 11.54 |
+| IXI199 | 8.24 | 3.85 | 3.18 | 10.03 | 9.73 | 8.23 |
+| mean | 8.10 | 4.45 | 3.71 | 15.21 | 13.05 | 11.74 |
+
+Better than the simple LAS for white matter in 7 of 7 (two within 0.06) and for grey matter in
+6 (not on the motion scan), with FreeSurfer's central surfaces as with CAT's (HR075 14.16 ->
+11.42, IXI199 12.50 -> 10.41). Without a hold-out, the SD over the medians of the DK regions
+says the same on identical inputs (HR075 0.140 / 0.081 / 0.078, ADNI_005 0.071 / 0.071 /
+0.050, IXI199 0.084 / 0.075 / 0.074 for global / simple / `CAT_Las`).
+
+**Where the tissues are flat, the simple LAS invents a pattern.** Two phantoms (IXI199 and
+HR075): inside the brain every voxel is the mixture of three constant intensities that the
+label map says, plus noise of the SD of the real white matter (2.5-2.9%); no bias field. A
+local method has nothing to correct there, so any regional variation it leaves is its own.
+Segmented by `CAT_VolUnifiedSeg`, then both variants on its outputs; SD x100 over 12 mm cubes
+of the median of the voxels that are pure tissue in the truth:
+
+| | WM: global | simple | `CAT_Las` | GM: global | simple | `CAT_Las` |
+| --- | --- | --- | --- | --- | --- | --- |
+| IXI199 phantom | 1.40 | 2.12 | 1.41 | 2.42 | 5.49 | 1.98 |
+| HR075 phantom | 1.21 | 2.35 | 1.23 | 2.10 | 6.64 | 2.29 |
+
+With the simple LAS pure grey matter spans 1.90-2.11 (p5-p95 of the cubes; global 1.97-2.05)
+and deep white matter comes out 0.02-0.03 below superficial white matter (2.98-2.99 against
+3.01), a gradient the phantom does not have. Its samples are the voxels of a class, partial
+volumes included, so its "grey matter level" follows how much CSF or white matter the cortex
+of a region is mixed with. `CAT_Las` stays at the level of the global mapping (the floor here
+is the bias field `CAT_VolUnifiedSeg` fits to an image that has none). The same phantoms gave
+the peaks of `-las`: with the means of the partial volume model pure CSF came out at
+0.96-0.97, with the peaks `CAT_Las` takes from the label map at 0.99-1.00.
+
+What the test decided:
+
+- **Narrow kernels.** The white matter SD rises with every step from 8 to 32 mm (ADNI_005
+  4.19 -> 7.37); grey matter is best at 8-12 mm and worse at 24-48 mm.
+- **The guards are needed.** Without the gradient and divergence limits the grey matter SD is
+  worse in 4 of 4 images (HR075 13.85 against 11.72) and so is the white matter offset.
+- **The local levels are not scaled to the global peaks.** Scaling them put deep white matter
+  at 3.04 instead of 3.02.
+- `pure` 0.15 gains 5% for white matter in 4 of 4 and loses for grey matter in 3 of 4; a second
+  pass that dropped outlying samples changed nothing (removed); a CSF kernel of its own
+  (`fwhm_csf`) has no measurable effect, for want of a measure, and is off.
+
+Weaknesses, measured:
+
+- **Deep white matter ends at 3.02-3.03** (offset x100: +1.7 to +3.1, simple -0.7 to +1.5):
+  the level averages superficial white matter too, which is darker. On the phantoms, whose
+  white matter is flat, it is 3.006-3.009, deep and superficial alike, so 0.01 of the offset
+  is the peak and the rest is the real contrast.
+- **Myelinated cortex stays bright.** Its voxels are labelled GM/WM mixtures and are no
+  samples, so pericalcarine cortex is 2.19-2.21 on IXI199 and HR075 where the simple LAS,
+  which takes its samples from the GM class, has 2.10 (not on ADNI_005: 2.04 against 2.08).
+- **Deep nuclei** are left as they are: thalamus 2.3-2.6, putamen 2.1-2.3, pallidum 2.9.
+  `-subcortical 1` (thalamus and basal ganglia of CAT's `cat.nii` through `-iy`) and
+  `-subcortical 2` (any homogeneous tissue between GM and WM, no atlas) bring thalamus and
+  putamen to 2.0-2.3 and cost white matter homogeneity (block SD 1.7 -> 2.2); both are off.
+  The pallidum is as bright as white matter and stays there in CAT12 too.
+
+### What CAT12's full LAS adds, and what was not ported
+
+`cat_main_LAS.m` was run inside CAT12 (R2023b, shadowed `cat_main1639.m` and `cat_main_LAS.m`
+with switches); volumes of the final `p0` in ml (CSF / GM / WM):
+
+| | IXI199 | ADNI_005 | HR075 |
+| --- | --- | --- | --- |
+| default: full LAS with atlas | 344.0 / 596.7 / 502.7 | 444.7 / 612.0 / 522.0 | 287.6 / 726.1 / 586.9 |
+| full LAS, neutral atlas | 344.1 / 595.8 / 503.7 | 445.0 / 612.0 / 521.8 | 286.6 / 722.7 / 591.4 |
+| simple LAS | 351.8 / 578.2 / 512.8 | 454.7 / 590.1 / 531.8 | 286.9 / 725.9 / 588.8 |
+| no LAS | 348.5 / 578.5 / 515.9 | 455.0 / 588.6 / 531.8 | 290.0 / 707.8 / 602.3 |
+| default with myelination correction (`LASmyostr` 0.5) | 362.1 / 615.3 / 464.6 | 468.9 / 615.8 / 487.6 | 297.2 / 740.4 / 561.0 |
+
+- **The atlas acts in the deep nuclei and nowhere else.** With every brain voxel labelled
+  cerebrum the final volumes stay within 1 ml on the two 1 mm images and the grey matter
+  drops by 3.4 ml on HR075 (label map RMSE 0.04-0.05). With the atlas the thalamus has
+  +0.8 / +0.6 / +3.2 ml of grey matter, the putamen +0.6 / +0.3 / +1.0, the pallidum
+  +0.2 / +0.2 / +0.3 (label medians of the LAS image, IXI199: thalamus 2.40 -> 2.35, putamen
+  2.19 -> 2.03, pallidum 2.99 -> 2.89; HR075: 2.60 -> 2.32, 2.20 -> 2.06, 2.93 -> 2.84).
+  Not ported; `-subcortical` is the stand-in.
+- **The full LAS adds 18-23 ml of grey matter against no LAS on all three images, the simple
+  LAS on one.** Full: +18.2 / +23.4 / +18.3 ml; simple: -0.3 / +1.5 / +18.1 ml. The first two
+  images alone suggested that the simple LAS changes nothing because AMAP adapts by itself;
+  HR075, whose grey matter is the least homogeneous of the three after the bias correction
+  (hold-out SD 18.5 against 10.0-10.4 above), says otherwise.
+  Where the full LAS puts it: cortex +5.7 / +10.2 / +8.0 ml (taken from CSF more than from
+  white matter), the atlas' cerebral white matter +4.5 / +4.5 / +4.0, thalamus +2.3 / +2.3 /
+  +4.3, putamen +2.2 / +1.7 / +2.6. The simple LAS has no consistent direction in the cortex:
+  -4.9 / -2.5 / +5.2 ml.
+- **The grey matter goes with the white matter level of the LAS image.** White matter sits at
+  2.94 / 2.95 with the full LAS and 2.97 / 2.98 with the simple one on the 1 mm images, where
+  their grey matter differs by 18-22 ml, and at 2.97 against 2.98 on HR075, where it differs
+  by 0.2 ml. The cortex is as homogeneous with either (SD of the regional medians 0.064 /
+  0.041 / 0.061 against 0.063 / 0.045 / 0.059); white matter is less homogeneous with the
+  full LAS (block SD 3.1 / 3.1 / 1.7 against 2.2 / 2.2 / 1.6). Real images have no truth for
+  that level, so the full LAS was not ported.
+- **The myelination correction** takes another 38 / 34 / 26 ml out of white matter (GM +18.6 /
+  +3.8 / +14.3 ml, CSF +18.1 / +24.2 / +9.6 ml). It is off in CAT26 and was not ported.
+
+**On phantoms with flat tissues both of CAT12's variants cost accuracy, and half of the grey
+matter the full LAS adds is there too.** CAT12 ran on the two phantoms above (no bias, no
+local variation, truth known) without LAS, with the simple and with the full one; final `p0`
+against the truth, error of the GM / WM volume in ml, RMSE where either is tissue, Dice of
+GM / WM:
+
+| | IXI199 phantom | | | HR075 phantom | | |
+| --- | --- | --- | --- | --- | --- | --- |
+| no LAS | -8.9 / -4.6 | 0.127 | 0.961 / 0.976 | +6.6 / -12.5 | 0.158 | 0.964 / 0.976 |
+| simple LAS | -14.5 / -6.2 | 0.135 | 0.950 / 0.973 | +7.7 / -19.2 | 0.167 | 0.954 / 0.972 |
+| full LAS | +0.9 / -11.1 | 0.131 | 0.960 / 0.972 | +19.4 / -22.8 | 0.161 | 0.960 / 0.971 |
+
+No LAS is the most accurate on both, the simple LAS the least. The full LAS takes 6.5 /
+10.3 ml more out of white matter than no LAS and adds 9.8 / 12.8 ml of grey matter, where it
+adds 18-23 ml on the real images: the mean label error in the truth's GM/WM mixtures grows
+from -0.016 / -0.040 to -0.035 / -0.065. Its grey matter volume on the IXI199 phantom is
+the closest to the truth only because that gain meets the grey matter all three lose to CSF.
+In CAT's own LAS images of the phantoms pure grey matter varies with an SD x100 of 5.7 / 8.9
+(simple) and 4.0 / 5.4 (full) over 12 mm cubes -- on the outputs of `CAT_VolUnifiedSeg`,
+`CAT_Las` has 2.0 / 2.3 and the global mapping 2.4 / 2.1 -- and the full LAS puts deep white
+matter at 2.987 / 2.988. What this does not show is what a LAS gains where tissue levels do vary: the phantom
+is the null case, and its truth is the mixture model of `CAT_VolUnifiedSeg`. `CAT_Las` has
+not been through AMAP yet, so its own effect on a final segmentation is not measured.
+
+Found in CAT12 on the way (to report there): `cat_main1639.m` passes `LASstr` > 1 unreduced
+to `cat_main_LASsimple`, whose smoothing is therefore always 0; `LABl1 = 0` in
+`cat_main_LAS.m` raises an error and the caller falls back to the simple LAS silently;
+`cat_main_LASsimple` estimates its peaks from an image shifted by `min + 1`.
+
+## Hemisphere partition (`CAT_VolPartition`, `Include/CAT_Partition.h`)
+
+`CAT_VolPartition` turns a label map into the two hemisphere maps the surface path starts
+from (`CAT_VolThicknessPbt`, `CAT_VolMarchingCubes`): the other hemisphere, cerebellum,
+brainstem and third and fourth ventricle become CSF; thalamus, basal ganglia, ventral
+diencephalon and the lateral ventricles become white matter, so that the white surface passes
+over them. It is `get_partition` of T1Prep (`_partition.py`, with its `cortex_guard` and
+`ventricle_fill`) in C, on the label map and `-iy` of `CAT_VolUnifiedSeg`: IBSR (aseg
+numbering) names the structures, Neuromorphometrics (`-guard`) locates the cortex no fill may
+enter. The atlases enter the library as a map of roles (`CAT_PART_*`,
+`CAT_PartitionRolesAseg()`, `CAT_PartitionRolesNmm()`), so another atlas needs another table,
+not other code. `-vox 0.5` writes the maps on 0.5 mm voxels, cropped to the hemisphere
+(`CAT_PartitionResample()`: quadratic B-spline limited to the range of the source, as T1Prep
+resamples its maps), which makes label map -> partition -> PBT -> marching cubes a chain of C
+tools. `-parts` says what was done where.
+
+**It is T1Prep's partition bit for bit.** On a 0.5 mm image (yv98, 61 million voxels) both
+maps equal those of `get_partition` in every voxel -- with the guard, without it, and with
+the atlases sampled through `-iy` in C -- and the Euler numbers equal T1Prep's. It takes 4.6 s
+with reading and writing. The options are T1Prep's step counts as lengths (count x 0.5 mm),
+so the steps follow the voxel size: `max(1, round(mm / mean voxel size))`.
+
+**It is made for the 0.5 mm grid.** On the native grid against the same label map resampled
+to 0.5 mm, maps compared after resampling back (per hemisphere):
+
+| | steps in mm (this tool) | T1Prep's voxel counts unscaled |
+| --- | --- | --- |
+| IXI199 (0.94 x 0.94 x 1.2 mm): changed by > 0.5 | 3.5 / 3.8 ml | 5.8 / 6.2 ml |
+| ... white matter mask differs | 6.2 / 6.1 ml | 7.5 / 8.0 ml |
+| HR075 (0.75 mm): changed by > 0.5 | 2.5 / 2.4 ml | 4.0 / 3.9 ml |
+| ... white matter mask differs | 8.2 / 9.8 ml | 9.1 / 10.7 ml |
+
+Scaling the steps removes about 40% of what the grid changes in the maps; most of the
+difference in the white matter mask is the resampling of the label map itself.
+
+### The 0.5 mm maps (`-vox`)
+
+`CAT_PartitionResample()` puts a hemisphere map on a lattice of isotropic voxels whose outer
+edges are those of the source volume, so both hemispheres lie on one lattice, and keeps the
+box around the hemisphere with `-border` (3 mm) to spare. The header was checked by sampling
+the native map at the world position of every voxel of the `-vox` map: the same to 1e-5 on
+IXI199 (0.94 x 0.94 x 1.2 mm, stored PSR) and HR075 (0.75 mm, PIL), where half a voxel along
+any axis gives a mean difference of 0.015-0.022.
+
+**The box follows the hemisphere, not the islands beside it.** The right side is whatever the
+left mask does not hold, so its map collects stray voxels of the left side: 12-40 islands and
+0.03-0.12 ml per map on four brains, against 0-4 islands in the left map. Marching cubes
+drops them, but on native grids they widened the box of the right hemisphere by 19% (HR075)
+and 8% (ADNI_005); 1% on a 0.5 mm image and 0% on IXI199. The box is therefore taken from the
+26-connected parts of at least 1/1000 of the content (`CAT_PART_CROP_ISLAND`), labelled
+inside the box of all content, which costs 0-1 s. The maps are the same voxel for voxel
+inside the smaller box, and the main body keeps its border. The islands themselves stay in
+the maps, as in T1Prep's.
+
+**Partition first, then upsample.** CAT12 partitions on the native grid and interpolates the
+hemisphere maps; T1Prep's label map is on 0.5 mm voxels before it is partitioned. Both orders
+from the same label map of `CAT_VolUnifiedSeg`, through PBT and marching cubes (a: `-vox 0.5`
+on the native map; b: label map to 0.5 mm by the same quadratic B-spline, `iy` trilinearly,
+then the partition), thickness against FreeSurfer's at its central surface:
+
+| | IXI199 (1 mm) a | b | HR075 (0.75 mm) a | b |
+| --- | --- | --- | --- | --- |
+| voxels changed by the topology correction, lh / rh | 8 / 3 | 1 / 66 | 1 / 137 | 1663 / 77 |
+| MAE, whole cortex (mm) | 0.501 | 0.506 | 0.470 | 0.477 |
+| MAE, lingual / fusiform | 0.550 / 0.556 | 0.580 / 0.568 | 0.522 / 0.536 | 0.538 / 0.560 |
+| r, lingual / fusiform | 0.39 / 0.67 | 0.49 / 0.74 | 0.57 / 0.49 | 0.61 / 0.55 |
+
+Order a has the lower error in 15 of 16 comparisons (whole cortex and seven regions per
+brain, by 0.002-0.038 mm) and takes 2-3 s instead of about 10. Order b keeps more of the
+cortex on the tentorium, where its margin around the cerebellum is 0.5 mm instead of a native
+voxel: the thickness there follows FreeSurfer's better (r) but lies further above it (2.26
+against 2.14 mm in the lingual gyrus of IXI199, FreeSurfer 1.80). What matters far more than
+the order is the kernel: with the label map of IXI199 brought to 0.5 mm trilinearly before
+the partition the whole-cortex error was 0.594 mm.
+
+The thickness itself is not the partition's: from the label map of `CAT_VolUnifiedSeg` PBT
+gives a mean of 2.73 mm on IXI199, from CAT's `p0` of the same brain 2.59 mm (FreeSurfer
+2.37), with errors of 0.50 and 0.42 mm. What CAT does between its unified segmentation and
+`p0` (LAS, AMAP, cleanup) is the next thing the C chain lacks.
+
+### Against CAT12's partition (`cat_vol_partvol.m`), which was not ported
+
+`Yl1` and `YMF` were dumped from CAT12 runs of IXI199 and ADNI_005 and applied to CAT's final
+`p0` as `cat_surf_createCS4` applies them (fill where `YMF` and not within 2 mm of the
+hippocampus, side by the parity of the code, cerebellum, brainstem, optic nerve and vessels
+removed). `CAT_VolPartition` ran on the same `p0`, atlases through the `iy` of
+`CAT_VolUnifiedSeg` (CAT's own `Yy` instead changes none of the conclusions). Volumes in ml:
+
+| | IXI199 | ADNI_005 |
+| --- | --- | --- |
+| GM+WM given to the same hemisphere | 945.6 | 985.6 |
+| ... to the other one | 1.3 | 2.0 |
+| removed by both | 153.3 | 145.7 |
+| removed by C only | 4.7 | 6.8 |
+| removed by CAT only | 8.1 | 7.3 |
+| raised to white matter by C only | 10.2 | 10.9 |
+| ... by CAT only | 2.5 | 5.6 |
+
+- **The sides agree to 0.1-0.2%**, without CAT's region growing and side alignment.
+- **CAT removes the ventral diencephalon** (5.6 / 5.7 ml, its midbrain label), which T1Prep
+  fills as white matter; it also removes what it takes for vessels (0.7 / 0.3 ml) and the
+  optic nerve (0.3 ml).
+- **C removes cortex on the tentorium** that CAT keeps (lingual and fusiform gyri, 1.9 / 2.1
+  ml on these 1 mm grids; see below), and CAT removes other cortex there that C keeps (1.3 /
+  0.5 ml).
+- **C fills more**: 6.5-6.7 ml of grey matter and 3.5-4.4 ml of CSF that CAT leaves -- ventral
+  diencephalon, voxels labelled below white matter inside cerebral white matter (3.9 / 3.1
+  ml), thalamus. CAT fills other such voxels in white matter (1.1 / 3.1 ml; its WMH label is
+  among them) and parahippocampal cortex (0.3 / 0.6 ml).
+
+Handles of the white matter (voxels >= 2.5, largest component) of the hemisphere maps, lh / rh:
+
+| | IXI199 | ADNI_005 |
+| --- | --- | --- |
+| sides only, nothing filled | 349 / 242 | 277 / 357 |
+| CAT's fill mask | 407 / 283 | 279 / 346 |
+| CAT's fill mask and the gap closing of `fillVentricle` | 239 / 141 | 124 / 168 |
+| `CAT_VolPartition` | 269 / 145 | 183 / 247 |
+
+Through PBT and marching cubes neither partition is ahead. Both kinds of maps, made from
+CAT's `p0` on the native grid, went to 0.5 mm by the same cubic spline. The topology
+correction changes 2047 / 155 and 119 / 296 voxels with CAT's maps and 1697 / 1076 and
+1041 / 23 with those of `CAT_VolPartition` (lh / rh of IXI199 and ADNI_005; fewer with CAT's
+in 2 of 4 hemispheres). PBT thickness against FreeSurfer's on IXI199, the one brain with that
+reference: whole cortex MAE 0.415 mm for both; CAT's maps are closer in lingual, fusiform and
+parahippocampal cortex (0.460 / 0.454 / 0.599 against 0.475 / 0.505 / 0.609 -- the cortex on
+the tentorium, where the margin around the cerebellum is a whole voxel of a 1 mm grid), those
+of `CAT_VolPartition` in entorhinal, medial orbitofrontal and insular cortex (0.754 / 0.459 /
+0.389 against 0.871 / 0.482 / 0.396).
+
+What `cat_vol_partvol.m` has and this lacks: the atlas is grown onto the subject's tissue
+instead of being trusted (downcut region growing), vessels and white matter hyperintensities
+are detected from intensity, stroke lesions are masked, and its labels feed gcut, the cleanup
+and the WMH correction as well. A label map that calls a WMH grey matter leaves a hole in the
+white matter of the hemisphere map here, unless the fill happens to reach it. A faithful port
+would need helpers that libCAT does not have bit-exact (`cat_vol_median3c`, `cat_vol_div` with
+voxel size, `cat_vol_approx` 'nh', the `'de'` / `'dc'` morphology, `localstat` with MATLAB's
+borders). Found on the way, to report in CAT12: `Ya1>0 & ~YA==LAB.BV` (lines 386, 439, 448) is
+always false by operator precedence, so those three `cat_vol_median3c` calls do nothing;
+likewise `~Ya1==LAB.TH` (658); the condition at 579 is always true.
+
+Measured and not done:
+
+- **The gap closing of `cat_surf_createCS4`** (`fillVentricle`: within 3 mm of the fill mask
+  the map is replaced by its Gaussian-smoothed copy where that exceeds 2.1). On the label map
+  it removes 40-74% of the handles (table above; on the maps of `CAT_VolPartition` 269 -> 163,
+  145 -> 38, 183 -> 63, 247 -> 99) and lowers 2.3-3.2 ml of white matter per hemisphere below
+  2.5 on the way. Through PBT and marching cubes on three brains at 0.5 mm, with CAT's kernel
+  in voxels (3 voxels, sigma 1) and in mm (5 voxels, sigma 2), the voxels the topology
+  correction changes go 8278 -> 101 / 0 on one hemisphere and 1074 -> 4798 / 6826 on another
+  (the other four: 521 -> 1056 / 102, 176 -> 231 / 217, 1 -> 0 / 0, 1 -> 1 / 0). That count is
+  one or two large defects resolved one way or the other; it does not follow the handles of
+  the label map. The PBT thickness against FreeSurfer's does not gain either: whole cortex
+  MAE -0.006 to +0.001 mm, parahippocampal cortex worse on 3 of 3 brains (+0.001 to +0.039),
+  the insula better on none.
+- **Opening and closing both sides, not the left alone** (T1Prep opens and closes only the
+  left mask before the dilation): 0.11 / 0.19 ml. Kept as T1Prep has it.
+- **Letting the margin around the cerebellum spare guarded cortex.** The one-voxel margin
+  takes 0.9-1.15 ml of guarded cortex per brain at 0.5 mm (3.4 ml on a 1 mm grid), lingual and
+  fusiform gyri where they lie on the cerebellum. By FreeSurfer 8's surfaces 60-64% of it is
+  in the cortical ribbon (kept lingual and fusiform cortex: 80-93%; atlas cerebellum beside
+  it: 3-5%), its outer layer by the distance to the central surface (1.3-1.5 mm against
+  0.7-0.8). Sparing it changes the PBT thickness at 5-21% of the lingual and fusiform vertices
+  and raises it by 0.02-0.05 mm where plain PBT already exceeds FreeSurfer's thickness by
+  0.4-0.6 mm: the error against FreeSurfer grew in both regions on 3 of 3 brains.
+
 ## Architecture rules
 
 1. **Library-first:** All non-trivial logic belongs in `Lib/`, not `Progs/`.
