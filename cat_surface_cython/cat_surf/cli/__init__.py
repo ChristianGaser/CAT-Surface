@@ -41,10 +41,12 @@ The binary ``CAT_<X>`` maps to ``cat_surf.cli.<x>`` where ``<x>`` is
     CAT_Vol2Surf                      -> vol2surf
     CAT_VolAmap                       -> vol_amap
     CAT_VolCalc                       -> vol_calc
+    CAT_VolLas                        -> vol_las
     CAT_VolMarchingCubes              -> vol_marching_cubes
     CAT_VolLocalStat                  -> vol_local_stat
     CAT_VolSanlm                      -> vol_sanlm
     CAT_VolOrnlm                      -> vol_ornlm
+    CAT_VolPartition                  -> vol_partition
     CAT_VolSheetness                  -> vol_sheetness
     CAT_VolSmooth                     -> vol_smooth
     CAT_VolThicknessPbt               -> vol_thickness_pbt
@@ -97,12 +99,25 @@ from cat_surf import (
     vol_realign as _vol_realign,
     vol_shoot as _vol_shoot,
     vol_unified_seg as _vol_unified_seg,
+    vol_las as _vol_las,
+    vol_las_simple as _vol_las_simple,
+    vol_las_atlas_to_image as _vol_las_atlas_to_image,
+    vol_partition as _vol_partition,
+    vol_partition_defaults as _vol_partition_defaults,
+    vol_partition_resample as _vol_partition_resample,
+    vol_partition_roles_aseg as _vol_partition_roles_aseg,
+    vol_partition_roles_nmm as _vol_partition_roles_nmm,
+    vol_partition_atlas_to_image as _vol_partition_atlas_to_image,
     vol_oriented_median as _vol_oriented_median,
     surf2roi_multi as _surf2roi_multi,
     resample_multi as _resample_multi,
     sulcus_depth as _sulcus_depth,
     surf_ratio as _surf_ratio,
     surf_fractal_dimension as _surf_fractal_dimension,
+)
+from cat_surf._vol import (
+    _nifti_read_float,
+    _las_options,
 )
 
 # ---------------------------------------------------------------------------
@@ -1247,6 +1262,280 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
     return res
 
 
+# ---------------------------------------------------------------------------
+# CAT_VolLas and CAT_VolPartition
+#
+# These two read and write through libCAT's own NIfTI reader and writer
+# (cat_surf._vol._nifti_read_float) instead of nibabel, so that the files
+# are those of the binaries: voxels as the reader returns them (scaled in
+# single precision, non-finite values as 0) and the header as the writer
+# leaves it.  They need no nibabel.
+# ---------------------------------------------------------------------------
+
+def _read_positions(iy_file, shape, image_file):
+    """An inverse deformation as the binaries read it: (X, Y, Z, 3)."""
+    iy, _ = _nifti_read_float(iy_file)
+    if iy.shape[:3] != tuple(shape) or iy.shape[3] != 3:
+        raise ValueError(f"{iy_file} must hold three volumes on the grid of "
+                         f"{image_file}.")
+    # the reader returns NaN as 0, so a voxel without a position, which the
+    # file holds as NaN, reads as the origin of the template
+    lost = (iy[..., 0] == 0) & (iy[..., 1] == 0) & (iy[..., 2] == 0)
+    iy[lost] = np.nan
+    return iy
+
+
+def _read_labels(path, dtype):
+    """An atlas as the binaries make labels of it: rounded, and 0 for what
+    does not fit the type."""
+    a, hdr = _nifti_read_float(path)
+    a = a[..., 0]
+    top = np.float32(np.iinfo(dtype).max + 0.5)
+    lab = np.where((a > 0) & (a < top), np.floor(a + np.float32(0.5)), 0)
+    return lab.astype(dtype), hdr
+
+
+def vol_las(t1_file, label_file, las_file=None, global_file=None,
+            fields_file=None, samples_file=None, strength=None, fwhm_wm=None,
+            fwhm_gm=None, fwhm_csf=None, support=None, res=None, peaks=None,
+            pure=None, grad_wm=None, grad_gm=None, div_pct=None,
+            subcortical=None, sub_max=None, grad_hom=None, atlas_file=None,
+            iy_file=None, simple=False, prob_file=None, lasstr=None,
+            verbose=False):
+    """Mirror of ``CAT_VolLas``.
+
+    Local adaptive segmentation: local intensity normalisation of a
+    T1-weighted image from a label map, such as ``-corrected`` and ``-label``
+    of ``CAT_VolUnifiedSeg``, onto the scale background 0, CSF 1/3, GM 2/3,
+    WM 1.  The files are those the binary writes, voxels and header.
+
+    Parameters
+    ----------
+    t1_file, label_file : str
+        The bias-corrected image and the label map (0 background, 1 CSF,
+        2 GM, 3 WM with partial volumes) on its grid.
+    las_file, global_file, fields_file, samples_file : str, optional
+        ``-las`` (the locally normalised image), ``-global`` (the image
+        divided by the relative white matter level, mapped through the global
+        peaks), ``-fields`` (the local levels of CSF, GM and WM, 3 volumes)
+        and ``-samples`` (the voxels the levels were estimated from, uint8).
+        At least one must be given, as for the binary.
+    strength, fwhm_wm, fwhm_gm, fwhm_csf, support, res, peaks, pure, grad_wm,
+    grad_gm, div_pct, subcortical, sub_max, grad_hom
+        ``-strength``, ``-fwhm-wm``, ``-fwhm-gm``, ``-fwhm-csf``,
+        ``-support``, ``-res``, ``-peaks`` (three values: CSF, GM, WM),
+        ``-pure``, ``-grad-wm``, ``-grad-gm``, ``-div-pct``, ``-subcortical``,
+        ``-sub-max`` and ``-grad-hom``.  ``None`` uses the library defaults
+        (:func:`cat_surf.vol_las_defaults`).
+    atlas_file, iy_file : str, optional
+        ``-atlas`` (CAT's atlas of major structures in template space,
+        ``cat.nii``) and ``-iy`` (the inverse deformation of
+        ``CAT_VolUnifiedSeg`` on the grid of the image), for
+        ``subcortical=1``.  They belong together.
+    simple : bool
+        ``-simple``: the simplified LAS of CAT12
+        (:func:`cat_surf.vol_las_simple`) instead; it writes ``las_file`` and
+        ``fields_file`` only, and of the options above only ``peaks``
+        applies.
+    prob_file : str, optional
+        ``-prob``, with ``simple``: the classes GM, WM and CSF as the first
+        three volumes of a file, as probabilities of 0..1 or classes of
+        0..255.  Without it the classes are the rounded label map.
+    lasstr : float, optional
+        ``-lasstr``, with ``simple``.
+    verbose : bool
+        ``-verbose``.
+
+    Returns
+    -------
+    dict or None
+        ``info`` of :func:`cat_surf.vol_las`; ``None`` with ``simple``.
+    """
+    if (las_file is None and global_file is None and fields_file is None
+            and samples_file is None):
+        raise ValueError("No output requested (las_file, global_file, "
+                         "fields_file or samples_file).")
+    if prob_file is not None and not simple:
+        raise ValueError("prob_file is read with simple only.")
+    if simple and (global_file is not None or samples_file is not None or
+                   atlas_file is not None or iy_file is not None):
+        raise ValueError("simple writes las_file and fields_file only and "
+                         "uses no atlas.")
+    opts = dict(peaks=peaks, strength=strength, fwhm_wm=fwhm_wm,
+                fwhm_gm=fwhm_gm, fwhm_csf=fwhm_csf, res=res, pure=pure,
+                grad_wm=grad_wm, grad_gm=grad_gm, div_pct=div_pct,
+                support=support, subcortical=subcortical, sub_max=sub_max,
+                grad_hom=grad_hom)
+    # like the binary, every option is checked in either mode
+    o = _las_options(lasstr=lasstr, **opts)
+    if o["subcortical"] == 1 and (atlas_file is None or iy_file is None):
+        raise ValueError("subcortical 1 needs atlas_file and iy_file.")
+    if (atlas_file is None) != (iy_file is None):
+        raise ValueError("atlas_file and iy_file belong together.")
+
+    src, hdr = _nifti_read_float(t1_file)
+    src = src[..., 0]
+    label = _nifti_read_float(label_file)[0][..., 0]
+    if label.shape != src.shape:
+        raise ValueError(f"{t1_file} and {label_file} differ in their "
+                         "dimensions.")
+    vx = hdr.voxelsize
+
+    atlas = None
+    if atlas_file is not None:
+        a8, ahdr = _read_labels(atlas_file, np.uint8)
+        iy = _read_positions(iy_file, src.shape, t1_file)
+        atlas = _vol_las_atlas_to_image(a8, iy, ahdr.world2vox)
+        del iy
+
+    info = None
+    if simple:
+        cls = []
+        if prob_file is not None:
+            p, _ = _nifti_read_float(prob_file)
+            if p.shape[:3] != src.shape or p.shape[3] < 3:
+                raise ValueError(f"{prob_file} must hold at least three "
+                                 f"volumes on the grid of {t1_file}.")
+            # probabilities of 0..1 or classes of 0..255
+            scale = 1.0 if p[..., :3].max() > 1.5 else 255.0
+            for k in range(3):
+                v = scale * p[..., k].astype(np.float64)
+                cls.append(np.where(v > 0.0,
+                                    np.where(v < 255.0, np.floor(v + 0.5), 255.0),
+                                    0.0).astype(np.uint8))
+            del p
+        else:
+            lab = np.floor(label.astype(np.float64) + 0.5)
+            for hit in (lab == 2.0, lab >= 3.0, lab == 1.0):
+                cls.append(np.where(hit, 255, 0).astype(np.uint8))
+        res = _vol_las_simple(src, cls[0], cls[1], cls[2], peaks=o["peaks"],
+                              lasstr=o["lasstr"], las=las_file is not None,
+                              fields=fields_file is not None)
+        if verbose:
+            print(f"LAS: simplified LAS of CAT12 (LASstr {o['lasstr']:g})")
+    else:
+        res = _vol_las(src, label, vx, atlas=atlas, las=las_file is not None,
+                       global_=global_file is not None,
+                       fields=fields_file is not None,
+                       samples=samples_file is not None, verbose=verbose,
+                       **opts)
+        info = res["info"]
+
+    # in the order of the binary, through the one header of the image
+    if las_file is not None:
+        hdr.write(las_file, res["las"])
+    if global_file is not None:
+        hdr.write(global_file, res["global"])
+    if fields_file is not None:
+        hdr.write(fields_file, res["fields"])
+    if samples_file is not None:
+        hdr.write(samples_file, res["samples"], datatype="uint8")
+    return info
+
+
+def vol_partition(label_file, atlas_file, lh_file=None, rh_file=None,
+                  parts_file=None, iy_file=None, guard_file=None,
+                  fill_reach=None, ventricle_reach=None, vox=None,
+                  border=None, verbose=False):
+    """Mirror of ``CAT_VolPartition``.
+
+    Splits a label map, such as ``-label`` of ``CAT_VolUnifiedSeg``, into the
+    two cerebral hemispheres for surface extraction, as T1Prep does: deep
+    nuclei and lateral ventricles become white matter; cerebellum, brainstem
+    and the other hemisphere CSF.  The files are those the binary writes,
+    voxels and header.
+
+    Parameters
+    ----------
+    label_file : str
+        The label map: 0 background, 1 CSF, 2 GM, 3 WM with partial volumes.
+    atlas_file : str
+        An atlas with the numbering of FreeSurfer's aseg (T1Prep's
+        ``IBSR.nii.gz``): on the grid of the label map, or with ``iy_file``
+        in template space.
+    lh_file, rh_file, parts_file : str, optional
+        ``-lh`` and ``-rh`` (the hemisphere maps, float32) and ``-parts``
+        (what was done where, uint8; :data:`cat_surf.PARTITION_PARTS`).  At
+        least one must be given, as for the binary.
+    iy_file : str, optional
+        ``-iy``: the inverse deformation of ``CAT_VolUnifiedSeg`` on the grid
+        of the label map (3 volumes).  The atlases are then in template
+        space.
+    guard_file : str, optional
+        ``-guard``: the Neuromorphometrics atlas, which locates the grey
+        matter no fill may enter.
+    fill_reach, ventricle_reach : float, optional
+        ``-fill-reach`` and ``-ventricle-reach`` in mm.  ``None`` uses the
+        library defaults (:func:`cat_surf.vol_partition_defaults`).
+    vox : float, optional
+        ``-vox``: write the hemisphere maps on isotropic voxels of this size
+        in mm, cropped to the hemisphere (the surface tools work on 0.5).
+        ``None`` or 0: on the grid of the label map.
+    border : float, optional
+        ``-border``, with ``vox``: the margin in mm kept around the
+        hemisphere.
+    verbose : bool
+        ``-verbose``.
+
+    Returns
+    -------
+    dict
+        ``info`` of :func:`cat_surf.vol_partition`.
+    """
+    if lh_file is None and rh_file is None and parts_file is None:
+        raise ValueError("No output requested (lh_file, rh_file or "
+                         "parts_file).")
+    for value in (fill_reach, ventricle_reach):
+        if value is not None and not (np.isfinite(value) and value >= 0.0):
+            raise ValueError("fill_reach and ventricle_reach must be >= 0.")
+    vox = 0.0 if vox is None else float(vox)
+    if border is None:
+        border = _vol_partition_defaults()["border"]
+    border = float(border)
+    if not (np.isfinite(vox) and vox >= 0.0 and np.isfinite(border)
+            and border >= 0.0):
+        raise ValueError("vox and border must be >= 0.")
+
+    label, hdr = _nifti_read_float(label_file)
+    label = label[..., 0]
+    vx = hdr.voxelsize
+    iy = None
+    if iy_file is not None:
+        iy = _read_positions(iy_file, label.shape, label_file)
+
+    def on_label_grid(path):
+        a16, ahdr = _read_labels(path, np.uint16)
+        if iy is not None:
+            return _vol_partition_atlas_to_image(a16, iy, ahdr.world2vox)
+        if a16.shape != label.shape:
+            raise ValueError(f"{path} does not lie on the grid of the label "
+                             "map; give iy_file for an atlas in template "
+                             "space.")
+        return a16
+
+    roles = _vol_partition_roles_aseg(on_label_grid(atlas_file))
+    if guard_file is not None:
+        roles = _vol_partition_roles_nmm(on_label_grid(guard_file), roles)
+    iy = None
+
+    res = _vol_partition(label, roles, vx, fill_reach=fill_reach,
+                         ventricle_reach=ventricle_reach,
+                         lh=lh_file is not None, rh=rh_file is not None,
+                         parts=parts_file is not None, verbose=verbose)
+
+    for key, path in (("lh", lh_file), ("rh", rh_file)):
+        if path is None:
+            continue
+        if vox > 0.0:
+            out, lattice = _vol_partition_resample(res[key], vx, vox, border)
+            hdr.write_lattice(path, out, lattice, vox)
+        else:
+            hdr.write(path, res[key])
+    if parts_file is not None:
+        hdr.write(parts_file, res["parts"], datatype="uint8")
+    return res["info"]
+
+
 def surf_resample_multi(units, output_file, fwhm=0.0, areal=False):
     """Mirror of ``CAT_SurfResampleMulti``.
 
@@ -1472,4 +1761,6 @@ __all__ = [
     "vol_thickness_pbt",
     "vol_shoot",
     "vol_unified_seg",
+    "vol_las",
+    "vol_partition",
 ]

@@ -1758,6 +1758,1158 @@ def test_hull_and_normalized_area():
     check("and values that add up to it", abs(area.sum() / total - 1) < 1e-9)
 
 
+# ---------------------------------------------------------------------------
+# Local adaptive segmentation (CAT_Las.h) and the hemisphere partition
+# (CAT_Partition.h), on the phantoms of tests/test_las.c and
+# tests/test_partition.c.  The library is tested there; what is tested here is
+# the way into it: that every array, voxel size, matrix and option arrives
+# where it belongs.  So each function has a result that changes when two of
+# its arguments are exchanged, and every option is read back from the C
+# struct under the name of its keyword.
+# ---------------------------------------------------------------------------
+def _raises(call, *errors):
+    """True if call() raises one of the errors."""
+    try:
+        call()
+    except errors:
+        return True
+    except Exception as exc:
+        print(f"       raised {type(exc).__name__}: {exc}")
+        return False
+    return False
+
+
+def _las_phantom(bias=0.0, gm_gain=0.0, noise=0.0, seed=1):
+    """
+    The ball of tests/test_las.c, 72 x 72 x 60 voxels: white matter (400)
+    inside a radius of 14 voxels, grey matter (300) to 20, CSF (100) to 25,
+    every border one voxel wide.  A bias of +-bias along x, grey matter
+    brighter by gm_gain of the way to white matter in the upper half along x,
+    and Gaussian noise.  Returns the image and the label map.
+    """
+    shape = (72, 72, 60)
+    x, y, z = np.meshgrid(*(np.arange(n) for n in shape), indexing="ij")
+    r = np.sqrt((x - 36.0) ** 2 + (y - 36.0) ** 2 + (z - 30.0) ** 2)
+    label = np.zeros(shape)
+    for radius, top in ((25.0, 1.0), (20.0, 2.0), (14.0, 3.0)):
+        label = np.where(r < radius + 0.5,
+                         np.minimum(top, top - (r - (radius - 0.5))), label)
+    gm = 300.0 + np.where(x >= 36, gm_gain * 100.0, 0.0)
+    img = np.where(label >= 2.0, gm + (label - 2.0) * (400.0 - gm),
+                   np.where(label >= 1.0, 100.0 + (label - 1.0) * (gm - 100.0),
+                            label * 100.0))
+    img = img * (1.0 + bias * (x - 36.0) / 36.0)
+    if noise > 0.0:
+        rng = np.random.default_rng(seed)
+        img = img + np.where(label > 0.0, noise * rng.normal(size=shape), 0.0)
+    return np.maximum(img, 0.0).astype(np.float32), label.astype(np.float32)
+
+
+def _las_mean(out, label, tissue, side=-1):
+    """Mean of out over the voxels labelled tissue: in the lower (0) or the
+    upper (1) half along x, away from the plane between them, or all (-1)."""
+    x = np.arange(label.shape[0])[:, None, None]
+    hit = np.abs(label - tissue) <= 0.01
+    if side >= 0:
+        hit = hit & ((x >= 36) == bool(side)) & (np.abs(x - 36) >= 6)
+    return float(out[hit].mean())
+
+
+def _partition_phantom(vent=5.0, patch=False):
+    """
+    The phantom of tests/test_partition.c, 121 x 100 x 100 voxels: two
+    hemispheres, the left one at low x -- balls of white matter (radius 15)
+    in a shell of cortex (to 20), joined by a bar of white matter across the
+    midline, each with a ventricle of CSF (radius vent, of which the atlas
+    knows a radius of 2) and a thalamus of grey matter; below them a
+    cerebellum and a brainstem.  With patch the left hemisphere has a ball
+    of grey matter beside its ventricle that the atlas calls white matter and
+    the guard atlas cortex.  Returns the label map, the atlas in aseg
+    numbering and the guard atlas (100 / 101: cortex of the two sides).
+    """
+    shape = (121, 100, 100)
+    x, y, z = np.meshgrid(*(np.arange(n, dtype=np.float64) for n in shape),
+                          indexing="ij")
+
+    def dist(cx, cy, cz):
+        return np.sqrt((x - cx) ** 2 + (y - cy) ** 2 + (z - cz) ** 2)
+
+    label = np.ones(shape)
+    aseg = np.zeros(shape, np.uint16)
+    nmm = np.zeros(shape, np.uint16)
+    for side in (0, 1):
+        cx, vcx = (82.0, 78.0) if side else (38.0, 42.0)
+        r = dist(cx, 50.0, 58.0)
+        ball = np.where(r < 14.5, 3.0, np.where(r < 15.5, 3.0 - (r - 14.5),
+                        np.where(r < 19.5, 2.0, 2.0 - (r - 19.5))))
+        label = np.where(r < 20.5, ball, label)
+        aseg[r < 20.0] = 42 if side else 3
+        nmm[r < 20.0] = 100 + side
+        aseg[r < 15.0] = 41 if side else 2
+        nmm[r < 15.0] = 0
+        r = dist(vcx, 50.0, 62.0)
+        ramp = 1.0 + 2.0 * (r - (vent - 0.5))
+        label = np.where(r < vent - 0.5, 1.0,
+                         np.where((r < vent + 0.5) & (ramp < label), ramp, label))
+        aseg[r < 2.0] = 43 if side else 4
+        r = dist(cx, 50.0, 52.0)
+        label = np.where(r < 4.0, 2.0, label)
+        aseg[r < 4.0] = 49 if side else 10
+    bar = (x >= 50) & (x <= 70) & (y >= 44) & (y <= 56) & (z >= 52) & (z <= 64)
+    label = np.where(bar, 3.0, label)
+    aseg[bar] = np.where(x <= 60, 2, 41)[bar]
+    nmm[bar] = 0
+    r = dist(60.0, 50.0, 22.0)                      # cerebellum
+    label = np.where(r < 10.5, np.where(r < 6.0, 3.0,
+                     np.where(r < 9.5, 2.0, 2.0 - (r - 9.5))), label)
+    cerebellum = np.where(x < 60, np.where(r < 6.0, 7, 8),
+                          np.where(r < 6.0, 46, 47))
+    aseg[r < 10.0] = cerebellum[r < 10.0]
+    r = dist(60.0, 50.0, 36.0)                      # brainstem
+    label = np.where(r < 4.0, 3.0, label)
+    aseg[r < 4.0] = 16
+    if patch:
+        r = dist(42.0, 58.0, 62.0)
+        label = np.where(r < 3.0, 2.0, label)
+        aseg[r < 3.0] = 2
+        nmm[r < 3.0] = 100
+    return label.astype(np.float32), aseg, nmm
+
+
+_NIFTI_TYPES = {"u1": (2, 8), "i2": (4, 16), "f4": (16, 32), "u2": (512, 16)}
+
+
+def _write_nifti_nd(path, data, affine, qform=False):
+    """
+    Write an array of up to five dimensions as a single-file NIfTI-1 in its
+    own data type (numpy only).  The affine goes into the sform; with qform
+    it goes into the qform alone, which this writer can do for a diagonal
+    matrix whose x axis may be reversed.
+    """
+    import struct
+
+    data = np.asarray(data)
+    code, bits = _NIFTI_TYPES[data.dtype.str[1:]]
+    affine = np.asarray(affine, dtype=np.float64)
+    hdr = bytearray(348)
+    struct.pack_into("<i", hdr, 0, 348)
+    struct.pack_into("<8h", hdr, 40, data.ndim, *data.shape,
+                     *([1] * (7 - data.ndim)))
+    struct.pack_into("<hh", hdr, 70, code, bits)
+    vox = np.sqrt((affine[:3, :3] ** 2).sum(axis=0))
+    reversed_x = affine[0, 0] < 0.0
+    struct.pack_into("<8f", hdr, 76, -1.0 if (qform and reversed_x) else 1.0,
+                     *vox, 0.0, 0.0, 0.0, 0.0)
+    struct.pack_into("<f", hdr, 108, 352.0)                   # vox_offset
+    struct.pack_into("<f", hdr, 112, 1.0)                     # scl_slope
+    hdr[123] = 2                                              # mm
+    if qform:
+        # x reversed: a half turn about y, with the z axis flipped by qfac
+        struct.pack_into("<hh", hdr, 252, 1, 0)
+        struct.pack_into("<6f", hdr, 256, 0.0, 1.0 if reversed_x else 0.0, 0.0,
+                         *affine[:3, 3])
+    else:
+        struct.pack_into("<hh", hdr, 252, 0, 1)
+        for r in range(3):
+            struct.pack_into("<4f", hdr, 280 + 16 * r, *affine[r])
+    hdr[344:348] = b"n+1\0"
+    with open(path, "wb") as f:
+        f.write(bytes(hdr) + b"\0\0\0\0" +
+                data.astype(data.dtype.newbyteorder("<")).tobytes(order="F"))
+
+
+def _read_nifti(path):
+    """Voxels and header fields of a single-file NIfTI-1 (numpy only)."""
+    import gzip
+    import struct
+
+    with (gzip.open(path, "rb") if path.endswith(".gz") else open(path, "rb")) as f:
+        raw = f.read()
+    dim = struct.unpack_from("<8h", raw, 40)
+    code = struct.unpack_from("<h", raw, 70)[0]
+    dtype = {v[0]: "<" + k for k, v in _NIFTI_TYPES.items()}[code]
+    shape = dim[1:1 + dim[0]]
+    qform, sform = struct.unpack_from("<hh", raw, 252)
+    return {
+        "data": np.frombuffer(raw, dtype, int(np.prod(shape)),
+                              int(struct.unpack_from("<f", raw, 108)[0])
+                              ).reshape(shape, order="F"),
+        "datatype": code,
+        "pixdim": struct.unpack_from("<8f", raw, 76),
+        "scaling": struct.unpack_from("<ff", raw, 112),
+        "qform_code": qform,
+        "sform_code": sform,
+        "quatern": struct.unpack_from("<3f", raw, 256),
+        "qoffset": np.array(struct.unpack_from("<3f", raw, 268), np.float32),
+        "srow": np.array(struct.unpack_from("<12f", raw, 280),
+                         np.float32).reshape(3, 4),
+    }
+
+
+def _nearest_labels(atlas, atlas_affine, affine, shape):
+    """An atlas sampled at the voxel centres of another grid (nearest
+    neighbour, 0 outside): the reference for the atlas-to-image functions."""
+    ijk = np.stack(np.meshgrid(*(np.arange(n) for n in shape), indexing="ij"),
+                   axis=-1).astype(np.float64)
+    world = ijk @ np.asarray(affine)[:3, :3].T + np.asarray(affine)[:3, 3]
+    inv = np.linalg.inv(atlas_affine)
+    pos = np.floor(world @ inv[:3, :3].T + inv[:3, 3] + 0.5).astype(int)
+    inside = np.all((pos >= 0) & (pos < np.array(atlas.shape)), axis=-1)
+    pos = np.clip(pos, 0, np.array(atlas.shape) - 1)
+    out = np.where(inside, atlas[pos[..., 0], pos[..., 1], pos[..., 2]], 0)
+    return out.astype(atlas.dtype), world.astype(np.float32)
+
+
+def _binary_options(tool):
+    """
+    The options of a tool from its argument table in Progs/ -- name to
+    ParseArgv type -- and its static defaults, or None where the sources are
+    not beside this file (an installed package).
+    """
+    import re
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..",
+                        "Progs", tool + ".c")
+    if not os.path.exists(path):
+        return None
+    with open(path) as f:
+        src = f.read()
+    options = dict(re.findall(r'\{"-([a-z0-9-]+)",\s*ARGV_([A-Z]+)', src))
+    constants = {name: float(value) for name, value in
+               re.findall(r"^static double (\w+) = ([-+0-9.eE]+);", src, re.M)}
+    synopsis = re.search(r'synopsis\[\] = "([^"]*)"', src)
+    return options, constants, synopsis.group(1) if synopsis else ""
+
+
+def test_las_partition_defaults():
+    section("vol_las / vol_partition: defaults and options cannot drift")
+
+    import inspect
+
+    from cat_surf._vol import _las_struct, _partition_struct
+
+    las = cat_surf.vol_las_defaults()
+    check("vol_las_defaults() holds the values of CAT_LasOptionsInit()",
+          las == dict(peaks=[0.0, 0.0, 0.0], strength=1.0, fwhm_wm=8.0,
+                      fwhm_gm=12.0, fwhm_csf=0.0, res=2.0, pure=0.25,
+                      grad_wm=0.10, grad_gm=0.20, div_pct=85.0, support=100.0,
+                      subcortical=0, sub_max=0.75, grad_hom=0.05, lasstr=1.0),
+          str(las))
+    part = cat_surf.vol_partition_defaults()
+    check("vol_partition_defaults() holds the values of "
+          "CAT_PartitionOptionsInit()",
+          part == dict(atlas_margin=1.5, cortex_margin=2.0, side_open=1.5,
+                       side_dilate=2.5, side_close=1.0, exclude_margin=0.5,
+                       brainstem_reach=2.5, fill_reach=5.0, ventricle_reach=5.0,
+                       keepout_margin=1.0, mask_close=0.5, mask_open=1.5,
+                       mask_dilate=0.5, guard=True, border=3.0), str(part))
+
+    # no default is written into a signature: every option is None there and
+    # every default of the library has its keyword
+    for fn, defaults, elsewhere in (
+            (cat_surf.vol_las, las, {"lasstr": cat_surf.vol_las_simple}),
+            (cat_surf.vol_partition, part,
+             {"border": cat_surf.vol_partition_resample})):
+        params = inspect.signature(fn).parameters
+        missing = [k for k in defaults if k not in params and k not in elsewhere]
+        fixed = [k for k in defaults if k in params and params[k].default is not None]
+        check(f"every default is a keyword of {fn.__name__} that is None",
+              not missing and not fixed, f"missing {missing}, not None {fixed}")
+        for key, other in elsewhere.items():
+            check(f"... and {key} one of {other.__name__}",
+                  inspect.signature(other).parameters[key].default is None)
+    check("vol_las_simple leaves its peaks to the library too",
+          inspect.signature(cat_surf.vol_las_simple).parameters["peaks"].default
+          is None)
+
+    # every keyword arrives in the field of its name and in no other
+    lib = {k: v for k, v in las.items() if k != "lasstr"}
+    check("without keywords CAT_Las() gets its own defaults", _las_struct() == lib)
+    wrong = []
+    for i, key in enumerate(lib):
+        value = {"peaks": [90.0, 310.0, 395.0], "subcortical": 2,
+                 "strength": 0.5, "pure": 0.125, "sub_max": 0.5}.get(key, 0.5 + i)
+        if _las_struct(**{key: value}) != dict(lib, **{key: value}):
+            wrong.append(key)
+    check("every keyword of vol_las sets the field of its name, and only it",
+          not wrong, str(wrong))
+    lib = {k: v for k, v in part.items() if k != "border"}
+    check("without keywords CAT_Partition() gets its own defaults",
+          _partition_struct() == lib)
+    wrong = []
+    for i, key in enumerate(lib):
+        value = (not lib[key]) if key == "guard" else 0.25 + 0.5 * i
+        if _partition_struct(**{key: value}) != dict(lib, **{key: value}):
+            wrong.append(key)
+    check("every keyword of vol_partition sets the field of its name, and "
+          "only it", not wrong, str(wrong))
+
+    # the mirrors: one keyword per option of the binary, None by default
+    for tool, fn, positional in (
+            ("CAT_VolLas", cli.vol_las, ("t1_file", "label_file")),
+            ("CAT_VolPartition", cli.vol_partition, ("label_file", "atlas_file"))):
+        params = inspect.signature(fn).parameters
+        check(f"cli.{fn.__name__}: the positional arguments are {positional}",
+              tuple(params)[:len(positional)] == positional and
+              all(params[p].default is inspect.Parameter.empty for p in positional),
+              str(tuple(params)[:3]))
+        fixed = [k for k, p in params.items() if k not in positional and
+                 p.default not in (None, False)]
+        check(f"cli.{fn.__name__}: no default of its own", not fixed, str(fixed))
+        source = _binary_options(tool)
+        if source is None:
+            print(f"  skip Progs/{tool}.c is not here: its options are not "
+                  "compared")
+            continue
+        options, constants, synopsis = source
+        want = {name.replace("-", "_") + ("_file" if kind == "STRING" else "")
+                for name, kind in options.items()}
+        have = set(params) - set(positional)
+        check(f"cli.{fn.__name__} has the options of {tool}, files as *_file",
+              want == have, f"binary only {sorted(want - have)}, "
+              f"mirror only {sorted(have - want)}")
+        check(f"... and its positional arguments in the order of the synopsis",
+              [w.split(".")[0] for w in synopsis.replace("<", " ").replace(">", " ").split()
+               if w.split(".")[0] + "_file" in positional] ==
+              [p[:-len("_file")] for p in positional], synopsis)
+        if tool == "CAT_VolLas":
+            check("-lasstr has the default vol_las_defaults() reports",
+                  constants.get("lasstr") == las["lasstr"], str(constants))
+        else:
+            check("-border has the default vol_partition_defaults() reports, "
+                  "and -vox is off",
+                  constants.get("out_border") == part["border"] and
+                  constants.get("out_vox") == 0.0, str(constants))
+
+
+def test_vol_las():
+    section("vol_las: local levels from a label map")
+    vx = (1.5, 1.5, 1.5)
+    S = cat_surf.LAS_SAMPLES
+    check("LAS_SAMPLES are the values of CAT_Las.h",
+          S == {"csf": 1, "gm": 2, "wm": 3, "region": 16}, str(S))
+
+    # no noise, no local levels, the peaks given: the mapping alone
+    img, label = _las_phantom()
+    res = cat_surf.vol_las(img, label, vx, strength=0, peaks=(100, 300, 400))
+    las = res["las"]
+    check("only what was asked for is returned", sorted(res) == ["info", "las"],
+          str(sorted(res)))
+    check("strength 0 maps through the peaks alone: 3 x las is the label map",
+          las.shape == img.shape and las.dtype == np.float32 and
+          np.abs(3.0 * las - label).max() < 1e-4,
+          f"max error {np.abs(3.0 * las - label).max():.3g}")
+    check("the peaks are CSF, GM, WM, and those given are those in use",
+          res["info"]["peaks"] == [100.0, 300.0, 400.0], str(res["info"]["peaks"]))
+    check("peaks in another order are no T1 contrast",
+          _raises(lambda: cat_surf.vol_las(img, label, vx, strength=0,
+                                           peaks=(400, 300, 100)), RuntimeError))
+    check("the image comes first, the label map second",
+          _raises(lambda: cat_surf.vol_las(label, img, vx), RuntimeError, ValueError))
+    only = cat_surf.vol_las(img, label, vx, las=False)
+    check("las=False returns the estimate alone", sorted(only) == ["info"])
+
+    # a bias of +-10% along x
+    img, label = _las_phantom(bias=0.10, noise=3.0, seed=2)
+    before = (img.copy(), label.copy())
+    full = cat_surf.vol_las(img, label, vx, global_=True, fields=True, samples=True)
+    las, fields = full["las"], full["fields"]
+    check("the outputs asked for come with their shapes and types",
+          sorted(full) == ["fields", "global", "info", "las", "samples"] and
+          full["global"].shape == img.shape and full["global"].dtype == np.float32 and
+          fields.shape == img.shape + (3,) and fields.dtype == np.float32 and
+          full["samples"].shape == img.shape and full["samples"].dtype == np.uint8)
+    check("the inputs are not changed",
+          np.array_equal(img, before[0]) and np.array_equal(label, before[1]))
+    flat = cat_surf.vol_las(img, label, vx, strength=0)["las"]
+    lo, hi = _las_mean(flat, label, 3, 0), _las_mean(flat, label, 3, 1)
+    check("without local levels the bias is in the result", hi - lo > 0.05,
+          f"{lo:.3f} {hi:.3f}")
+    lo, hi = _las_mean(las, label, 3, 0), _las_mean(las, label, 3, 1)
+    check("white matter is 1 on both sides", abs(lo - 1) < 0.01 and abs(hi - 1) < 0.01,
+          f"{lo:.4f} {hi:.4f}")
+    lo, hi = _las_mean(las, label, 2, 0), _las_mean(las, label, 2, 1)
+    check("grey matter is 2/3 on both sides",
+          abs(lo - 2 / 3) < 0.015 and abs(hi - 2 / 3) < 0.015, f"{lo:.4f} {hi:.4f}")
+    levels = [_las_mean(fields[..., 0], label, 1), _las_mean(fields[..., 1], label, 2),
+              _las_mean(fields[..., 2], label, 3, 0), _las_mean(fields[..., 2], label, 3, 1)]
+    check("the fields are the levels of CSF, GM and WM in that order, and the "
+          "white matter level follows the bias",
+          abs(levels[0] - 100) < 5 and abs(levels[1] - 300) < 5 and
+          levels[2] < 395 and levels[3] > 405, str(np.round(levels, 1)))
+    wide_wm = cat_surf.vol_las(img, label, vx, fwhm_wm=300)["las"]
+    wide_gm = cat_surf.vol_las(img, label, vx, fwhm_gm=300)["las"]
+    check("fwhm_wm is the kernel of the white matter level: too wide, the "
+          "bias stays",
+          _las_mean(wide_wm, label, 3, 1) - _las_mean(wide_wm, label, 3, 0) > 0.05)
+    check("... and fwhm_gm is not",
+          abs(_las_mean(wide_gm, label, 3, 0) - 1) < 0.01 and
+          abs(_las_mean(wide_gm, label, 3, 1) - 1) < 0.01)
+    again = cat_surf.vol_las(np.ascontiguousarray(img, dtype=np.float64),
+                             np.ascontiguousarray(label), vx)["las"]
+    check("C-ordered float64 input gives the same bits", np.array_equal(again, las))
+    wide = np.zeros((144,) + img.shape[1:], np.float32)
+    wide[::2] = img
+    check("... and so does a strided view",
+          np.array_equal(cat_surf.vol_las(wide[::2], label, vx)["las"], las))
+
+    # the voxel sizes belong to the axes: turning the arrays with them gives
+    # the same levels, turning the arrays alone does not
+    sizes, turn, back = (1.0, 1.5, 2.0), (2, 0, 1), (1, 2, 0, 3)
+    ref = cat_surf.vol_las(img, label, sizes, fields=True)["fields"]
+    turned = [cat_surf.vol_las(img.transpose(turn), label.transpose(turn), v,
+                               fields=True)["fields"].transpose(back)
+              for v in (tuple(sizes[a] for a in turn), sizes)]
+    with_sizes, without = (float(np.abs(t - ref).max()) for t in turned)
+    check("voxelsize is one value per axis of the arrays",
+          with_sizes < 0.05 and without > 1.0, f"{with_sizes:.3g} {without:.3g}")
+
+    # grey matter 30% of the way to white matter in one half
+    img, label = _las_phantom(gm_gain=0.3, noise=3.0, seed=3)
+    res = cat_surf.vol_las(img, label, vx, global_=True, fields=True)
+    lo, hi = _las_mean(res["global"], label, 2, 0), _las_mean(res["global"], label, 2, 1)
+    check("global: the white matter level alone leaves a regional difference "
+          "of grey matter", hi - lo > 0.05, f"{lo:.3f} {hi:.3f}")
+    lo, hi = _las_mean(res["las"], label, 2, 0), _las_mean(res["las"], label, 2, 1)
+    check("las: the grey matter level removes it",
+          abs(lo - 2 / 3) < 0.015 and abs(hi - 2 / 3) < 0.015, f"{lo:.4f} {hi:.4f}")
+    lo = _las_mean(res["fields"][..., 1], label, 2, 0)
+    hi = _las_mean(res["fields"][..., 1], label, 2, 1)
+    check("the grey matter level follows the tissue",
+          abs(lo - 300) < 5 and abs(hi - 330) < 5, f"{lo:.1f} {hi:.1f}")
+    wide_gm = cat_surf.vol_las(img, label, vx, fwhm_gm=300)["las"]
+    wide_wm = cat_surf.vol_las(img, label, vx, fwhm_wm=300)["las"]
+    check("fwhm_gm is the kernel of the grey matter level: too wide, the "
+          "difference stays",
+          _las_mean(wide_gm, label, 2, 1) - _las_mean(wide_gm, label, 2, 0) > 0.05)
+    check("... and fwhm_wm is not",
+          abs(_las_mean(wide_wm, label, 2, 0) - 2 / 3) < 0.015 and
+          abs(_las_mean(wide_wm, label, 2, 1) - 2 / 3) < 0.015)
+
+    # the samples
+    img, label = _las_phantom(bias=0.05, gm_gain=0.2, noise=5.0, seed=4)
+
+    def count(samples):
+        return [int(((samples & 15) == S[t]).sum()) for t in ("csf", "gm", "wm")]
+
+    def spread(samples):
+        return max(float(np.abs(label[(samples & 15) == S[t]] - S[t]).max())
+                   for t in ("csf", "gm", "wm"))
+
+    base = cat_surf.vol_las(img, label, vx, samples=True)
+    n = count(base["samples"])
+    check("two runs give the same bits",
+          np.array_equal(base["las"], cat_surf.vol_las(img, label, vx)["las"]))
+    check("there are samples of every tissue, each with the label of its "
+          "tissue within pure",
+          min(n) > 1000 and spread(base["samples"]) <= 0.25 + 1e-6,
+          f"{n} {spread(base['samples']):.3f}")
+    narrow = cat_surf.vol_las(img, label, vx, pure=0.1, samples=True)["samples"]
+    check("pure narrows that window", spread(narrow) <= 0.1 + 1e-6,
+          f"{spread(narrow):.3f}")
+    few = count(cat_surf.vol_las(img, label, vx, grad_wm=0.02, samples=True)["samples"])
+    check("grad_wm limits the samples of white matter alone",
+          few[2] < 0.9 * n[2] and few[:2] == n[:2], f"{n} -> {few}")
+    few = count(cat_surf.vol_las(img, label, vx, grad_gm=0.04, samples=True)["samples"])
+    check("grad_gm those of grey matter and CSF",
+          few[0] < 0.9 * n[0] and few[1] < 0.9 * n[1] and few[2] == n[2],
+          f"{n} -> {few}")
+    few = count(cat_surf.vol_las(img, label, vx, div_pct=50, samples=True)["samples"])
+    check("div_pct is a percentile: at 50 about half of the samples are left",
+          all(0.3 * a < b < 0.7 * a for a, b in zip(n, few)), f"{n} -> {few}")
+
+    # deep grey matter: a block the label map takes for a GM/WM mixture
+    atlas = np.zeros(img.shape, np.uint8)
+    atlas[30:36, 30:42, 24:36] = 9                  # thalamus, left and right
+    atlas[36:42, 30:42, 24:36] = 10
+    block = atlas > 0
+    img, label = img.copy(), label.copy()
+    img[block] -= 40.0
+    label[block] = 2.6
+
+    def region(**keywords):
+        out = cat_surf.vol_las(img, label, vx, samples=True, **keywords)
+        return (out["samples"] & S["region"]) > 0, out
+
+    off, out0 = region(atlas=atlas)
+    check("subcortical 0 (the default) leaves deep grey matter alone",
+          not off.any() and out0["info"]["region_ml"] == 0.0)
+    by_atlas, out1 = region(atlas=atlas, subcortical=1)
+    check("subcortical 1 takes the structures of the atlas for grey matter",
+          by_atlas.sum() > 1000 and not (by_atlas & ~block).any() and
+          out1["info"]["region_ml"] > 0.0 and
+          out1["las"][block].mean() < out0["las"][block].mean() - 0.1,
+          f"{int(by_atlas.sum())} voxels, las {out0['las'][block].mean():.3f} "
+          f"-> {out1['las'][block].mean():.3f}")
+    homogeneous, _ = region(subcortical=2)
+    check("subcortical 2 finds them without an atlas", homogeneous.sum() > 500,
+          str(int(homogeneous.sum())))
+    check("sub_max and grad_hom limit what counts as such a region",
+          region(subcortical=2, sub_max=0.5)[0].sum() < 0.5 * homogeneous.sum() and
+          not region(subcortical=2, grad_hom=0.001)[0].any())
+
+    # errors
+    for name, call, errors in (
+            ("a label map on another grid",
+             lambda: cat_surf.vol_las(img, label[:-1], vx), (ValueError,)),
+            ("two voxel sizes",
+             lambda: cat_surf.vol_las(img, label, (1.5, 1.5)), (ValueError,)),
+            ("a voxel size that is not finite",
+             lambda: cat_surf.vol_las(img, label, (1.5, np.nan, 1.5)), (ValueError,)),
+            ("an infinite voxel size",
+             lambda: cat_surf.vol_las(img, label, (1.5, np.inf, 1.5)), (ValueError,)),
+            ("a voxel size of 0",
+             lambda: cat_surf.vol_las(img, label, (1.5, 0.0, 1.5)), (ValueError,)),
+            ("a complex image",
+             lambda: cat_surf.vol_las(img.astype(complex), label, vx), (TypeError,)),
+            ("a 2-D image",
+             lambda: cat_surf.vol_las(img[0], label[0], vx), (ValueError,)),
+            ("pure 0", lambda: cat_surf.vol_las(img, label, vx, pure=0), (ValueError,)),
+            ("strength 2",
+             lambda: cat_surf.vol_las(img, label, vx, strength=2), (ValueError,)),
+            ("an infinite kernel",
+             lambda: cat_surf.vol_las(img, label, vx, fwhm_wm=np.inf), (ValueError,)),
+            ("two peaks",
+             lambda: cat_surf.vol_las(img, label, vx, peaks=(100, 300)), (ValueError,)),
+            ("subcortical 3",
+             lambda: cat_surf.vol_las(img, label, vx, subcortical=3), (ValueError,)),
+            ("subcortical 1 without an atlas",
+             lambda: cat_surf.vol_las(img, label, vx, subcortical=1), (ValueError,)),
+            ("an atlas on another grid",
+             lambda: cat_surf.vol_las(img, label, vx, atlas=atlas[:-1]), (ValueError,)),
+            ("an atlas with labels above 255",
+             lambda: cat_surf.vol_las(img, label, vx, atlas=atlas + np.uint16(300)),
+             (ValueError,)),
+            ("a label map without white matter",
+             lambda: cat_surf.vol_las(img, np.minimum(label, 2), vx), (RuntimeError,))):
+        check(f"{name} raises {errors[0].__name__}", _raises(call, *errors))
+
+
+def test_vol_las_simple():
+    section("vol_las_simple: the simplified LAS of CAT12")
+
+    img, label = _las_phantom(bias=0.10, noise=3.0, seed=5)
+    rounded = np.floor(label + 0.5)
+    gm, wm, csf = rounded == 2, rounded == 3, rounded == 1
+    res = cat_surf.vol_las_simple(img, gm, wm, csf, fields=True)
+    las, fields = res["las"], res["fields"]
+    check("las and fields come with their shapes and types",
+          sorted(res) == ["fields", "las"] and las.shape == img.shape and
+          las.dtype == np.float32 and fields.shape == img.shape + (3,) and
+          fields.dtype == np.float32)
+    lo, hi = _las_mean(las, label, 3, 0), _las_mean(las, label, 3, 1)
+    check("white matter is 1 on both sides of a bias",
+          abs(lo - 1) < 0.02 and abs(hi - 1) < 0.02, f"{lo:.4f} {hi:.4f}")
+    lo, hi = _las_mean(las, label, 2, 0), _las_mean(las, label, 2, 1)
+    check("grey matter is 2/3 on both sides",
+          abs(lo - 2 / 3) < 0.03 and abs(hi - 2 / 3) < 0.03, f"{lo:.4f} {hi:.4f}")
+    levels = [_las_mean(fields[..., 0], label, 1), _las_mean(fields[..., 1], label, 2),
+              _las_mean(fields[..., 2], label, 3, 0), _las_mean(fields[..., 2], label, 3, 1)]
+    check("the fields are those of the darkest, the middle and the brightest "
+          "tissue, and the brightest follows the bias",
+          abs(levels[0] - 100) < 5 and abs(levels[1] - 300) < 5 and
+          levels[3] - levels[2] > 8, str(np.round(levels, 1)))
+
+    # a peak belongs to the class of its name: peaks are CSF, GM, WM, the
+    # classes GM, WM, CSF
+    def tissues(out):
+        return [_las_mean(out, label, t) for t in (1, 2, 3)]
+
+    ref = tissues(las)
+    double_wm = tissues(cat_surf.vol_las_simple(img, gm, wm, csf,
+                                                peaks=(0, 0, 800))["las"])
+    check("a white matter peak twice too high lowers white matter alone",
+          0.6 < double_wm[2] < 0.85 and abs(double_wm[1] - ref[1]) < 0.03 and
+          abs(double_wm[0] - ref[0]) < 0.03, str(np.round(double_wm, 3)))
+    double_csf = tissues(cat_surf.vol_las_simple(img, gm, wm, csf,
+                                                 peaks=(200, 0, 0))["las"])
+    check("a CSF peak twice too high halves CSF alone",
+          abs(double_csf[0] - 1 / 6) < 0.03 and abs(double_csf[1] - ref[1]) < 0.03 and
+          abs(double_csf[2] - ref[2]) < 0.03, str(np.round(double_csf, 3)))
+
+    default = cat_surf.vol_las_defaults()["lasstr"]
+    check("lasstr is the default of CAT_VolLas when left out",
+          np.array_equal(cat_surf.vol_las_simple(img, gm, wm, csf, lasstr=default)["las"],
+                         las))
+    check("... and smooths the fields below 1",
+          not np.array_equal(cat_surf.vol_las_simple(img, gm, wm, csf, lasstr=0)["las"],
+                             las))
+    as_bytes = [np.where(c, 255, 0).astype(np.uint8) for c in (gm, wm, csf)]
+    check("classes of 0..255 and boolean masks are the same",
+          np.array_equal(cat_surf.vol_las_simple(img, *as_bytes)["las"], las))
+    check("fields alone can be asked for",
+          sorted(cat_surf.vol_las_simple(img, gm, wm, csf, las=False, fields=True))
+          == ["fields"])
+
+    hole = img.copy()
+    hole[36, 36, 30] = np.nan
+    for name, call, error in (
+            ("an image with a NaN",
+             lambda: cat_surf.vol_las_simple(hole, gm, wm, csf), ValueError),
+            ("classes as probabilities",
+             lambda: cat_surf.vol_las_simple(img, gm.astype(np.float32), wm, csf),
+             TypeError),
+            ("classes beyond 255",
+             lambda: cat_surf.vol_las_simple(img, gm.astype(np.uint16) * 300, wm, csf),
+             ValueError),
+            ("a class on another grid",
+             lambda: cat_surf.vol_las_simple(img, gm[:-1], wm, csf), ValueError),
+            ("no output",
+             lambda: cat_surf.vol_las_simple(img, gm, wm, csf, las=False), ValueError),
+            ("two peaks",
+             lambda: cat_surf.vol_las_simple(img, gm, wm, csf, peaks=(1, 2)), ValueError),
+            ("a class without voxels",
+             lambda: cat_surf.vol_las_simple(img, gm, np.zeros_like(wm), csf),
+             RuntimeError)):
+        check(f"{name} raises {error.__name__}", _raises(call, error))
+
+
+def test_atlas_to_image():
+    section("vol_las_atlas_to_image / vol_partition_atlas_to_image")
+
+    # an atlas of 4 x 3 x 2 voxels of 2 mm with its first voxel at
+    # (-10, 0, 0) mm, and five voxels of an image: at the first and the last
+    # voxel of the atlas, between two, outside, and without a position
+    world2vox = np.array([[0.5, 0, 0, 5.0], [0, 0.5, 0, 0], [0, 0, 0.5, 0],
+                          [0, 0, 0, 1.0]])
+    iy = np.array([[-10, 0, 0], [-4, 4, 2], [-7.9, 2.1, 0.4], [-12, 0, 0],
+                   [np.nan, 0, 0]], np.float32).reshape(5, 1, 1, 3)
+    for fn, dtype, first, top in (
+            (cat_surf.vol_las_atlas_to_image, np.uint8, 1, 255),
+            (cat_surf.vol_partition_atlas_to_image, np.uint16, 1000, 65535)):
+        atlas = (first + np.arange(24)).astype(dtype).reshape((4, 3, 2), order="F")
+        out = fn(atlas, iy, world2vox)
+        want = [first, first + 23, int(atlas[1, 1, 0]), 0, 0]
+        check(f"{fn.__name__}: nearest voxel, 0 outside and without a position",
+              out.shape == (5, 1, 1) and out.dtype == dtype and
+              out.ravel().tolist() == want, f"{out.ravel().tolist()} for {want}")
+        check("... a vector image as nibabel reads it, (X, Y, Z, 1, 3), is the same",
+              np.array_equal(fn(atlas, iy[:, :, :, None, :], world2vox), out))
+        check("... and so is a C-ordered atlas of another integer type",
+              np.array_equal(fn(np.ascontiguousarray(atlas, dtype=np.int32), iy,
+                                world2vox), out))
+        for name, call, error in (
+                ("positions with two components",
+                 lambda: fn(atlas, iy[..., :2], world2vox), ValueError),
+                ("a 3 x 3 matrix", lambda: fn(atlas, iy, world2vox[:3, :3]), ValueError),
+                ("a matrix that is not finite",
+                 lambda: fn(atlas, iy, world2vox * np.nan), ValueError),
+                ("a 2-D atlas", lambda: fn(atlas[0], iy, world2vox), ValueError),
+                ("an atlas with a label that does not fit",
+                 lambda: fn(atlas.astype(np.int64) + top, iy, world2vox), ValueError),
+                ("an atlas with fractions",
+                 lambda: fn(atlas + 0.5, iy, world2vox), ValueError)):
+            check(f"... {name} raises {error.__name__}", _raises(call, error))
+
+
+def test_vol_partition():
+    section("vol_partition: the two hemisphere maps")
+    R, P = cat_surf.PARTITION_ROLES, cat_surf.PARTITION_PARTS
+    check("PARTITION_ROLES and PARTITION_PARTS are the values of CAT_Partition.h",
+          R == dict(labelled=1, left=2, right=4, cortex=8, fill=16, ventricle=32,
+                    keepout=64, exclude=128, brainstem=256, guard_cortex=512,
+                    guard_mtl=1024) and
+          P == dict(left=1, right=2, fill=4, ventricle=8, exclude=16, guard=32,
+                    mask=64), f"{R} {P}")
+
+    # the role tables
+    codes = np.array([0, 2, 42, 4, 49, 8, 16, 24], np.uint16).reshape((2, 2, 2), order="F")
+    roles = cat_surf.vol_partition_roles_aseg(codes)
+    L = R["labelled"]
+    check("aseg: sides, cortex, fills, cerebellum, brainstem, and a label "
+          "without a role",
+          roles.dtype == np.uint16 and roles.shape == codes.shape and
+          roles.ravel(order="F").tolist() ==
+          [0, L | R["left"], L | R["right"] | R["cortex"],
+           L | R["left"] | R["fill"] | R["ventricle"], L | R["right"] | R["fill"],
+           L | R["exclude"], L | R["brainstem"], L], str(roles.ravel(order="F")))
+    guard_codes = np.array([0, 31, 47, 100, 207, 0, 0, 0], np.uint16).reshape(
+        (2, 2, 2), order="F")
+    guard = cat_surf.vol_partition_roles_nmm(guard_codes)
+    check("Neuromorphometrics: medial temporal structures and cortical parcels",
+          guard.ravel(order="F").tolist() ==
+          [0, R["guard_mtl"], R["guard_mtl"], R["guard_cortex"], R["guard_cortex"],
+           0, 0, 0], str(guard.ravel(order="F")))
+    kept = roles.copy()
+    both = cat_surf.vol_partition_roles_nmm(guard_codes, roles)
+    check("the atlas comes first, the roles it adds to second, and they are "
+          "not changed",
+          np.array_equal(both, roles | guard) and np.array_equal(roles, kept))
+    check("an atlas and roles on different grids raise ValueError",
+          _raises(lambda: cat_surf.vol_partition_roles_nmm(guard_codes, roles[:1]),
+                  ValueError))
+
+    # the phantom
+    vx = (0.5, 0.5, 0.5)
+    label, aseg, nmm = _partition_phantom()
+    roles = cat_surf.vol_partition_roles_aseg(aseg)
+    res = cat_surf.vol_partition(label, roles, vx, parts=True)
+    lh, rh, parts, info = res["lh"], res["rh"], res["parts"], res["info"]
+    check("lh, rh and parts come with their shapes and types",
+          sorted(res) == ["info", "lh", "parts", "rh"] and
+          lh.shape == label.shape and lh.dtype == np.float32 and
+          rh.shape == label.shape and rh.dtype == np.float32 and
+          parts.shape == label.shape and parts.dtype == np.uint8)
+    check("a map lies between 1 and 3 and is the label map, CSF or white matter",
+          lh.min() >= 1 and lh.max() <= 3 and rh.min() >= 1 and rh.max() <= 3 and
+          not ((lh != label) & (lh != 1) & (lh != 3)).any())
+    check("white matter of a side is in its own map only",
+          lh[30, 50, 60] == 3 and rh[30, 50, 60] == 1 and rh[90, 50, 60] == 3 and
+          lh[90, 50, 60] == 1)
+    check("cortex is kept in its own map only",
+          lh[38, 67, 58] == 2 and rh[38, 67, 58] == 1 and rh[82, 67, 58] == 2 and
+          lh[82, 67, 58] == 1)
+    check("the ventricle is filled where the atlas has it and beyond, where "
+          "only the label map has it",
+          lh[42, 50, 62] == 3 and rh[78, 50, 62] == 3 and label[46, 50, 62] == 1 and
+          lh[46, 50, 62] == 3 and rh[74, 50, 62] == 3)
+    check("the thalamus is filled",
+          label[38, 50, 52] == 2 and lh[38, 50, 52] == 3 and rh[82, 50, 52] == 3)
+    check("cerebellum and brainstem are removed from both",
+          lh[57, 50, 22] == 1 and rh[57, 50, 22] == 1 and lh[63, 50, 15] == 1 and
+          rh[63, 50, 15] == 1 and lh[60, 50, 36] == 1 and rh[60, 50, 36] == 1)
+    check("info: the white matter of each map is a ball (Euler number 2), "
+          "both hold the same amount, and the fills are reported",
+          info["euler"] == [2, 2] and info["wm_ml"][0] > 1.0 and
+          abs(info["wm_ml"][0] - info["wm_ml"][1]) < 0.02 * info["wm_ml"][0] and
+          info["fill_ml"] > 0.1 and info["ventricle_ml"] > 0.1 and
+          info["fill_gm_ml"] > 0.05 and info["exclude_ml"] > 0.1, str(info))
+    check("parts: sides, fills, what was removed, and the mask",
+          parts[30, 50, 60] & P["left"] and not parts[30, 50, 60] & P["right"] and
+          parts[90, 50, 60] & P["right"] and parts[46, 50, 62] & P["ventricle"] and
+          parts[46, 50, 62] & P["fill"] and parts[38, 50, 52] & P["fill"] and
+          not parts[30, 50, 60] & P["ventricle"] and parts[57, 50, 22] & P["exclude"] and
+          not parts[30, 50, 60] & P["exclude"] and parts[30, 50, 60] & P["mask"] and
+          not parts[0, 0, 0] & P["mask"])
+    one = cat_surf.vol_partition(label, roles, vx, rh=False)
+    check("one hemisphere alone is the same map",
+          sorted(one) == ["info", "lh"] and np.array_equal(one["lh"], lh))
+    again = cat_surf.vol_partition(np.ascontiguousarray(label, dtype=np.float64),
+                                   np.ascontiguousarray(roles, dtype=np.int32),
+                                   vx, lh=False)["rh"]
+    check("C-ordered input of other types gives the same bits",
+          np.array_equal(again, rh))
+    check("the label map comes first, the roles second",
+          _raises(lambda: cat_surf.vol_partition(roles, label, vx),
+                  ValueError, TypeError))
+
+    # a ventricle of radius 8 where the atlas has one of radius 2: lengths
+    # are mm, and each reach is its own
+    label8, aseg8, _ = _partition_phantom(vent=8.0)
+    roles8 = cat_surf.vol_partition_roles_aseg(aseg8)
+    far = (49, 50, 62)              # CSF 7 voxels from the centre of the ventricle
+
+    def left(voxel, **keywords):
+        return cat_surf.vol_partition(label8, roles8, (voxel,) * 3, rh=False,
+                                      parts=True, **keywords)
+
+    res = left(0.5)
+    check("an enlarged ventricle is filled to its wall, and not into white matter",
+          label8[far] == 1 and res["lh"][far] == 3 and res["info"]["euler"][0] == 2 and
+          not res["parts"][30, 50, 50] & P["ventricle"])
+    short = left(1.0)
+    check("voxelsize counts the reach in mm: with voxels twice as large it "
+          "falls short", short["lh"][far] == 1 and short["info"]["euler"][0] != 2)
+    longer = left(1.0, ventricle_reach=10)
+    check("ventricle_reach is that reach",
+          longer["lh"][far] == 3 and longer["info"]["euler"][0] == 2 and
+          longer["info"]["ventricle_ml"] > 1.5 * short["info"]["ventricle_ml"],
+          str(longer["info"]))
+    other = left(1.0, fill_reach=10)
+    check("... and fill_reach is another: more is filled, but no more of "
+          "the ventricle",
+          other["info"]["ventricle_ml"] == short["info"]["ventricle_ml"] and
+          other["info"]["fill_ml"] > 1.1 * short["info"]["fill_ml"] and
+          other["info"]["euler"][0] != 2, str(other["info"]))
+
+    # grey matter the atlas takes for white matter: filled, unless the guard
+    # atlas locates it as cortex
+    label, aseg, nmm = _partition_phantom(patch=True)
+    plain = cat_surf.vol_partition_roles_aseg(aseg)
+    guarded = cat_surf.vol_partition_roles_nmm(nmm, plain)
+    c = (42, 58, 62)
+    res = cat_surf.vol_partition(label, plain, vx, rh=False)
+    check("without a guard atlas the fill takes the grey matter beside the ventricle",
+          label[c] == 2 and res["lh"][c] == 3 and res["info"]["guard_ml"] == 0.0)
+    res = cat_surf.vol_partition(label, guarded, vx, rh=False, parts=True)
+    check("the guard keeps it, and the ventricle beside it is still filled",
+          res["lh"][c] == 2 and res["parts"][c] & P["guard"] and
+          not res["parts"][c] & P["fill"] and res["info"]["guard_ml"] > 0.0 and
+          res["lh"][42, 50, 62] == 3)
+    check("guard=False switches it off",
+          cat_surf.vol_partition(label, guarded, vx, rh=False, guard=False)["lh"][c] == 3)
+
+    one_side = plain & ~np.uint16(R["right"])
+    for name, call, error in (
+            ("roles without a right hemisphere",
+             lambda: cat_surf.vol_partition(label, one_side, vx), ValueError),
+            ("roles on another grid",
+             lambda: cat_surf.vol_partition(label, plain[:-1], vx), ValueError),
+            ("roles with fractions",
+             lambda: cat_surf.vol_partition(label, plain + 0.5, vx), ValueError),
+            ("a voxel size that is not finite",
+             lambda: cat_surf.vol_partition(label, plain, (0.5, np.inf, 0.5)), ValueError),
+            ("a negative length",
+             lambda: cat_surf.vol_partition(label, plain, vx, fill_reach=-1), ValueError),
+            ("a length that is not finite",
+             lambda: cat_surf.vol_partition(label, plain, vx, mask_open=np.nan),
+             ValueError)):
+        check(f"{name} raises {error.__name__}", _raises(call, error))
+
+
+def test_vol_partition_resample():
+    section("vol_partition_resample: a hemisphere map on isotropic voxels")
+    vx = (0.5, 0.5, 0.5)
+    label, aseg, _ = _partition_phantom()
+    lh = cat_surf.vol_partition(label, cat_surf.vol_partition_roles_aseg(aseg), vx,
+                                rh=False)["lh"]
+
+    def source_voxels(lattice, shape):
+        """The voxel of the source at every voxel of the output."""
+        ijk = np.stack(np.meshgrid(*(np.arange(n) for n in shape), indexing="ij"),
+                       axis=-1)
+        return ijk @ lattice[:3, :3].T + lattice[:3, 3]
+
+    # the same voxel size: a crop of the source with 2 mm = 4 voxels around it
+    out, lattice = cat_surf.vol_partition_resample(lh, vx, 0.5, 2.0)
+    start = lattice[:3, 3]
+    check("the map is float32, the lattice a 4 x 4 matrix of steps and starts",
+          out.dtype == np.float32 and lattice.shape == (4, 4) and
+          lattice.dtype == np.float64 and
+          np.array_equal(lattice[:3, :3], np.diag(np.diag(lattice)[:3])) and
+          lattice[3].tolist() == [0, 0, 0, 1])
+    check("at the same voxel size: steps of one voxel from a voxel centre",
+          np.diag(lattice).tolist() == [1, 1, 1, 1] and
+          np.array_equal(start, np.floor(start)), str(lattice))
+    pos = source_voxels(lattice, out.shape).astype(int)
+    crop = lh[pos[..., 0], pos[..., 1], pos[..., 2]]
+    check("... and the map is the source at the voxels the lattice names",
+          np.abs(out - crop).max() < 1e-3, f"{np.abs(out - crop).max():.3g}")
+    content = np.argwhere(lh > 1)
+    check("the box keeps the content with its border",
+          (content.min(axis=0) >= start + 4).all() and
+          (content.max(axis=0) < start + np.array(out.shape) - 4).all())
+    out1, lattice1 = cat_surf.vol_partition_resample(lh, vx, 0.5, 1.0)
+    check("border is a length in mm: 1 mm less is 2 voxels less on every side",
+          np.array_equal(lattice1[:3, 3], start + 2) and
+          out1.shape == tuple(n - 4 for n in out.shape), f"{out1.shape} {lattice1[:3, 3]}")
+    default = cat_surf.vol_partition_defaults()["border"]
+    a, la = cat_surf.vol_partition_resample(lh, vx, 0.5)
+    b, lb = cat_surf.vol_partition_resample(lh, vx, 0.5, default)
+    check("border is the default of CAT_VolPartition when left out",
+          np.array_equal(a, b) and np.array_equal(la, lb) and a.shape != out.shape)
+
+    # voxels of a third: every third one lies on a voxel centre of the source
+    fine, lattice = cat_surf.vol_partition_resample(lh, vx, 0.5 / 3.0, 1.0)
+    pos = source_voxels(lattice, fine.shape)
+    shared = np.all(np.abs(pos - np.rint(pos)) < 1e-6, axis=-1)
+    at = np.rint(pos[shared]).astype(int)
+    check("vox is the size of the output voxels: a third gives steps of a third",
+          np.allclose(np.diag(lattice)[:3], 1 / 3) and shared.sum() > 1000,
+          f"{np.diag(lattice)} {int(shared.sum())}")
+    check("... the finer map holds the source where the lattices share a "
+          "voxel centre and stays within its range",
+          np.abs(fine[shared] - lh[at[:, 0], at[:, 1], at[:, 2]]).max() < 1e-3 and
+          fine.min() >= 1 and fine.max() <= 3)
+
+    # the voxel sizes belong to the axes
+    _, lattice = cat_surf.vol_partition_resample(lh[:, :, ::2], (0.5, 0.5, 1.0), 0.5, 2.0)
+    check("voxelsize is one value per axis: a step is vox / voxelsize",
+          np.diag(lattice).tolist() == [1, 1, 0.5, 1], str(np.diag(lattice)))
+    _, lattice = cat_surf.vol_partition_resample(lh[::2], (1.0, 0.5, 0.5), 0.25, 2.0)
+    check("... along x as well", np.diag(lattice).tolist() == [0.25, 0.5, 0.5, 1],
+          str(np.diag(lattice)))
+
+    for name, call in (
+            ("vox 0", lambda: cat_surf.vol_partition_resample(lh, vx, 0.0)),
+            ("a negative border",
+             lambda: cat_surf.vol_partition_resample(lh, vx, 0.5, -1.0)),
+            ("vox that is not finite",
+             lambda: cat_surf.vol_partition_resample(lh, vx, np.nan)),
+            ("voxelsize and vox exchanged",
+             lambda: cat_surf.vol_partition_resample(lh, 0.5, vx)),
+            ("a map with a NaN",
+             lambda: cat_surf.vol_partition_resample(np.where(lh > 2.5, np.nan, lh),
+                                                     vx, 0.5)),
+            ("a map without content",
+             lambda: cat_surf.vol_partition_resample(np.ones_like(lh), vx, 0.5)),
+            ("a single slice",
+             lambda: cat_surf.vol_partition_resample(lh[:, :, :1], vx, 0.5))):
+        check(f"{name} raises ValueError", _raises(call, ValueError, TypeError))
+
+
+def test_cli_vol_las():
+    section("cli.vol_las: the files CAT_VolLas writes")
+    img, label = _las_phantom(bias=0.10, gm_gain=0.2, noise=3.0, seed=2)
+    vx = (1.5, 1.5, 1.5)
+    affine = np.diag([1.5, 1.5, 1.5, 1.0])
+    affine[:3, 3] = (-50.0, -60.0, -40.0)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        def path(name):
+            return os.path.join(tmp, name)
+
+        t1, lab = path("t1.nii"), path("label.nii")
+        _write_nifti(t1, img, affine)
+        _write_nifti(lab, label, affine)
+
+        info = cli.vol_las(t1, lab, las_file=path("las.nii"),
+                           global_file=path("global.nii"),
+                           fields_file=path("fields.nii"),
+                           samples_file=path("samples.nii"))
+        ref = cat_surf.vol_las(img, label, vx, global_=True, fields=True, samples=True)
+        got = {k: _read_nifti(path(k + ".nii")) for k in ("las", "global", "fields",
+                                                          "samples")}
+        check("las, global, fields and samples are those of the array API",
+              all(np.array_equal(got[k]["data"], ref[k]) for k in got))
+        check("float32, three volumes of fields, uint8 samples, unscaled",
+              [got[k]["datatype"] for k in ("las", "global", "fields", "samples")]
+              == [16, 16, 16, 2] and got["fields"]["data"].shape == img.shape + (3,) and
+              all(g["scaling"] == (1.0, 0.0) for g in got.values()))
+        check("the header is that of the image",
+              all(np.array_equal(g["srow"], affine[:3].astype(np.float32)) and
+                  (g["qform_code"], g["sform_code"]) == (0, 1) and
+                  g["pixdim"][1:4] == (1.5, 1.5, 1.5) for g in got.values()))
+        check("it returns the estimate of the array API", info == ref["info"])
+
+        cli.vol_las(t1, lab, las_file=path("opt.nii"), strength=0.5, fwhm_wm=10,
+                    fwhm_gm=9, pure=0.2, peaks=(100, 300, 400))
+        check("the options reach the library",
+              np.array_equal(_read_nifti(path("opt.nii"))["data"],
+                             cat_surf.vol_las(img, label, vx, strength=0.5, fwhm_wm=10,
+                                              fwhm_gm=9, pure=0.2,
+                                              peaks=(100, 300, 400))["las"]))
+        check("the image comes first, the label map second",
+              _raises(lambda: cli.vol_las(lab, t1, las_file=path("x.nii")),
+                      RuntimeError, ValueError) and not os.path.exists(path("x.nii")))
+        cli.vol_las(t1, lab, las_file=path("las.nii.gz"))
+        check("a .nii.gz output is compressed",
+              np.array_equal(_read_nifti(path("las.nii.gz"))["data"], ref["las"]))
+
+        # an atlas in template space, on a grid of its own, and the identity
+        # as the inverse deformation: no voxel centre of the image lies on a
+        # voxel border of the atlas
+        atlas = np.zeros((40, 44, 36), np.uint8)
+        atlas[13:20, 18:26, 14:22] = 9
+        atlas[20:27, 18:26, 14:22] = 10
+        atlas_affine = np.diag([2.5, 2.5, 2.5, 1.0])
+        atlas_affine[:3, 3] = (-46.0, -55.0, -42.0)
+        on_grid, world = _nearest_labels(atlas, atlas_affine, affine, img.shape)
+        deep = on_grid > 0
+        img2, label2 = img.copy(), label.copy()
+        img2[deep] -= 40.0
+        label2[deep] = 2.6
+        _write_nifti(path("t1b.nii"), img2, affine)
+        _write_nifti(path("labelb.nii"), label2, affine)
+        _write_nifti_nd(path("atlas.nii"), atlas, atlas_affine)
+        _write_nifti_nd(path("iy.nii"), world[:, :, :, None, :], affine)
+        cli.vol_las(path("t1b.nii"), path("labelb.nii"), las_file=path("sub.nii"),
+                    samples_file=path("subs.nii"), subcortical=1,
+                    atlas_file=path("atlas.nii"), iy_file=path("iy.nii"))
+        ref1 = cat_surf.vol_las(img2, label2, vx, atlas=on_grid, subcortical=1,
+                                samples=True)
+        marked = (_read_nifti(path("subs.nii"))["data"] & cat_surf.LAS_SAMPLES["region"]) > 0
+        check("atlas_file and iy_file put the atlas on the image: the result "
+              "is that of the array API with the atlas sampled in numpy",
+              deep.sum() > 2000 and
+              np.array_equal(_read_nifti(path("sub.nii"))["data"], ref1["las"]) and
+              marked.sum() > 1000 and not (marked & ~deep).any(),
+              f"{int(deep.sum())} voxels of the atlas, {int(marked.sum())} marked")
+
+        # the simplified LAS: classes from the rounded label map, or a file
+        rounded = np.floor(label + 0.5)
+        gm, wm, csf = rounded == 2, rounded == 3, rounded == 1
+        none = cli.vol_las(t1, lab, las_file=path("simple.nii"),
+                           fields_file=path("simplef.nii"), simple=True)
+        ref = cat_surf.vol_las_simple(img, gm, wm, csf, fields=True)
+        check("simple writes las and fields of vol_las_simple for the classes "
+              "of the rounded label map, and returns None",
+              none is None and
+              np.array_equal(_read_nifti(path("simple.nii"))["data"], ref["las"]) and
+              np.array_equal(_read_nifti(path("simplef.nii"))["data"], ref["fields"]))
+        # GM, WM and CSF as the first three volumes; a class is above 128 of 255
+        prob = np.stack([gm, wm, csf, rounded == 0], axis=-1)
+        other = prob.copy()
+        other[..., 0] &= label < 2.2            # a narrower grey matter class
+        _write_nifti_nd(path("prob.nii"), (other * 230).astype(np.uint8), affine)
+        _write_nifti_nd(path("prob01.nii"), (other * 0.9).astype(np.float32), affine)
+        ref = cat_surf.vol_las_simple(img, other[..., 0], other[..., 1], other[..., 2],
+                                      peaks=(0, 0, 800), lasstr=0.5)["las"]
+        for name in ("prob.nii", "prob01.nii"):
+            cli.vol_las(t1, lab, las_file=path("p.nii"), simple=True,
+                        prob_file=path(name), peaks=(0, 0, 800), lasstr=0.5)
+            check(f"prob_file gives the classes GM, WM, CSF "
+                  f"({'0..255' if name == 'prob.nii' else '0..1'}), with peaks "
+                  "and lasstr",
+                  np.array_equal(_read_nifti(path("p.nii"))["data"], ref))
+
+        for name, call, errors in (
+                ("no output", lambda: cli.vol_las(t1, lab), (ValueError,)),
+                ("prob_file without simple",
+                 lambda: cli.vol_las(t1, lab, las_file=path("x.nii"),
+                                     prob_file=path("prob.nii")), (ValueError,)),
+                ("simple with global_file",
+                 lambda: cli.vol_las(t1, lab, global_file=path("x.nii"), simple=True),
+                 (ValueError,)),
+                ("subcortical 1 without an atlas",
+                 lambda: cli.vol_las(t1, lab, las_file=path("x.nii"), subcortical=1),
+                 (ValueError,)),
+                ("atlas_file without iy_file",
+                 lambda: cli.vol_las(t1, lab, las_file=path("x.nii"),
+                                     atlas_file=path("atlas.nii")), (ValueError,)),
+                ("an option out of range",
+                 lambda: cli.vol_las(t1, lab, las_file=path("x.nii"), pure=0),
+                 (ValueError,)),
+                ("a label map on another grid",
+                 lambda: cli.vol_las(t1, path("atlas.nii"), las_file=path("x.nii")),
+                 (ValueError,)),
+                ("a missing image",
+                 lambda: cli.vol_las(path("none.nii"), lab, las_file=path("x.nii")),
+                 (OSError,)),
+                ("an output in a missing directory",
+                 lambda: cli.vol_las(t1, lab, las_file=path("none/x.nii")),
+                 (OSError,))):
+            check(f"{name} raises {errors[0].__name__}",
+                  _raises(call, *errors) and not os.path.exists(path("x.nii")))
+
+
+def test_cli_vol_partition():
+    section("cli.vol_partition: the files CAT_VolPartition writes")
+    label, aseg, nmm = _partition_phantom(patch=True)
+    vx = (0.5, 0.5, 0.5)
+    # x reversed, as most images are stored
+    affine = np.array([[-0.5, 0, 0, 30.0], [0, 0.5, 0, -25.0], [0, 0, 0.5, -20.0],
+                       [0, 0, 0, 1.0]])
+    affine32 = affine.astype(np.float32)
+    roles = cat_surf.vol_partition_roles_nmm(nmm, cat_surf.vol_partition_roles_aseg(aseg))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        def path(name):
+            return os.path.join(tmp, name)
+
+        lab, atl, grd = path("label.nii"), path("aseg.nii"), path("nmm.nii")
+        _write_nifti(lab, label, affine)
+        _write_nifti_nd(atl, aseg, affine)
+        _write_nifti_nd(grd, nmm, affine)
+
+        info = cli.vol_partition(lab, atl, lh_file=path("lh.nii"), rh_file=path("rh.nii"),
+                                 parts_file=path("parts.nii"), guard_file=grd)
+        ref = cat_surf.vol_partition(label, roles, vx, parts=True)
+        got = {k: _read_nifti(path(k + ".nii")) for k in ("lh", "rh", "parts")}
+        check("lh, rh and parts are those of the array API, with the guard atlas",
+              all(np.array_equal(got[k]["data"], ref[k]) for k in got) and
+              ref["info"]["guard_ml"] > 0.0)
+        check("float32 maps, uint8 parts, unscaled, with the header of the label map",
+              [got[k]["datatype"] for k in ("lh", "rh", "parts")] == [16, 16, 2] and
+              all(g["scaling"] == (1.0, 0.0) and np.array_equal(g["srow"], affine32[:3])
+                  and (g["qform_code"], g["sform_code"]) == (0, 1) and
+                  g["pixdim"][1:4] == (0.5, 0.5, 0.5) for g in got.values()))
+        check("it returns the estimate of the array API", info == ref["info"])
+
+        cli.vol_partition(lab, atl, lh_file=path("reach.nii"), fill_reach=1,
+                          ventricle_reach=0)
+        want = cat_surf.vol_partition(label, cat_surf.vol_partition_roles_aseg(aseg), vx,
+                                      rh=False, fill_reach=1, ventricle_reach=0)["lh"]
+        check("fill_reach and ventricle_reach reach the library, and without "
+              "guard_file there is no guard",
+              np.array_equal(_read_nifti(path("reach.nii"))["data"], want) and
+              not np.array_equal(want, ref["lh"]))
+        check("the label map comes first, the atlas second",
+              _raises(lambda: cli.vol_partition(atl, lab, lh_file=path("x.nii")),
+                      ValueError, RuntimeError) and not os.path.exists(path("x.nii")))
+
+        # atlases in template space: voxels of 1 mm on a grid of their own,
+        # the identity as the inverse deformation.  No voxel centre of the
+        # label map lies on a voxel border of the atlases.
+        tpl_affine = np.diag([1.0, 1.0, 1.0, 1.0])
+        tpl_affine[:3, 3] = (-35.25, -30.25, -25.25)
+        tpl_shape = (70, 60, 62)
+        tpl_aseg = _nearest_labels(aseg, affine, tpl_affine, tpl_shape)[0]
+        tpl_nmm = _nearest_labels(nmm, affine, tpl_affine, tpl_shape)[0]
+        on_grid, world = _nearest_labels(tpl_aseg, tpl_affine, affine, label.shape)
+        guard_on_grid = _nearest_labels(tpl_nmm, tpl_affine, affine, label.shape)[0]
+        _write_nifti_nd(path("tpl_aseg.nii"), tpl_aseg, tpl_affine)
+        _write_nifti_nd(path("tpl_nmm.nii"), tpl_nmm, tpl_affine)
+        _write_nifti_nd(path("iy.nii"), world[:, :, :, None, :], affine)
+        cli.vol_partition(lab, path("tpl_aseg.nii"), lh_file=path("tlh.nii"),
+                          rh_file=path("trh.nii"), iy_file=path("iy.nii"),
+                          guard_file=path("tpl_nmm.nii"))
+        tpl_roles = cat_surf.vol_partition_roles_nmm(
+            guard_on_grid, cat_surf.vol_partition_roles_aseg(on_grid))
+        want = cat_surf.vol_partition(label, tpl_roles, vx)
+        check("iy_file puts both atlases on the label map: the maps are those "
+              "of the array API with the atlases sampled in numpy",
+              np.array_equal(_read_nifti(path("tlh.nii"))["data"], want["lh"]) and
+              np.array_equal(_read_nifti(path("trh.nii"))["data"], want["rh"]) and
+              want["lh"][30, 50, 60] == 3 and want["rh"][90, 50, 60] == 3 and
+              want["lh"][90, 50, 60] == 1)
+
+        # vox: the maps on isotropic voxels, cropped, parts on the native grid
+        cli.vol_partition(lab, atl, lh_file=path("lh03.nii"), rh_file=path("rh03.nii"),
+                          parts_file=path("parts03.nii"), guard_file=grd, vox=0.3,
+                          border=1.5)
+        for side in ("lh", "rh"):
+            out, lattice = cat_surf.vol_partition_resample(ref[side], vx, 0.3, 1.5)
+            got = _read_nifti(path(side + "03.nii"))
+            matrix = (affine32.astype(np.float64) @
+                      lattice.astype(np.float32).astype(np.float64)).astype(np.float32)
+            check(f"vox: {side} is vol_partition_resample of the native map",
+                  np.array_equal(got["data"], out) and got["datatype"] == 16)
+            check("... its sform is the affine of the label map times the "
+                  "lattice, its voxel size vox",
+                  np.array_equal(got["srow"], matrix[:3]) and
+                  got["pixdim"][1:4] == (np.float32(0.3),) * 3 and
+                  (got["qform_code"], got["sform_code"]) == (0, 1),
+                  f"{np.abs(got['srow'] - matrix[:3]).max():.3g} {got['pixdim'][:4]}")
+        got = _read_nifti(path("parts03.nii"))
+        check("... and parts stays on the grid of the label map",
+              np.array_equal(got["data"], ref["parts"]) and
+              np.array_equal(got["srow"], affine32[:3]))
+        cli.vol_partition(lab, atl, lh_file=path("lh05.nii"), guard_file=grd, vox=0.5)
+        check("border is the default of CAT_VolPartition when left out",
+              np.array_equal(_read_nifti(path("lh05.nii"))["data"],
+                             cat_surf.vol_partition_resample(ref["lh"], vx, 0.5)[0]))
+
+        # an image with a qform only keeps one: same quaternion, moved offset
+        _write_nifti_nd(path("labelq.nii"), label, affine, qform=True)
+        cli.vol_partition(path("labelq.nii"), atl, lh_file=path("lhq.nii"),
+                          guard_file=grd, vox=0.3, border=1.5)
+        out, lattice = cat_surf.vol_partition_resample(ref["lh"], vx, 0.3, 1.5)
+        got = _read_nifti(path("lhq.nii"))
+        offset = (affine @ lattice)[:3, 3]
+        check("vox with a qform: the same map, the qform moved to the lattice",
+              np.array_equal(got["data"], out) and
+              (got["qform_code"], got["sform_code"]) == (1, 0) and
+              got["pixdim"][0] == -1.0 and
+              np.allclose(got["quatern"], (0, 1, 0), atol=1e-6) and
+              np.allclose(got["qoffset"], offset, atol=1e-4) and
+              np.allclose(got["pixdim"][1:4], 0.3, atol=1e-6),
+              f"{got['quatern']} {got['qoffset']} for {offset}")
+
+        for name, call, errors in (
+                ("no output", lambda: cli.vol_partition(lab, atl), (ValueError,)),
+                ("an atlas on another grid without iy_file",
+                 lambda: cli.vol_partition(lab, path("tpl_aseg.nii"),
+                                           lh_file=path("x.nii")), (ValueError,)),
+                ("an atlas without hemispheres",
+                 lambda: cli.vol_partition(lab, grd, lh_file=path("x.nii")),
+                 (ValueError,)),
+                ("a negative reach",
+                 lambda: cli.vol_partition(lab, atl, lh_file=path("x.nii"),
+                                           fill_reach=-1), (ValueError,)),
+                ("a negative vox",
+                 lambda: cli.vol_partition(lab, atl, lh_file=path("x.nii"), vox=-1),
+                 (ValueError,)),
+                ("a missing atlas",
+                 lambda: cli.vol_partition(lab, path("none.nii"), lh_file=path("x.nii")),
+                 (OSError,)),
+                ("an output in a missing directory",
+                 lambda: cli.vol_partition(lab, atl, lh_file=path("none/x.nii")),
+                 (OSError,))):
+            check(f"{name} raises {errors[0].__name__}",
+                  _raises(call, *errors) and not os.path.exists(path("x.nii")))
+
+
 def main():
     print(f"cat_surf {cat_surf.__version__} — binding smoke test")
     for test in (test_api_surface, test_sheetness, test_oriented_filters,
@@ -1775,7 +2927,11 @@ def main():
                  test_bbreg_contrast_direction,
                  test_resample_annot_formats, test_sanlm_repeatable, test_ornlm,
                  test_amap_rejects_bad_labels, test_missing_files_raise,
-                 test_hull_and_normalized_area):
+                 test_hull_and_normalized_area,
+                 test_las_partition_defaults, test_vol_las, test_vol_las_simple,
+                 test_atlas_to_image, test_vol_partition,
+                 test_vol_partition_resample, test_cli_vol_las,
+                 test_cli_vol_partition):
         try:
             test()
         except Exception:  # pragma: no cover

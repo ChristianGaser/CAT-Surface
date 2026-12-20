@@ -8,11 +8,14 @@ information (e.g. marching cubes, vol2surf) accept a file path
 and read the volume at the C level.
 """
 
+import os
+
 import numpy as np
 cimport numpy as cnp
 from libc.stdlib cimport malloc, free
-from libc.string cimport memcpy
+from libc.string cimport memcpy, memset
 from libc.float cimport FLT_MAX
+from libc.math cimport fabs
 
 from cat_surf._bic_types cimport (
     polygons_struct, object_struct, Object_types, POLYGONS,
@@ -20,7 +23,8 @@ from cat_surf._bic_types cimport (
 )
 from cat_surf._nifti_types cimport (
     nifti_image, nifti_image_read, nifti_image_free,
-    NIFTI_TYPE_FLOAT32, DT_FLOAT32,
+    NIFTI_TYPE_FLOAT32, DT_FLOAT32, DT_UINT8,
+    mat44, nifti_copy_nim_info, nifti_mat44_inverse, nifti_mat44_to_quatern,
 )
 from cat_surf._convert cimport PolygonsMesh, _wrap_object
 from cat_surf._convert import polygons_to_arrays
@@ -2594,3 +2598,1304 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
     }
     C.CAT_UnifiedSegResultFree(&res)
     return out
+
+
+# ===================================================================
+# Input checks shared by the LAS and partition wrappers
+#
+# libCAT trusts its callers: a shape that does not match reads past the
+# end of an array, a voxel size or a length that is not finite is turned
+# into a voxel count by an undefined conversion, and CAT_Las.c and
+# CAT_Partition.c allocate with SAFE_MALLOC, which ends the process.
+# What can be checked is therefore checked here, before the call.
+# ===================================================================
+_INT_MAX = 2147483647
+
+
+def _real_volume(arr, name):
+    """A 3-D array of real numbers as float32 in Fortran order."""
+    a = np.asarray(arr)
+    if a.dtype.kind not in "biuf":
+        raise TypeError(f"{name} must hold real numbers, not {a.dtype}")
+    if a.ndim != 3:
+        raise ValueError(f"{name} must be a 3-D array, not {a.ndim}-D")
+    if a.size == 0:
+        raise ValueError(f"{name} is empty")
+    if max(a.shape) > _INT_MAX:
+        raise ValueError(f"{name} is too large")
+    return np.asfortranarray(a, dtype=np.float32)
+
+
+def _label_volume(arr, name, dtype, shape=None, grid="the image"):
+    """A 3-D array of integer labels that fit ``dtype``, in Fortran order."""
+    a = np.asarray(arr)
+    limit = int(np.iinfo(dtype).max)
+    if a.ndim != 3:
+        raise ValueError(f"{name} must be a 3-D array, not {a.ndim}-D")
+    if a.size == 0:
+        raise ValueError(f"{name} is empty")
+    if max(a.shape) > _INT_MAX:
+        raise ValueError(f"{name} is too large")
+    if shape is not None and tuple(a.shape) != tuple(shape):
+        raise ValueError(f"{name} must be on the grid of {grid}: "
+                         f"{tuple(a.shape)} against {tuple(shape)}")
+    if a.dtype.kind == "b":
+        a = a.astype(dtype)
+    elif a.dtype.kind == "f":
+        if not np.isfinite(a).all() or (a != np.rint(a)).any():
+            raise ValueError(f"{name} must hold integers, not fractions or "
+                             "non-finite values")
+    elif a.dtype.kind not in "iu":
+        raise TypeError(f"{name} must hold integers, not {a.dtype}")
+    if a.min() < 0 or a.max() > limit:
+        raise ValueError(f"{name} must hold values from 0 to {limit}")
+    return np.asfortranarray(a, dtype=dtype)
+
+
+def _voxel_size(voxelsize):
+    """Three finite voxel sizes > 0 as floats."""
+    try:
+        v = [float(x) for x in voxelsize]
+    except (TypeError, ValueError):
+        raise ValueError("voxelsize must hold three numbers (mm)") from None
+    if len(v) != 3 or not all(np.isfinite(x) and x > 0.0 for x in v):
+        raise ValueError("voxelsize must hold three finite values > 0 (mm), "
+                         f"not {tuple(v)}")
+    return v
+
+
+def _finite(name, value):
+    """A keyword value as a finite float."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a number") from None
+    if not np.isfinite(v):
+        raise ValueError(f"{name} must be a finite number, not {v}")
+    return v
+
+
+def _steps_fit(name, mm, vx):
+    """Refuse a length whose count of voxels would overflow an int in C."""
+    if mm / min(vx) > 1e9:
+        raise ValueError(f"{name} of {mm:g} mm is too large for voxels of "
+                         f"{min(vx):g} mm")
+
+
+def _positions(iy, name="iy"):
+    """Positions per voxel as float32 (X, Y, Z, 3) in Fortran order."""
+    y = np.asarray(iy)
+    if y.dtype.kind not in "iuf":
+        raise TypeError(f"{name} must hold real numbers, not {y.dtype}")
+    if y.ndim == 5 and y.shape[3] == 1:
+        y = y[:, :, :, 0, :]        # as a NIfTI vector image stores it
+    if y.ndim != 4 or y.shape[3] != 3:
+        raise ValueError(f"{name} must be (X, Y, Z, 3): three positions per "
+                         f"voxel, not {tuple(y.shape)}")
+    if y.size == 0:
+        raise ValueError(f"{name} is empty")
+    return np.asfortranarray(y, dtype=np.float32)
+
+
+def _matrix44(mat, name):
+    """A finite 4x4 matrix as 16 floats, row by row."""
+    m = np.asarray(mat, dtype=np.float64)
+    if m.shape != (4, 4):
+        raise ValueError(f"{name} must be a 4x4 matrix, not {tuple(m.shape)}")
+    if not np.isfinite(m).all():
+        raise ValueError(f"{name} holds non-finite values")
+    return m.reshape(-1)
+
+
+# ===================================================================
+# Local adaptive segmentation  (mirrors CAT_VolLas)
+# ===================================================================
+
+# The one default of CAT_VolLas that is not in the library: LASstr of the
+# simplified LAS is a plain argument of CAT_LasSimple(), and its default is
+# set in Progs/CAT_VolLas.c ("static double lasstr").  The smoke test compares
+# the two.
+_LAS_SIMPLE_LASSTR = 1.0
+
+#: Values of the sample map of :func:`vol_las`; ``region`` is added to ``gm``.
+LAS_SAMPLES = {
+    "csf": int(C.CAT_LAS_SAMPLE_CSF),
+    "gm": int(C.CAT_LAS_SAMPLE_GM),
+    "wm": int(C.CAT_LAS_SAMPLE_WM),
+    "region": int(C.CAT_LAS_SAMPLE_REGION),
+}
+
+cdef dict _las_struct_read(const C.CAT_LasOptions *o):
+    """The fields of the options of CAT_Las() under the names of the keywords."""
+    return {
+        "peaks": [o.peaks[0], o.peaks[1], o.peaks[2]],
+        "strength": o.strength,
+        "fwhm_wm": o.fwhm_wm,
+        "fwhm_gm": o.fwhm_gm,
+        "fwhm_csf": o.fwhm_csf,
+        "res": o.res,
+        "pure": o.pure,
+        "grad_wm": o.grad_wm,
+        "grad_gm": o.grad_gm,
+        "div_pct": o.div_pct,
+        "support": o.support,
+        "subcortical": o.subcortical,
+        "sub_max": o.sub_max,
+        "grad_hom": o.grad_hom,
+    }
+
+
+cdef void _las_struct_fill(C.CAT_LasOptions *opt, dict o):
+    """The options of :func:`_las_options` as CAT_Las() takes them."""
+    cdef int k
+    C.CAT_LasOptionsInit(opt)
+    for k in range(3):
+        opt.peaks[k] = o["peaks"][k]
+    opt.strength = o["strength"]
+    opt.fwhm_wm = o["fwhm_wm"]
+    opt.fwhm_gm = o["fwhm_gm"]
+    opt.fwhm_csf = o["fwhm_csf"]
+    opt.res = o["res"]
+    opt.pure = o["pure"]
+    opt.grad_wm = o["grad_wm"]
+    opt.grad_gm = o["grad_gm"]
+    opt.div_pct = o["div_pct"]
+    opt.support = o["support"]
+    opt.subcortical = o["subcortical"]
+    opt.sub_max = o["sub_max"]
+    opt.grad_hom = o["grad_hom"]
+
+
+def vol_las_defaults():
+    """
+    The defaults of :func:`vol_las` and :func:`vol_las_simple`.
+
+    Returns
+    -------
+    dict
+        One entry per keyword that :func:`vol_las` leaves to
+        ``CAT_LasOptionsInit()`` when it is None, and ``lasstr``, the default
+        of ``CAT_VolLas -lasstr`` that :func:`vol_las_simple` uses.
+    """
+    cdef C.CAT_LasOptions o
+    C.CAT_LasOptionsInit(&o)
+    d = _las_struct_read(&o)
+    d["lasstr"] = _LAS_SIMPLE_LASSTR
+    return d
+
+
+def _las_options(peaks=None, strength=None, fwhm_wm=None, fwhm_gm=None,
+                 fwhm_csf=None, res=None, pure=None, grad_wm=None,
+                 grad_gm=None, div_pct=None, support=None, subcortical=None,
+                 sub_max=None, grad_hom=None, lasstr=None):
+    """
+    The options of the LAS with the library defaults for those left at None,
+    checked as ``CAT_VolLas`` checks its arguments (and for finite values,
+    which it does not check everywhere).
+    """
+    o = vol_las_defaults()
+    given = dict(strength=strength, fwhm_wm=fwhm_wm, fwhm_gm=fwhm_gm,
+                 fwhm_csf=fwhm_csf, res=res, pure=pure, grad_wm=grad_wm,
+                 grad_gm=grad_gm, div_pct=div_pct, support=support,
+                 sub_max=sub_max, grad_hom=grad_hom, lasstr=lasstr)
+    for name, value in given.items():
+        if value is not None:
+            o[name] = _finite(name, value)
+    if peaks is not None:
+        try:
+            p = [_finite("peaks", v) for v in peaks]
+        except TypeError:
+            raise ValueError("peaks must hold three numbers: CSF, GM, WM") from None
+        if len(p) != 3:
+            raise ValueError("peaks must hold three numbers: CSF, GM, WM")
+        o["peaks"] = p
+    if subcortical is not None:
+        if _finite("subcortical", subcortical) not in (0.0, 1.0, 2.0):
+            raise ValueError("subcortical must be 0, 1 or 2")
+        o["subcortical"] = int(subcortical)
+
+    if not 0.0 <= o["strength"] <= 1.0:
+        raise ValueError("strength must be between 0 and 1")
+    if not (o["fwhm_wm"] > 0.0 and o["fwhm_gm"] > 0.0 and o["fwhm_csf"] >= 0.0):
+        raise ValueError("fwhm_wm and fwhm_gm must be > 0 and fwhm_csf >= 0")
+    if not 0.0 < o["pure"] <= 0.5:
+        raise ValueError("pure must be above 0 and at most 0.5")
+    if not (o["res"] > 0.0 and o["support"] > 0.0):
+        raise ValueError("res and support must be > 0")
+    if not 0.0 < o["sub_max"] < 1.0:
+        raise ValueError("sub_max must lie between 0 and 1")
+    if any(p < 0.0 for p in o["peaks"]):
+        raise ValueError("peaks must be three numbers >= 0")
+    return o
+
+
+def _las_struct(**keywords):
+    """
+    The options that reach ``CAT_Las()`` for the keywords of :func:`vol_las`,
+    read back from the C struct.  For the smoke test: a keyword must arrive
+    in the field of its name and in no other.
+    """
+    cdef C.CAT_LasOptions opt
+    _las_struct_fill(&opt, _las_options(**keywords))
+    return _las_struct_read(&opt)
+
+
+def vol_las(src, label, voxelsize, atlas=None, peaks=None, strength=None,
+            fwhm_wm=None, fwhm_gm=None, fwhm_csf=None, res=None, pure=None,
+            grad_wm=None, grad_gm=None, div_pct=None, support=None,
+            subcortical=None, sub_max=None, grad_hom=None, bint las=True,
+            bint global_=False, bint fields=False, bint samples=False,
+            bint verbose=False):
+    """
+    Local adaptive segmentation (LAS): local intensity normalisation of a
+    T1-weighted image from a label map (``CAT_Las``).
+
+    The image is mapped piecewise linearly onto the scale background 0, CSF
+    1/3, GM 2/3, WM 1, through levels of the three tissues that vary over the
+    image.  The levels are averaged from samples: voxels the label map calls
+    a pure tissue that lie neither on an edge nor on a thin structure.  The
+    white matter level is estimated first, those of grey matter and CSF as
+    ratios to it.  Inputs are what :func:`vol_unified_seg` returns as
+    ``corrected`` and ``label``.
+
+    Every option left at ``None`` keeps the default of the C library
+    (:func:`vol_las_defaults`).
+
+    Parameters
+    ----------
+    src : array_like, (X, Y, Z)
+        Bias-corrected T1-weighted image.  Voxels that are not finite are
+        no samples and map to 0.
+    label : array_like, (X, Y, Z)
+        Label map on the grid of ``src``: 0 background, 1 CSF, 2 GM, 3 WM,
+        with partial volumes in between.
+    voxelsize : sequence of 3 floats
+        Voxel size in mm, along the axes of the arrays.
+    atlas : array_like, (X, Y, Z), optional
+        CAT's atlas of major structures (``cat.nii``: 5/6 basal ganglia,
+        9/10 thalamus) on the grid of ``src``, e.g. from
+        :func:`vol_las_atlas_to_image`.  Needed for, and only used with,
+        ``subcortical=1``.
+    peaks : sequence of 3 floats, optional
+        Intensity of pure CSF, GM and WM in the image, e.g.
+        ``params["pve_mean"]`` of :func:`vol_unified_seg`; 0: the median of
+        the samples of that tissue.
+    strength : float, optional
+        0: the global mapping through the three peaks, 1: the local levels,
+        in between: their geometric blend.
+    fwhm_wm, fwhm_gm, fwhm_csf : float, optional
+        FWHM in mm of the kernels that average the samples of white matter,
+        of grey matter and of CSF (``fwhm_csf`` 0: the global CSF level times
+        the relative white matter level).
+    res : float, optional
+        Voxel size in mm of the grid the levels are estimated on.
+    pure : float, optional
+        Half width of the label window of a pure tissue around 1, 2 and 3.
+    grad_wm, grad_gm : float, optional
+        Largest relative gradient per mm of a white matter sample, and of a
+        grey matter or CSF sample (<= 0: no limit).
+    div_pct : float, optional
+        Percentile of the absolute divergence of the gradient direction
+        within the brain above which a voxel is no sample (<= 0 or >= 100:
+        no limit).
+    support : float, optional
+        Gaussian-weighted volume of samples in mm^3 a local level needs; with
+        less, kernels of twice the width and finally the global level take
+        over.
+    subcortical : {0, 1, 2}, optional
+        Grey matter samples of the deep nuclei: 0 none, 1 thalamus and basal
+        ganglia of ``atlas``, 2 any homogeneous tissue labelled between grey
+        and white matter.
+    sub_max : float, optional
+        With ``subcortical``: tissue up to this share of the way from the
+        global grey to the white matter level is a sample.
+    grad_hom : float, optional
+        With ``subcortical=2``: largest relative gradient per mm of
+        homogeneous tissue.
+    las, global_, fields, samples : bool
+        The outputs to compute and return: the locally normalised image
+        (default), the image divided by the relative white matter level and
+        mapped through the global peaks, the three local levels, and the
+        sample map.
+    verbose : bool
+        Print the peaks, the sample volumes and the range of the levels.
+
+    Returns
+    -------
+    dict
+        ``las``, ``global`` : ndarray, (X, Y, Z), float32
+            Only those asked for.
+        ``fields`` : ndarray, (X, Y, Z, 3), float32
+            The local levels of CSF, GM and WM in the units of ``src``.
+        ``samples`` : ndarray, (X, Y, Z), uint8
+            The voxels the levels were estimated from, coded as
+            :data:`LAS_SAMPLES` says (1 CSF, 2 GM, 3 WM; ``region`` is added
+            to a grey matter sample that ``subcortical`` made one).
+        ``info`` : dict
+            ``peaks`` (CSF, GM, WM in use), ``background``, ``sample_ml``
+            (weighted sample volume per tissue), ``region_ml``,
+            ``guards_off`` (per tissue: the gradient and divergence limits
+            left too few samples and were dropped), ``level_min``,
+            ``level_max`` (local level relative to the global one, over the
+            voxels with a label >= 0.5), ``level_sd`` (SD of the logarithm of
+            that ratio) and ``div_limit``.
+
+    Raises
+    ------
+    ValueError
+        Arrays that do not share a grid, a voxel size or an option that is
+        not finite or out of range, ``subcortical=1`` without ``atlas``.
+    RuntimeError
+        A tissue has no samples, or the intensities do not increase from CSF
+        to GM to WM (T1 contrast is required).
+    """
+    cdef C.CAT_LasOptions opt
+    cdef C.CAT_LasResult est
+    cdef int dims[3]
+    cdef double vx[3]
+    cdef int k, rc
+    cdef const unsigned char *atlas_ptr = NULL
+    cdef float *las_ptr = NULL
+    cdef float *global_ptr = NULL
+    cdef float *fields_ptr = NULL
+    cdef unsigned char *samples_ptr = NULL
+
+    o = _las_options(peaks=peaks, strength=strength, fwhm_wm=fwhm_wm,
+                     fwhm_gm=fwhm_gm, fwhm_csf=fwhm_csf, res=res, pure=pure,
+                     grad_wm=grad_wm, grad_gm=grad_gm, div_pct=div_pct,
+                     support=support, subcortical=subcortical,
+                     sub_max=sub_max, grad_hom=grad_hom)
+    img = _real_volume(src, "src")
+    lab = _real_volume(label, "label")
+    if lab.shape != img.shape:
+        raise ValueError("label must be on the grid of src: "
+                         f"{lab.shape} against {img.shape}")
+    vs = _voxel_size(voxelsize)
+    for name in ("res", "fwhm_wm", "fwhm_gm", "fwhm_csf"):
+        _steps_fit(name, o[name], vs)
+    atl = None
+    if atlas is not None:
+        atl = _label_volume(atlas, "atlas", np.uint8, img.shape, "src")
+        atlas_ptr = <const unsigned char *>cnp.PyArray_DATA(atl)
+    elif o["subcortical"] == 1:
+        raise ValueError("subcortical=1 needs the atlas on the grid of src")
+
+    _las_struct_fill(&opt, o)
+    opt.verbose = 1 if verbose else 0
+    for k in range(3):
+        dims[k] = img.shape[k]
+        vx[k] = vs[k]
+
+    shape = tuple(img.shape)
+    out = {}
+    if las:
+        out["las"] = np.empty(shape, dtype=np.float32, order="F")
+        las_ptr = <float *>cnp.PyArray_DATA(out["las"])
+    if global_:
+        out["global"] = np.empty(shape, dtype=np.float32, order="F")
+        global_ptr = <float *>cnp.PyArray_DATA(out["global"])
+    if fields:
+        out["fields"] = np.empty(shape + (3,), dtype=np.float32, order="F")
+        fields_ptr = <float *>cnp.PyArray_DATA(out["fields"])
+    if samples:
+        out["samples"] = np.empty(shape, dtype=np.uint8, order="F")
+        samples_ptr = <unsigned char *>cnp.PyArray_DATA(out["samples"])
+
+    rc = C.CAT_Las(<const float *>cnp.PyArray_DATA(img),
+                   <const float *>cnp.PyArray_DATA(lab), atlas_ptr, dims, vx,
+                   &opt, las_ptr, global_ptr, fields_ptr, samples_ptr, &est)
+    if rc == 1:
+        raise ValueError("vol_las: CAT_Las() refused its arguments")
+    if rc:
+        raise RuntimeError("vol_las: a tissue has no samples, or the "
+                           "intensities do not increase from CSF to GM to WM "
+                           "(T1 contrast is required)")
+    out["info"] = {
+        "peaks": [est.peaks[k] for k in range(3)],
+        "background": est.background,
+        "sample_ml": [est.sample_ml[k] for k in range(3)],
+        "region_ml": est.region_ml,
+        "guards_off": [bool(est.guards_off[k]) for k in range(3)],
+        "level_min": [est.level_min[k] for k in range(3)],
+        "level_max": [est.level_max[k] for k in range(3)],
+        "level_sd": [est.level_sd[k] for k in range(3)],
+        "div_limit": est.div_limit,
+    }
+    return out
+
+
+def _class_volume(arr, name, shape):
+    """A tissue class as uint8 0..255 on the grid of the image."""
+    a = np.asarray(arr)
+    if a.dtype.kind == "f":
+        raise TypeError(f"{name} must be a class map of 0..255 (uint8) or a "
+                        "boolean mask, not floating point: scale "
+                        "probabilities by 255 and round them")
+    c = _label_volume(a, name, np.uint8, shape, "src")
+    if a.dtype.kind == "b":
+        c = c * np.uint8(255)
+    return np.asfortranarray(c)
+
+
+def vol_las_simple(src, cls_gm, cls_wm, cls_csf, peaks=None, lasstr=None,
+                   bint las=True, bint fields=False):
+    """
+    The simplified LAS of CAT12, ``cat_main_LASsimple.m``, step by step
+    (``CAT_LasSimple``).
+
+    One field per tissue from the voxels of its class, in single precision
+    and counted in voxels as in MATLAB: the field of the class intensities,
+    outliers against it dropped, the field made again, smoothed by
+    ``4 * (1 - lasstr)`` voxels and scaled to the peak; then the piecewise
+    linear mapping.  It has no voxel size.  :func:`vol_las` is the estimator
+    to prefer; this one is kept for comparison with CAT12.
+
+    Parameters
+    ----------
+    src : array_like, (X, Y, Z)
+        Bias-corrected image.  It must be finite: one NaN or Inf inside the
+        brain changes the result far around it without an error
+        (``CAT_VolLas`` never meets one, its reader returns them as 0).
+    cls_gm, cls_wm, cls_csf : array_like, (X, Y, Z)
+        The classes as 0..255 (``prob[..., 0]``, ``prob[..., 1]`` and
+        ``prob[..., 2]`` of :func:`vol_unified_seg`) or as boolean masks.  A
+        voxel belongs to a class above 128.
+    peaks : sequence of 3 floats, optional
+        Intensity of CSF, GM and WM -- in that order, which is not that of
+        the classes; a value that is not > 0, or ``None``: the median of the
+        class.
+    lasstr : float, optional
+        ``LASstr`` of the MATLAB function.  ``None``: the default of
+        ``CAT_VolLas -lasstr`` (:func:`vol_las_defaults`).
+    las, fields : bool
+        The outputs to compute and return; at least one.
+
+    Returns
+    -------
+    dict
+        ``las`` : ndarray, (X, Y, Z), float32
+            The locally normalised image: CSF 1/3, GM 2/3, WM 1.
+        ``fields`` : ndarray, (X, Y, Z, 3), float32
+            The fields of the darkest, the middle and the brightest tissue.
+
+    Raises
+    ------
+    ValueError, TypeError
+        Arrays that do not share a grid, classes that are not 0..255, a
+        non-finite image or option.
+    RuntimeError
+        A class has no voxels above 128, or no field could be made from it.
+    """
+    cdef int dims[3]
+    cdef double pk[3]
+    cdef const double *pk_ptr = NULL
+    cdef int k, rc
+    cdef float *las_ptr = NULL
+    cdef float *fields_ptr = NULL
+
+    if not las and not fields:
+        raise ValueError("vol_las_simple: no output requested (las or fields)")
+    o = _las_options(peaks=peaks, lasstr=lasstr)
+    img = _real_volume(src, "src")
+    if not np.isfinite(img).all():
+        raise ValueError("src holds non-finite values, which CAT_LasSimple() "
+                         "does not handle; set them to 0, as CAT_VolLas "
+                         "reads them")
+    shape = tuple(img.shape)
+    gm = _class_volume(cls_gm, "cls_gm", shape)
+    wm = _class_volume(cls_wm, "cls_wm", shape)
+    csf = _class_volume(cls_csf, "cls_csf", shape)
+    for k in range(3):
+        dims[k] = img.shape[k]
+    if peaks is not None:
+        for k in range(3):
+            pk[k] = o["peaks"][k]
+        pk_ptr = pk
+
+    out = {}
+    if las:
+        out["las"] = np.empty(shape, dtype=np.float32, order="F")
+        las_ptr = <float *>cnp.PyArray_DATA(out["las"])
+    if fields:
+        out["fields"] = np.empty(shape + (3,), dtype=np.float32, order="F")
+        fields_ptr = <float *>cnp.PyArray_DATA(out["fields"])
+
+    rc = C.CAT_LasSimple(<const float *>cnp.PyArray_DATA(img),
+                         <const unsigned char *>cnp.PyArray_DATA(gm),
+                         <const unsigned char *>cnp.PyArray_DATA(wm),
+                         <const unsigned char *>cnp.PyArray_DATA(csf),
+                         dims, pk_ptr, o["lasstr"], las_ptr, fields_ptr)
+    if rc == 1:
+        raise ValueError("vol_las_simple: CAT_LasSimple() refused its arguments")
+    if rc:
+        raise RuntimeError("vol_las_simple: a class has no voxels above 128 "
+                           "of 255, or no field could be made from it")
+    return out
+
+
+def vol_las_atlas_to_image(atlas, iy, world2vox):
+    """
+    Bring CAT's atlas of major structures from template space onto the grid
+    of an image (``CAT_LasAtlasToImage``), for ``subcortical=1`` of
+    :func:`vol_las`.
+
+    Nearest neighbour sampling: every voxel of the image takes the label at
+    its position in the template.
+
+    Parameters
+    ----------
+    atlas : array_like, (X', Y', Z')
+        Atlas labels 0..255 in template space.
+    iy : array_like, (X, Y, Z, 3)
+        For every voxel of the image its position in template space in mm:
+        the inverse deformation of :func:`vol_unified_seg`
+        (``inverse=True``).  NaN: no position.  A NIfTI vector image as
+        nibabel returns it, (X, Y, Z, 1, 3), is taken too.
+    world2vox : array_like, (4, 4)
+        From the positions in ``iy`` to the voxels of the atlas, counted
+        from 0: the inverse of the atlas' nibabel affine.
+
+    Returns
+    -------
+    ndarray, (X, Y, Z), uint8
+        The atlas on the grid of the image; 0 where the position lies
+        outside the atlas or is not finite.
+    """
+    cdef int adims[3]
+    cdef double W[16]
+    cdef int k
+    cdef size_t n
+
+    a = _label_volume(atlas, "atlas", np.uint8)
+    y = _positions(iy)
+    w = _matrix44(world2vox, "world2vox")
+    # CAT_LasAtlasToImage() rounds a position to an int before it tests the
+    # range, which is undefined beyond the range of an int
+    finite = np.isfinite(y)
+    reach = float(np.abs(y[finite]).max()) if finite.any() else 0.0
+    wabs = np.abs(w.reshape(4, 4))
+    if (wabs[:3, :3].sum(axis=1) * reach + wabs[:3, 3]).max() > 1e9:
+        raise ValueError("world2vox puts positions of iy beyond 1e9 voxels: "
+                         "is it the inverse of the atlas' affine?")
+    for k in range(3):
+        adims[k] = a.shape[k]
+    for k in range(16):
+        W[k] = w[k]
+    n = <size_t>y.shape[0] * <size_t>y.shape[1] * <size_t>y.shape[2]
+    out = np.empty(y.shape[:3], dtype=np.uint8, order="F")
+    C.CAT_LasAtlasToImage(<const unsigned char *>cnp.PyArray_DATA(a), adims, W,
+                          <const float *>cnp.PyArray_DATA(y), n,
+                          <unsigned char *>cnp.PyArray_DATA(out))
+    return out
+
+
+# ===================================================================
+# Hemisphere partition  (mirrors CAT_VolPartition)
+# ===================================================================
+
+# Default of CAT_VolPartition -border, which is not in the library: the
+# margin is a plain argument of CAT_PartitionResample() and its default is
+# set in Progs/CAT_VolPartition.c ("static double out_border").  The smoke
+# test compares the two.
+_PARTITION_BORDER = 3.0
+
+#: Roles of a voxel for :func:`vol_partition` (bits of ``roles``).
+PARTITION_ROLES = {
+    "labelled": int(C.CAT_PART_LABELLED),
+    "left": int(C.CAT_PART_LEFT),
+    "right": int(C.CAT_PART_RIGHT),
+    "cortex": int(C.CAT_PART_CORTEX),
+    "fill": int(C.CAT_PART_FILL),
+    "ventricle": int(C.CAT_PART_VENTRICLE),
+    "keepout": int(C.CAT_PART_KEEPOUT),
+    "exclude": int(C.CAT_PART_EXCLUDE),
+    "brainstem": int(C.CAT_PART_BRAINSTEM),
+    "guard_cortex": int(C.CAT_PART_GUARD_CORTEX),
+    "guard_mtl": int(C.CAT_PART_GUARD_MTL),
+}
+
+#: What :func:`vol_partition` did where (bits of its ``parts`` output).
+PARTITION_PARTS = {
+    "left": int(C.CAT_PART_OUT_LEFT),
+    "right": int(C.CAT_PART_OUT_RIGHT),
+    "fill": int(C.CAT_PART_OUT_FILL),
+    "ventricle": int(C.CAT_PART_OUT_VENTRICLE),
+    "exclude": int(C.CAT_PART_OUT_EXCLUDE),
+    "guard": int(C.CAT_PART_OUT_GUARD),
+    "mask": int(C.CAT_PART_OUT_MASK),
+}
+
+_PARTITION_LENGTHS = ("atlas_margin", "cortex_margin", "side_open",
+                      "side_dilate", "side_close", "exclude_margin",
+                      "brainstem_reach", "fill_reach", "ventricle_reach",
+                      "keepout_margin", "mask_close", "mask_open",
+                      "mask_dilate")
+
+
+def vol_partition_defaults():
+    """
+    The defaults of :func:`vol_partition` and :func:`vol_partition_resample`.
+
+    Returns
+    -------
+    dict
+        One entry per keyword that :func:`vol_partition` leaves to
+        ``CAT_PartitionOptionsInit()`` when it is None -- thirteen lengths in
+        mm and ``guard`` -- and ``border``, the default of
+        ``CAT_VolPartition -border`` that :func:`vol_partition_resample`
+        uses.
+    """
+    cdef C.CAT_PartitionOptions o
+    C.CAT_PartitionOptionsInit(&o)
+    d = _partition_struct_read(&o)
+    d["border"] = _PARTITION_BORDER
+    return d
+
+
+cdef dict _partition_struct_read(const C.CAT_PartitionOptions *o):
+    """The fields of the options of CAT_Partition() under the names of the
+    keywords."""
+    return {
+        "atlas_margin": o.atlas_margin,
+        "cortex_margin": o.cortex_margin,
+        "side_open": o.side_open,
+        "side_dilate": o.side_dilate,
+        "side_close": o.side_close,
+        "exclude_margin": o.exclude_margin,
+        "brainstem_reach": o.brainstem_reach,
+        "fill_reach": o.fill_reach,
+        "ventricle_reach": o.ventricle_reach,
+        "keepout_margin": o.keepout_margin,
+        "mask_close": o.mask_close,
+        "mask_open": o.mask_open,
+        "mask_dilate": o.mask_dilate,
+        "guard": bool(o.guard),
+    }
+
+
+cdef void _partition_struct_fill(C.CAT_PartitionOptions *opt, dict o):
+    """The options of :func:`_partition_options` as CAT_Partition() takes
+    them."""
+    C.CAT_PartitionOptionsInit(opt)
+    opt.atlas_margin = o["atlas_margin"]
+    opt.cortex_margin = o["cortex_margin"]
+    opt.side_open = o["side_open"]
+    opt.side_dilate = o["side_dilate"]
+    opt.side_close = o["side_close"]
+    opt.exclude_margin = o["exclude_margin"]
+    opt.brainstem_reach = o["brainstem_reach"]
+    opt.fill_reach = o["fill_reach"]
+    opt.ventricle_reach = o["ventricle_reach"]
+    opt.keepout_margin = o["keepout_margin"]
+    opt.mask_close = o["mask_close"]
+    opt.mask_open = o["mask_open"]
+    opt.mask_dilate = o["mask_dilate"]
+    opt.guard = 1 if o["guard"] else 0
+
+
+_PARTITION_LENGTHS = ("atlas_margin", "cortex_margin", "side_open",
+                      "side_dilate", "side_close", "exclude_margin",
+                      "brainstem_reach", "fill_reach", "ventricle_reach",
+                      "keepout_margin", "mask_close", "mask_open",
+                      "mask_dilate")
+
+
+def _partition_options(voxelsize=None, guard=None, **lengths):
+    """
+    The options of the partition with the library defaults for those left at
+    None: lengths in mm that are finite, not negative and, if the voxel size
+    is given, countable in voxels.
+    """
+    o = vol_partition_defaults()
+    del o["border"]
+    unknown = set(lengths) - set(_PARTITION_LENGTHS)
+    if unknown:
+        raise TypeError(f"unknown option(s): {sorted(unknown)}")
+    for name in _PARTITION_LENGTHS:
+        value = lengths.get(name)
+        if value is not None:
+            o[name] = _finite(name, value)
+        if o[name] < 0.0:
+            raise ValueError(f"{name} must be >= 0 (mm)")
+        if voxelsize is not None:
+            _steps_fit(name, o[name], voxelsize)
+    if guard is not None:
+        o["guard"] = bool(guard)
+    return o
+
+
+def _partition_struct(**keywords):
+    """
+    The options that reach ``CAT_Partition()`` for the keywords of
+    :func:`vol_partition`, read back from the C struct.  For the smoke test:
+    a keyword must arrive in the field of its name and in no other.
+    """
+    cdef C.CAT_PartitionOptions opt
+    _partition_struct_fill(&opt, _partition_options(**keywords))
+    return _partition_struct_read(&opt)
+
+
+def _partition_roles(atlas, roles, int nmm):
+    """Add the roles of an atlas to a copy of ``roles``."""
+    cdef size_t n
+    a = _label_volume(atlas, "atlas", np.uint16)
+    if roles is None:
+        r = np.zeros(a.shape, dtype=np.uint16, order="F")
+    else:
+        r = _label_volume(roles, "roles", np.uint16, a.shape,
+                          "atlas").copy(order="F")
+    n = <size_t>a.shape[0] * <size_t>a.shape[1] * <size_t>a.shape[2]
+    if nmm:
+        C.CAT_PartitionRolesNmm(<const unsigned short *>cnp.PyArray_DATA(a), n,
+                                <unsigned short *>cnp.PyArray_DATA(r))
+    else:
+        C.CAT_PartitionRolesAseg(<const unsigned short *>cnp.PyArray_DATA(a), n,
+                                 <unsigned short *>cnp.PyArray_DATA(r))
+    return r
+
+
+def vol_partition_roles_aseg(atlas, roles=None):
+    """
+    Roles of the labels of an atlas with FreeSurfer's aseg numbering, such as
+    T1Prep's ``IBSR.nii.gz`` (``CAT_PartitionRolesAseg``).
+
+    It names the two sides, the cortex, what is filled with white matter
+    (thalamus, basal ganglia, ventral diencephalon, lateral ventricles), what
+    is removed (cerebellum, third and fourth ventricle) and the brainstem.
+
+    Parameters
+    ----------
+    atlas : array_like, (X, Y, Z)
+        Atlas labels on the grid of the label map, e.g. from
+        :func:`vol_partition_atlas_to_image`.
+    roles : array_like, (X, Y, Z), optional
+        Roles to add to (bitwise or); it is not changed.
+
+    Returns
+    -------
+    ndarray, (X, Y, Z), uint16
+        A sum of :data:`PARTITION_ROLES` per voxel.
+    """
+    return _partition_roles(atlas, roles, 0)
+
+
+def vol_partition_roles_nmm(atlas, roles=None):
+    """
+    Guard roles from the Neuromorphometrics atlas
+    (``CAT_PartitionRolesNmm``): the cortical parcels, and hippocampus and
+    amygdala, whose grey matter no fill of :func:`vol_partition` may enter.
+
+    Parameters
+    ----------
+    atlas : array_like, (X, Y, Z)
+        Neuromorphometrics labels on the grid of the label map.
+    roles : array_like, (X, Y, Z), optional
+        Roles to add to, usually those of :func:`vol_partition_roles_aseg`;
+        it is not changed.
+
+    Returns
+    -------
+    ndarray, (X, Y, Z), uint16
+        A sum of :data:`PARTITION_ROLES` per voxel.
+    """
+    return _partition_roles(atlas, roles, 1)
+
+
+def vol_partition_atlas_to_image(atlas, iy, world2vox):
+    """
+    Bring a label atlas from template space onto the grid of an image
+    (``CAT_PartitionAtlasToImage``).
+
+    Nearest neighbour sampling: every voxel of the image takes the label at
+    its position in the template.
+
+    Parameters
+    ----------
+    atlas : array_like, (X', Y', Z')
+        Atlas labels 0..65535 in template space.
+    iy : array_like, (X, Y, Z, 3)
+        For every voxel of the image its position in template space in mm:
+        the inverse deformation of :func:`vol_unified_seg`
+        (``inverse=True``).  NaN: no position.  A NIfTI vector image as
+        nibabel returns it, (X, Y, Z, 1, 3), is taken too.
+    world2vox : array_like, (4, 4)
+        From the positions in ``iy`` to the voxels of the atlas, counted
+        from 0: the inverse of the atlas' nibabel affine.
+
+    Returns
+    -------
+    ndarray, (X, Y, Z), uint16
+        The atlas on the grid of the image; 0 where the position lies
+        outside the atlas or is not finite.
+    """
+    cdef int adims[3]
+    cdef double W[16]
+    cdef int k
+    cdef size_t n
+
+    a = _label_volume(atlas, "atlas", np.uint16)
+    y = _positions(iy)
+    w = _matrix44(world2vox, "world2vox")
+    for k in range(3):
+        adims[k] = a.shape[k]
+    for k in range(16):
+        W[k] = w[k]
+    n = <size_t>y.shape[0] * <size_t>y.shape[1] * <size_t>y.shape[2]
+    out = np.empty(y.shape[:3], dtype=np.uint16, order="F")
+    C.CAT_PartitionAtlasToImage(<const unsigned short *>cnp.PyArray_DATA(a),
+                                adims, W, <const float *>cnp.PyArray_DATA(y),
+                                n, <unsigned short *>cnp.PyArray_DATA(out))
+    return out
+
+
+def vol_partition(label, roles, voxelsize, atlas_margin=None,
+                  cortex_margin=None, side_open=None, side_dilate=None,
+                  side_close=None, exclude_margin=None, brainstem_reach=None,
+                  fill_reach=None, ventricle_reach=None, keepout_margin=None,
+                  mask_close=None, mask_open=None, mask_dilate=None,
+                  guard=None, bint lh=True, bint rh=True, bint parts=False,
+                  bint verbose=False):
+    """
+    Split a label map into the two cerebral hemispheres for surface
+    extraction, as ``get_partition`` of T1Prep does (``CAT_Partition``).
+
+    In each hemisphere map thalamus, basal ganglia, ventral diencephalon and
+    the lateral ventricles are white matter, so that the white surface passes
+    over them, and cerebellum, brainstem, third and fourth ventricle and the
+    other hemisphere are CSF.  The structures come as ``roles``, a map of
+    :data:`PARTITION_ROLES` per voxel, which :func:`vol_partition_roles_aseg`
+    and :func:`vol_partition_roles_nmm` make from two atlases; another atlas
+    needs another table, not other code.
+
+    The lengths are in mm and are counted in steps of one voxel (the mean
+    voxel size): the partition is made for a grid of about 0.5 mm, and on one
+    coarser than about 0.75 mm the margins get crude.  Every option left at
+    ``None`` keeps the default of the C library
+    (:func:`vol_partition_defaults`).
+
+    Parameters
+    ----------
+    label : array_like, (X, Y, Z)
+        Label map: 0 background, 1 CSF, 2 GM, 3 WM, with partial volumes.
+    roles : array_like, (X, Y, Z)
+        :data:`PARTITION_ROLES` per voxel, on the grid of ``label``.
+    voxelsize : sequence of 3 floats
+        Voxel size in mm, along the axes of the arrays.
+    atlas_margin, cortex_margin, side_open, side_dilate, side_close,
+    exclude_margin, brainstem_reach, fill_reach, ventricle_reach,
+    keepout_margin, mask_close, mask_open, mask_dilate : float, optional
+        The lengths of ``CAT_PartitionOptions`` in mm (>= 0).  The two the
+        binary exposes: ``fill_reach``, how far the deep nuclei and lateral
+        ventricles of the atlas are grown through tissue the atlas does not
+        call cortex, and ``ventricle_reach``, how far the lateral ventricles
+        of the atlas are grown through the tissue of the label map that is
+        not white matter.
+    guard : bool, optional
+        Use the guard roles (``guard_cortex``, ``guard_mtl``) if ``roles``
+        holds any.
+    lh, rh, parts : bool
+        The outputs to compute and return.
+    verbose : bool
+        Print the step counts, the filled and removed volumes and the Euler
+        numbers.
+
+    Returns
+    -------
+    dict
+        ``lh``, ``rh`` : ndarray, (X, Y, Z), float32
+            The hemisphere maps, values 1 to 3.
+        ``parts`` : ndarray, (X, Y, Z), uint8
+            What was done where, a sum of :data:`PARTITION_PARTS`.
+        ``info`` : dict
+            ``fill_ml``, ``fill_gm_ml``, ``ventricle_ml``, ``guard_ml``,
+            ``exclude_ml``, ``island_ml``, and per hemisphere (left, right)
+            ``wm_ml``, ``gm_ml`` and ``euler``, the Euler number of the
+            white matter of the map (2: no handles).
+
+    Raises
+    ------
+    ValueError
+        Arrays that do not share a grid, roles that name no left or no right
+        hemisphere, a voxel size or a length that is not finite or negative.
+    RuntimeError
+        Nothing is left of the hemispheres.
+    """
+    cdef C.CAT_PartitionOptions opt
+    cdef C.CAT_PartitionResult est
+    cdef int dims[3]
+    cdef double vx[3]
+    cdef int k, rc
+    cdef float *lh_ptr = NULL
+    cdef float *rh_ptr = NULL
+    cdef unsigned char *parts_ptr = NULL
+
+    lab = _real_volume(label, "label")
+    rol = _label_volume(roles, "roles", np.uint16, lab.shape, "label")
+    vs = _voxel_size(voxelsize)
+    o = _partition_options(
+        voxelsize=vs, guard=guard, atlas_margin=atlas_margin,
+        cortex_margin=cortex_margin, side_open=side_open,
+        side_dilate=side_dilate, side_close=side_close,
+        exclude_margin=exclude_margin, brainstem_reach=brainstem_reach,
+        fill_reach=fill_reach, ventricle_reach=ventricle_reach,
+        keepout_margin=keepout_margin, mask_close=mask_close,
+        mask_open=mask_open, mask_dilate=mask_dilate)
+    for side in ("left", "right"):
+        if not (rol & np.uint16(PARTITION_ROLES[side])).any():
+            raise ValueError(f"roles name no voxel of the {side} hemisphere: "
+                             "the atlas must have aseg numbering and lie on "
+                             "the grid of the label map")
+
+    _partition_struct_fill(&opt, o)
+    opt.verbose = 1 if verbose else 0
+    for k in range(3):
+        dims[k] = lab.shape[k]
+        vx[k] = vs[k]
+
+    shape = tuple(lab.shape)
+    out = {}
+    if lh:
+        out["lh"] = np.empty(shape, dtype=np.float32, order="F")
+        lh_ptr = <float *>cnp.PyArray_DATA(out["lh"])
+    if rh:
+        out["rh"] = np.empty(shape, dtype=np.float32, order="F")
+        rh_ptr = <float *>cnp.PyArray_DATA(out["rh"])
+    if parts:
+        out["parts"] = np.empty(shape, dtype=np.uint8, order="F")
+        parts_ptr = <unsigned char *>cnp.PyArray_DATA(out["parts"])
+
+    rc = C.CAT_Partition(<const float *>cnp.PyArray_DATA(lab),
+                         <const unsigned short *>cnp.PyArray_DATA(rol), dims,
+                         vx, &opt, lh_ptr, rh_ptr, parts_ptr, &est)
+    if rc == 1:
+        raise ValueError("vol_partition: CAT_Partition() refused its arguments")
+    if rc:
+        raise RuntimeError("vol_partition: nothing is left of the hemispheres "
+                           "(no voxel inside the final mask)")
+    out["info"] = {
+        "fill_ml": est.fill_ml,
+        "fill_gm_ml": est.fill_gm_ml,
+        "ventricle_ml": est.ventricle_ml,
+        "guard_ml": est.guard_ml,
+        "exclude_ml": est.exclude_ml,
+        "island_ml": est.island_ml,
+        "wm_ml": [est.wm_ml[0], est.wm_ml[1]],
+        "gm_ml": [est.gm_ml[0], est.gm_ml[1]],
+        "euler": [int(est.euler[0]), int(est.euler[1])],
+    }
+    return out
+
+
+def vol_partition_resample(hemisphere, voxelsize, vox, border=None):
+    """
+    Resample a hemisphere map onto isotropic voxels, cropped to its content
+    (``CAT_PartitionResample``), as ``CAT_VolPartition -vox`` writes it.
+
+    The target lattice has voxels of ``vox`` mm whose outer edges coincide
+    with those of the source volume, so both hemispheres of a brain lie on
+    one lattice; the output is the part of it around the voxels above 1, with
+    ``border`` mm to spare.  Small islands of such voxels do not widen the
+    box.  Quadratic B-spline interpolation, limited to the range of the map.
+
+    Parameters
+    ----------
+    hemisphere : array_like, (X, Y, Z)
+        A hemisphere map of :func:`vol_partition`; at least two voxels along
+        every axis, all finite.
+    voxelsize : sequence of 3 floats
+        Its voxel size in mm.
+    vox : float
+        Voxel size of the output in mm (> 0); the surface tools work on 0.5.
+    border : float, optional
+        Margin around the content in mm.  ``None``: the default of
+        ``CAT_VolPartition -border`` (:func:`vol_partition_defaults`).
+
+    Returns
+    -------
+    out : ndarray, float32
+        The resampled map.
+    lattice : ndarray, (4, 4), float64
+        Voxels of ``out`` to voxels of ``hemisphere``, both counted from 0:
+        the size of an output voxel on the diagonal, the position of the
+        first one in the last column.  With the voxel-to-world matrix
+        ``affine`` of the source, that of the output is
+        ``affine @ lattice``.  (``CAT_VolPartition`` rounds the lattice to
+        single precision before that product:
+        ``affine @ lattice.astype(numpy.float32)`` gives the matrix in its
+        header.)
+
+    Raises
+    ------
+    ValueError
+        A map that is too small, not finite or without a voxel above 1; a
+        voxel size, ``vox`` or ``border`` that is not finite or out of range.
+    MemoryError
+        The output does not fit into memory.
+    """
+    cdef int dims[3]
+    cdef int odims[3]
+    cdef double vx[3]
+    cdef double start[3]
+    cdef double step[3]
+    cdef float *buf = NULL
+    cdef int k, rc
+    cdef double v, b
+    cdef size_t np_out
+
+    m = _real_volume(hemisphere, "hemisphere")
+    if min(m.shape) < 2:
+        raise ValueError("hemisphere needs at least two voxels along every "
+                         f"axis, not {tuple(m.shape)}")
+    if not np.isfinite(m).all():
+        raise ValueError("hemisphere holds non-finite values")
+    vs = _voxel_size(voxelsize)
+    v = _finite("vox", vox)
+    if not v > 0.0:
+        raise ValueError("vox must be > 0 (mm)")
+    b = _PARTITION_BORDER if border is None else _finite("border", border)
+    if b < 0.0:
+        raise ValueError("border must be >= 0 (mm)")
+    _steps_fit("border", b, [v])
+    for k in range(3):
+        if m.shape[k] * vs[k] / v > 1e9:
+            raise ValueError(f"vox of {v:g} mm is too small for this volume")
+        dims[k] = m.shape[k]
+        vx[k] = vs[k]
+
+    rc = C.CAT_PartitionResample(<const float *>cnp.PyArray_DATA(m), dims, vx,
+                                 v, b, &buf, odims, start, step)
+    if rc == 2:
+        raise ValueError("hemisphere has no voxel above 1: nothing is left "
+                         "of it")
+    if rc == 3:
+        raise MemoryError("vol_partition_resample: out of memory")
+    if rc or buf == NULL:
+        raise ValueError("vol_partition_resample: CAT_PartitionResample() "
+                         "refused its arguments")
+    try:
+        out = np.empty((odims[0], odims[1], odims[2]), dtype=np.float32,
+                       order="F")
+        np_out = <size_t>odims[0] * <size_t>odims[1] * <size_t>odims[2]
+        memcpy(cnp.PyArray_DATA(out), buf, np_out * sizeof(float))
+    finally:
+        free(buf)
+    lattice = np.eye(4)
+    for k in range(3):
+        lattice[k, k] = step[k]
+        lattice[k, 3] = start[k]
+    return out, lattice
+
+
+# ===================================================================
+# NIfTI files as the binaries read and write them
+#
+# The mirrors of CAT_VolLas and CAT_VolPartition in cat_surf.cli read and
+# write through libCAT's own reader and writer, so that an output has the
+# voxels and the header the binary writes: the reader's scaling in single
+# precision and its zeros for non-finite values, the writer's header, and
+# for -vox the product of the single-precision matrices.  Private; the
+# array API above does not use it.
+# ===================================================================
+cdef mat44 _mat44_product(mat44 a, mat44 b):
+    """a * b as CAT_VolPartition computes it: summed in double."""
+    cdef mat44 c
+    cdef int i, j, k
+    cdef double s
+    for i in range(4):
+        for j in range(4):
+            s = 0.0
+            for k in range(4):
+                s += <double>a.m[i][k] * <double>b.m[k][j]
+            c.m[i][j] = <float>s
+    return c
+
+
+cdef class _NiftiHeader:
+    """Header of a NIfTI file read by libCAT's ``read_nifti_float()``."""
+    cdef nifti_image *nii
+
+    def __cinit__(self):
+        self.nii = NULL
+
+    def __dealloc__(self):
+        if self.nii != NULL:
+            nifti_image_free(self.nii)
+            self.nii = NULL
+
+    @property
+    def shape(self):
+        return (self.nii.nx, self.nii.ny, self.nii.nz)
+
+    @property
+    def voxelsize(self):
+        """Voxel size as the binaries take it: fabs(dx), fabs(dy), fabs(dz)."""
+        return (fabs(<double>self.nii.dx), fabs(<double>self.nii.dy),
+                fabs(<double>self.nii.dz))
+
+    @property
+    def qform_code(self):
+        return self.nii.qform_code
+
+    @property
+    def sform_code(self):
+        return self.nii.sform_code
+
+    @property
+    def world2vox(self):
+        """World to voxel (sto_ijk): what libCAT samples an atlas with."""
+        cdef int r, c
+        m = np.empty((4, 4), dtype=np.float64)
+        for r in range(4):
+            for c in range(4):
+                m[r, c] = self.nii.sto_ijk.m[r][c]
+        return m
+
+    @property
+    def vox2world(self):
+        """Voxel to world (sto_xyz): the sform, or the qform without one."""
+        cdef int r, c
+        m = np.empty((4, 4), dtype=np.float64)
+        for r in range(4):
+            for c in range(4):
+                m[r, c] = self.nii.sto_xyz.m[r][c]
+        return m
+
+    cdef _write(self, path, data, int datatype, nifti_image *hdr,
+                double *vox):
+        cdef cnp.ndarray arr = np.asfortranarray(data, dtype=np.float32)
+        cdef int dims[3]
+        cdef int k, ok, nt = 1
+        cdef char *cpath
+        if arr.ndim == 4:
+            nt = arr.shape[3]
+        elif arr.ndim != 3:
+            raise ValueError("a 3-D volume or a 4-D series is written")
+        for k in range(3):
+            dims[k] = arr.shape[k]
+        spath = os.fspath(path)
+        folder = os.path.dirname(os.path.abspath(spath))
+        if not os.path.isdir(folder):
+            raise FileNotFoundError(f"no such directory: {folder}")
+        if os.path.exists(spath):
+            os.remove(spath)
+        bpath = os.fsencode(spath)
+        # the writer changes ".hdr" into ".img" in place, so it gets a copy
+        cpath = <char *>malloc(len(bpath) + 1)
+        if cpath == NULL:
+            raise MemoryError()
+        memcpy(cpath, <const char *>bpath, len(bpath) + 1)
+        try:
+            if nt > 1:
+                ok = C.write_nifti_float_4d(cpath, <float *>cnp.PyArray_DATA(arr),
+                                            datatype, 1.0, dims, nt, vox, hdr)
+            else:
+                ok = C.write_nifti_float(cpath, <float *>cnp.PyArray_DATA(arr),
+                                         datatype, 1.0, dims, vox, hdr)
+        finally:
+            free(cpath)
+        # the NIfTI library reports a file it could not open on stderr only;
+        # libCAT's writers return 0 for it now, and the file is looked for too
+        if not ok or not (os.path.exists(spath) or
+                          os.path.exists(os.path.splitext(spath)[0] + ".img")):
+            raise OSError(f"cannot write {spath} (libCAT writes .nii, "
+                          ".nii.gz and .hdr/.img)")
+
+    def write(self, path, data, str datatype="float32"):
+        """
+        Write a volume on the grid of this header, or a series of volumes
+        along a fourth axis, as ``write_nifti_float()`` does with a slope of
+        1.  Like the binaries, successive calls write through one header.
+        """
+        cdef double vox[3]
+        if tuple(np.shape(data)[:3]) != self.shape:
+            raise ValueError("the volume is not on the grid of the header")
+        if datatype not in ("float32", "uint8"):
+            raise ValueError("datatype must be float32 or uint8")
+        vox[0] = fabs(<double>self.nii.dx)
+        vox[1] = fabs(<double>self.nii.dy)
+        vox[2] = fabs(<double>self.nii.dz)
+        self._write(path, data, DT_FLOAT32 if datatype == "float32" else DT_UINT8,
+                    self.nii, vox)
+
+    def write_lattice(self, path, data, lattice, double vox):
+        """
+        Write a float32 volume on a lattice of this header's grid, as
+        ``CAT_VolPartition -vox`` does (``write_resampled()`` in
+        Progs/CAT_VolPartition.c): the sform is this header's times the
+        lattice in single precision, the qform likewise if the header has
+        one, and the voxel size is ``vox``.
+        """
+        cdef nifti_image *out
+        cdef mat44 A
+        cdef double ovox[3]
+        cdef float dx, dy, dz
+        cdef int k
+        lat = np.asarray(lattice, dtype=np.float64)
+        if lat.shape != (4, 4):
+            raise ValueError("lattice must be a 4x4 matrix")
+        memset(&A, 0, sizeof(A))
+        A.m[3][3] = 1.0
+        for k in range(3):
+            A.m[k][k] = <float><double>lat[k, k]
+            A.m[k][3] = <float><double>lat[k, 3]
+            ovox[k] = vox
+        out = nifti_copy_nim_info(self.nii)
+        if out == NULL:
+            raise MemoryError()
+        try:
+            out.sto_xyz = _mat44_product(self.nii.sto_xyz, A)
+            out.sto_ijk = nifti_mat44_inverse(out.sto_xyz)
+            if self.nii.qform_code > 0:
+                out.qto_xyz = _mat44_product(self.nii.qto_xyz, A)
+                out.qto_ijk = nifti_mat44_inverse(out.qto_xyz)
+                nifti_mat44_to_quatern(out.qto_xyz, &out.quatern_b,
+                                       &out.quatern_c, &out.quatern_d,
+                                       &out.qoffset_x, &out.qoffset_y,
+                                       &out.qoffset_z, &dx, &dy, &dz,
+                                       &out.qfac)
+            self._write(path, data, DT_FLOAT32, out, ovox)
+        finally:
+            nifti_image_free(out)
+
+
+def _nifti_read_float(path):
+    """
+    Read a NIfTI file as libCAT's ``read_nifti_float()`` does: every datatype
+    as float32, scaled in single precision, non-finite values of a float
+    image as 0.
+
+    Returns
+    -------
+    data : ndarray, (X, Y, Z, n), float32
+        The n volumes of the file (dimensions 4 to 7 multiplied).
+    header : _NiftiHeader
+    """
+    cdef float *buf = NULL
+    cdef nifti_image *nii
+    cdef _NiftiHeader h
+    cdef size_t n, nvol, total
+
+    spath = os.fspath(path)
+    if not os.path.isfile(spath):
+        raise FileNotFoundError(f"no such file: {spath}")
+    bpath = os.fsencode(spath)
+    nii = C.read_nifti_float(bpath, &buf, 0)
+    if nii == NULL:
+        raise OSError(f"cannot read {spath} as a NIfTI file")
+    h = _NiftiHeader.__new__(_NiftiHeader)
+    h.nii = nii
+    try:
+        nvol = ((nii.nt if nii.nt > 1 else 1) * (nii.nu if nii.nu > 1 else 1) *
+                (nii.nv if nii.nv > 1 else 1) * (nii.nw if nii.nw > 1 else 1))
+        n = <size_t>nii.nx * <size_t>nii.ny * <size_t>nii.nz
+        # the reader leaves nvox as the voxels of one volume of a 4-D file
+        total = nii.nvox * (nii.nt if nii.nt > 1 else 1)
+        if n < 1 or total != n * nvol:
+            raise OSError(f"{spath}: the dimensions of the header do not "
+                          "match its data")
+        arr = np.empty((nii.nx, nii.ny, nii.nz, nvol), dtype=np.float32,
+                       order="F")
+        memcpy(cnp.PyArray_DATA(arr), buf, total * sizeof(float))
+    finally:
+        free(buf)
+    return arr, h

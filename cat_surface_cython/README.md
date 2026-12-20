@@ -128,6 +128,13 @@ smoothed = cat_surf.smooth_heatkernel(vertices, faces, area, fwhm=20.0)
 | `vol_ornlm_adaptive` | ORNLM denoising whose strength follows the noise of the image (CAT12's `cat_vol_ornlm`) | `CAT_VolOrnlm` |
 | `vol_ornlm` | ORNLM denoising with a fixed strength and Rician correction | `CAT_VolOrnlm -h` |
 | `vol_unified_seg` | Unified segmentation into six classes with geodesic shooting: class maps, label map with partial volumes, fractions, bias-corrected image, deformations (`vol_unified_seg_defaults()` reports the C defaults) | `CAT_VolUnifiedSeg` |
+| `vol_las` | Local adaptive segmentation: a bias-corrected T1 image mapped onto the label scale (CSF 1/3, GM 2/3, WM 1) through tissue levels that vary over the image, estimated from a label map; optionally the global mapping, the three level maps and the samples (`vol_las_defaults()` reports the C defaults) | `CAT_VolLas` |
+| `vol_las_simple` | The simplified LAS of CAT12 (`cat_main_LASsimple.m`) from three class maps, kept for comparison with CAT12 | `CAT_VolLas -simple` |
+| `vol_las_atlas_to_image` | CAT's atlas of major structures on the grid of an image, through an inverse deformation (for `vol_las(subcortical=1)`) | `CAT_VolLas -atlas -iy` |
+| `vol_partition` | Hemisphere partition of a label map for surface extraction, as T1Prep's `get_partition`: the other hemisphere, cerebellum and brainstem become CSF, deep nuclei and lateral ventricles white matter; optionally a map of what was done where (`vol_partition_defaults()` reports the C defaults) | `CAT_VolPartition` |
+| `vol_partition_roles_aseg`, `vol_partition_roles_nmm` | The role of every voxel (`PARTITION_ROLES`) from an atlas in aseg numbering (IBSR) and, added to it, from the Neuromorphometrics atlas that guards cortex against the fill | `CAT_VolPartition <atlas>`, `-guard` |
+| `vol_partition_atlas_to_image` | An atlas in template space on the grid of the label map, through an inverse deformation | `CAT_VolPartition -iy` |
+| `vol_partition_resample` | A hemisphere map on isotropic voxels (0.5 mm for the surface tools), cropped to the hemisphere; returns the map and the lattice that gives its affine | `CAT_VolPartition -vox` |
 | `vol_blood_vessel_correction` | Blood vessel intensity correction | *(no CLI; the correction `CAT_VolThicknessPbt` applies unless `-no-bvc`)* |
 | `vol_thickness_pbt` | Cortical thickness via projection-based method; unlike the binary it does not apply the blood-vessel correction first (see `vol_blood_vessel_correction`) | `CAT_VolThicknessPbt` |
 | `vol_amap` | Adaptive maximum a posteriori tissue segmentation | `CAT_VolAmap` (core only) |
@@ -176,6 +183,86 @@ gmt, ppm, _, _ = cat_surf.vol_thickness_pbt(lab, voxelsize=vx)
 ppm = cat_surf.vol_open_ppm_sulci(ppm, voxelsize=vx, isovalue=0.5)
 
 ```
+
+#### From a label map to hemisphere maps: LAS and partition
+
+`vol_las` and `vol_partition` continue where `vol_unified_seg` ends: they take
+its bias-corrected image, its label map and its inverse deformation (the files
+`CAT_VolUnifiedSeg` writes as `-corrected`, `-label` and `-iy`). Unlike the
+functions under *Volume input convention* below they work on arrays and voxel
+sizes alone, indexed `[x, y, z]` as nibabel returns them. Every option left at
+`None` keeps the default of the C library -- `vol_las_defaults()` and
+`vol_partition_defaults()` report them -- and outputs beyond the main one are
+computed only when asked for.
+
+```python
+import cat_surf, nibabel as nib, numpy as np
+
+img   = nib.load("corrected.nii")
+t1    = np.asarray(img.dataobj)
+label = np.asarray(nib.load("label.nii").dataobj)
+vx    = img.header.get_zooms()[:3]
+
+# Local adaptive segmentation: background 0, CSF 1/3, GM 2/3, WM 1
+res = cat_surf.vol_las(t1, label, vx, fields=True, samples=True)
+las    = res["las"]
+levels = res["fields"]        # (X, Y, Z, 3): local level of CSF, GM, WM
+peaks  = res["info"]["peaks"] # the global levels it found: CSF, GM, WM
+
+# The simplified LAS of CAT12 for comparison; classes as 0..255 or as masks
+tissue = np.floor(label + 0.5)
+simple = cat_surf.vol_las_simple(t1, tissue == 2, tissue >= 3, tissue == 1)["las"]
+
+# Hemisphere partition.  The atlases are in template space; iy holds, for
+# every voxel of the label map, its position there in mm.
+iy = np.asarray(nib.load("iy.nii").dataobj)
+
+def on_label_grid(path):
+    atlas = nib.load(path)
+    return cat_surf.vol_partition_atlas_to_image(
+        np.asarray(atlas.dataobj), iy, np.linalg.inv(atlas.affine))
+
+roles = cat_surf.vol_partition_roles_aseg(on_label_grid("IBSR.nii.gz"))
+roles = cat_surf.vol_partition_roles_nmm(
+    on_label_grid("Neuromorphometrics.nii.gz"), roles)       # optional guard
+part  = cat_surf.vol_partition(label, roles, vx, parts=True)
+print(part["info"])           # fills in ml, Euler numbers of the white matter
+
+# The surface tools start from 0.5 mm voxels, cropped to the hemisphere
+lh, lattice = cat_surf.vol_partition_resample(part["lh"], vx, 0.5)
+nib.save(nib.Nifti1Image(lh, img.affine @ lattice), "lh_05mm.nii")
+```
+
+With the dictionary `seg` that `vol_unified_seg` returns, `CAT_VolUnifiedSeg
+-las` is `cat_surf.vol_las(seg["corrected"], seg["label"], vx)["las"]`, and
+`-las-simple` is `cat_surf.vol_las_simple(seg["corrected"], seg["prob"][..., 0],
+seg["prob"][..., 1], seg["prob"][..., 2], peaks=seg["params"]["pve_mean"])["las"]`
+where `seg["params"]["pve_done"]` is true (otherwise without `peaks`).
+`cat_surf.cli.vol_unified_seg` has no keyword for either.
+
+Things to know:
+
+- **`vol_las` needs T1 contrast** (CSF < GM < WM) and raises `RuntimeError`
+  where a tissue has no samples. Voxels that are not finite are no samples and
+  map to 0; `vol_las_simple` refuses them instead, because one NaN inside the
+  brain changes its result far around that voxel.
+- **`vol_las_simple` takes classes, not probabilities**: `uint8` 0..255 (a
+  voxel belongs to a class above 128) or boolean masks, in the order GM, WM,
+  CSF. Its `peaks` are CSF, GM, WM, as those of `vol_las`.
+- **The partition is made for 0.5 mm voxels.** Its lengths are mm and are
+  counted in steps of the mean voxel size, so a coarser or anisotropic grid
+  changes the maps (measured in the repository's `CLAUDE.md`, *Hemisphere
+  partition*).
+- **`world2vox` is the inverse of the atlas affine** and `iy` the inverse
+  deformation in the layout nibabel reads, `(X, Y, Z, 1, 3)`, or `(X, Y, Z, 3)`.
+- **`lattice` is in voxels of the source**: steps on the diagonal, the first
+  voxel in the last column, so `affine @ lattice` is the affine of the
+  resampled map. `CAT_VolPartition -vox` writes the same matrix in single
+  precision.
+
+The file-based mirrors `cat_surf.cli.vol_las` and `cat_surf.cli.vol_partition`
+read and write through libCAT's own NIfTI code, so their files are those of the
+binaries byte for byte, header included, and they need no nibabel.
 
 ### Volume input convention
 
@@ -341,6 +428,16 @@ cli.surf_distance("surf1.gii", "surf2.gii", "out.txt", mode="mean")
 
 # CAT_VolSanlm in.nii out.nii -strength 1.0
 cli.vol_sanlm("in.nii", "out.nii", strength=1.0)
+
+# CAT_VolLas -las las.nii -fields levels.nii corrected.nii label.nii
+cli.vol_las("corrected.nii", "label.nii", las_file="las.nii",
+            fields_file="levels.nii")
+
+# CAT_VolPartition -lh lh.nii -rh rh.nii -vox 0.5 -iy iy.nii \
+#     -guard Neuromorphometrics.nii.gz label.nii IBSR.nii.gz
+cli.vol_partition("label.nii", "IBSR.nii.gz", lh_file="lh.nii",
+                  rh_file="rh.nii", vox=0.5, iy_file="iy.nii",
+                  guard_file="Neuromorphometrics.nii.gz")
 ```
 
 The full mapping:
@@ -362,8 +459,10 @@ The full mapping:
 | `CAT_Vol2Surf` | `vol2surf` |
 | `CAT_VolAmap` | `vol_amap` |
 | `CAT_VolCalc` | `vol_calc` |
+| `CAT_VolLas` | `vol_las` (outputs behind `las_file`, `global_file`, `fields_file`, `samples_file` as the binary's `-las`, `-global`, `-fields`, `-samples`; `simple=True` is `-simple`) |
 | `CAT_VolLocalStat` | `vol_local_stat` (`-oriented` only) |
 | `CAT_VolMarchingCubes` | `vol_marching_cubes` |
+| `CAT_VolPartition` | `vol_partition` (outputs behind `lh_file`, `rh_file`, `parts_file`; `vox=0.5` is `-vox 0.5`) |
 | `CAT_VolRealign` | `vol_realign` (mcflirt's flags as keywords: `reffile`, `refvol`, `mats`, `plots`, `rmsabs`, `rmsrel`) |
 | `CAT_VolSanlm` | `vol_sanlm` |
 | `CAT_VolOrnlm` | `vol_ornlm` |

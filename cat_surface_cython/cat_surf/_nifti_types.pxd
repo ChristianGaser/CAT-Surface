@@ -85,7 +85,13 @@ cdef extern from "nifti1_io.h":
     int          nifti_set_filenames(nifti_image *nim, const char *prefix,
                                      int check, int set_byte_order)
     mat44        nifti_mat44_inverse(mat44 R)
+    void         nifti_mat44_to_quatern(mat44 R,
+                                        float *qb, float *qc, float *qd,
+                                        float *qx, float *qy, float *qz,
+                                        float *dx, float *dy, float *dz,
+                                        float *qfac)
 
     # NIfTI datatype codes
+    int DT_UINT8
     int DT_FLOAT32
     int NIFTI_TYPE_FLOAT32

@@ -582,6 +582,12 @@ cdef extern from "CAT_PpmSulci.h":
 cdef extern from "CAT_NiftiLib.h":
     nifti_image *read_nifti_float(const char *filename,
                                   float **data, int read_data)
+    int write_nifti_float(const char *output_filename, float *image,
+                          int data_type, double slope, int *dim, double *vox,
+                          nifti_image *in_ptr)
+    int write_nifti_float_4d(const char *output_filename, float *image,
+                             int data_type, double slope, int *dim, int nt,
+                             double *vox, nifti_image *in_ptr)
 
 
 # ---------------------------------------------------------------------------
@@ -1006,3 +1012,130 @@ cdef extern from "CAT_UnifiedSeg.h":
                                  const CAT_UnifiedSegResult *res,
                                  const CAT_UnifiedSegOpts *opts,
                                  const char *image, const char *tpl)
+
+
+# ---------------------------------------------------------------------------
+# CAT_Las.h — local adaptive segmentation (CAT_VolLas)
+# ---------------------------------------------------------------------------
+cdef extern from "CAT_Las.h":
+    enum:
+        CAT_LAS_ATLAS_CT
+        CAT_LAS_ATLAS_CB
+        CAT_LAS_ATLAS_BG
+        CAT_LAS_ATLAS_TH
+        CAT_LAS_ATLAS_BS
+        CAT_LAS_ATLAS_VT
+        CAT_LAS_ATLAS_HC
+        CAT_LAS_SAMPLE_CSF
+        CAT_LAS_SAMPLE_GM
+        CAT_LAS_SAMPLE_WM
+        CAT_LAS_SAMPLE_REGION
+    ctypedef struct CAT_LasOptions:
+        double peaks[3]
+        double strength
+        double fwhm_wm
+        double fwhm_gm
+        double fwhm_csf
+        double res
+        double pure
+        double grad_wm
+        double grad_gm
+        double div_pct
+        double support
+        int subcortical
+        double sub_max
+        double grad_hom
+        int verbose
+    ctypedef struct CAT_LasResult:
+        double peaks[3]
+        double background
+        double sample_ml[3]
+        double region_ml
+        int guards_off[3]
+        double level_min[3]
+        double level_max[3]
+        double level_sd[3]
+        double div_limit
+    void CAT_LasOptionsInit(CAT_LasOptions *opt)
+    int  CAT_Las(const float *src, const float *label,
+                 const unsigned char *atlas, const int *dims,
+                 const double *voxelsize, const CAT_LasOptions *opt,
+                 float *las, float *global_, float *fields,
+                 unsigned char *samples, CAT_LasResult *res)
+    int  CAT_LasSimple(const float *src, const unsigned char *cls_gm,
+                       const unsigned char *cls_wm,
+                       const unsigned char *cls_csf, const int *dims,
+                       const double *peaks, double lasstr, float *las,
+                       float *fields)
+    void CAT_LasAtlasToImage(const unsigned char *atlas, const int *adims,
+                             const double *world2vox, const float *iy,
+                             size_t n, unsigned char *out)
+
+
+# ---------------------------------------------------------------------------
+# CAT_Partition.h — hemisphere partition of a label map (CAT_VolPartition)
+# ---------------------------------------------------------------------------
+cdef extern from "CAT_Partition.h":
+    enum:
+        CAT_PART_LABELLED
+        CAT_PART_LEFT
+        CAT_PART_RIGHT
+        CAT_PART_CORTEX
+        CAT_PART_FILL
+        CAT_PART_VENTRICLE
+        CAT_PART_KEEPOUT
+        CAT_PART_EXCLUDE
+        CAT_PART_BRAINSTEM
+        CAT_PART_GUARD_CORTEX
+        CAT_PART_GUARD_MTL
+        CAT_PART_OUT_LEFT
+        CAT_PART_OUT_RIGHT
+        CAT_PART_OUT_FILL
+        CAT_PART_OUT_VENTRICLE
+        CAT_PART_OUT_EXCLUDE
+        CAT_PART_OUT_GUARD
+        CAT_PART_OUT_MASK
+    double CAT_PART_CROP_ISLAND
+    ctypedef struct CAT_PartitionOptions:
+        double atlas_margin
+        double cortex_margin
+        double side_open
+        double side_dilate
+        double side_close
+        double exclude_margin
+        double brainstem_reach
+        double fill_reach
+        double ventricle_reach
+        double keepout_margin
+        double mask_close
+        double mask_open
+        double mask_dilate
+        int guard
+        int verbose
+    ctypedef struct CAT_PartitionResult:
+        double fill_ml
+        double fill_gm_ml
+        double ventricle_ml
+        double guard_ml
+        double exclude_ml
+        double island_ml
+        double wm_ml[2]
+        double gm_ml[2]
+        long euler[2]
+    void CAT_PartitionOptionsInit(CAT_PartitionOptions *opt)
+    void CAT_PartitionRolesAseg(const unsigned short *atlas, size_t n,
+                                unsigned short *roles)
+    void CAT_PartitionRolesNmm(const unsigned short *atlas, size_t n,
+                               unsigned short *roles)
+    void CAT_PartitionAtlasToImage(const unsigned short *atlas,
+                                   const int *adims, const double *world2vox,
+                                   const float *iy, size_t n,
+                                   unsigned short *out)
+    int  CAT_Partition(const float *label, const unsigned short *roles,
+                       const int *dims, const double *voxelsize,
+                       const CAT_PartitionOptions *opt, float *lh, float *rh,
+                       unsigned char *parts, CAT_PartitionResult *res)
+    int  CAT_PartitionResample(const float *map, const int *dims,
+                               const double *voxelsize, double vox,
+                               double border, float **out, int *odims,
+                               double *start, double *step)
