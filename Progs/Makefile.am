@@ -96,5 +96,7 @@ bin_PROGRAMS = \
     CAT_SurfBBReg \
     CAT_VolRealign \
     CAT_VolShoot \
-    CAT_VolUnifiedSeg
+    CAT_VolUnifiedSeg \
+    CAT_VolLas \
+    CAT_VolPartition
 

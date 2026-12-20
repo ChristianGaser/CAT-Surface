@@ -24,6 +24,7 @@
 #include "CAT_NiftiLib.h"
 #include "CAT_ArgvCheck.h"
 #include "CAT_UnifiedSeg.h"
+#include "CAT_Las.h"
 
 static CAT_UnifiedSegOpts opts; /* defaults set in main() before parsing */
 
@@ -36,6 +37,8 @@ static char *y_file = NULL;
 static char *iy_file = NULL;
 static char *jac_file = NULL;
 static char *params_file = NULL;
+static char *las_file = NULL;
+static int las_simple = 0;
 static char *affine_file = NULL;
 static char *mask_file = NULL;
 static char *affreg_name = NULL;
@@ -66,6 +69,10 @@ static ArgvInfo argTable[] = {
      "Write the Jacobian determinant of the deformation (template grid)."},
     {"-params", ARGV_STRING, (char *)1, (char *)&params_file,
      "Write the estimated parameters and a summary of the run as JSON."},
+    {"-las", ARGV_STRING, (char *)1, (char *)&las_file,
+     "Write the locally normalised image (background 0, CSF 1/3, GM 2/3, WM 1):\n\t\t\tthe local adaptive segmentation of CAT_VolLas with its defaults, from\n\t\t\tthe bias-corrected image and the label map."},
+    {"-las-simple", ARGV_CONSTANT, (char *)1, (char *)&las_simple,
+     "With -las: the simplified LAS of CAT12 (cat_main_LASsimple.m) from the\n\t\t\tclass maps instead, as CAT_VolLas -simple."},
     {NULL, ARGV_HELP, NULL, NULL, "Options:"},
     {"-sanlm", ARGV_CONSTANT, (char *)1, (char *)&opts.sanlm,
      "Segment the image denoised with the SANLM filter; the parameters are still\n\t\t\testimated from the image as it came."},
@@ -425,10 +432,12 @@ main(int argc, char *argv[])
                         "expected the image and Template_0 or all %d templates,"
                         " got %d arguments", CAT_SHOOT_NTEMPLATES, argc - 1);
     if (!prob_file && !label_file && !pve_file && !corrected_file && !bias_file &&
-        !y_file && !iy_file && !jac_file && !params_file)
+        !y_file && !iy_file && !jac_file && !params_file && !las_file)
         cat_usage_error(argv[0], &usage,
                         "at least one output is required (-prob, -label, -pve,"
-                        " -corrected, -bias, -y, -iy, -jac or -params)");
+                        " -corrected, -bias, -y, -iy, -jac, -params or -las)");
+    if (las_simple && !las_file)
+        cat_usage_error(argv[0], &usage, "-las-simple needs -las");
     if (verbose2) opts.verbose = 2;
     if (no_pve) opts.pve = 0;
     if (opts.cleanup < 0 || opts.cleanup > 3)
@@ -566,16 +575,19 @@ main(int argc, char *argv[])
         free(m);
     }
 
-    if (prob_file) prob = (unsigned char *)malloc(CAT_USEG_NCLASSES * n);
-    if (label_file) label = (float *)malloc(sizeof(float) * n);
+    /* the local normalisation reads the label map and the corrected image,
+       the simplified one the class maps */
+    if (prob_file || (las_file && las_simple)) prob = (unsigned char *)malloc(CAT_USEG_NCLASSES * n);
+    if (label_file || las_file) label = (float *)malloc(sizeof(float) * n);
     if (pve_file) pve = (unsigned char *)malloc(CAT_USEG_NCLASSES * n);
-    if (corrected_file) corrected = (float *)malloc(sizeof(float) * n);
+    if (corrected_file || las_file) corrected = (float *)malloc(sizeof(float) * n);
     if (bias_file) bias = (float *)malloc(sizeof(float) * n);
     if (y_file) y = (float *)malloc(sizeof(float) * 3 * nt);
     if (iy_file) iy = (float *)malloc(sizeof(float) * 3 * n);
     if (jac_file) jac = (float *)malloc(sizeof(float) * nt);
-    if ((prob_file && !prob) || (label_file && !label) || (pve_file && !pve) ||
-        (corrected_file && !corrected) || (bias_file && !bias) || (y_file && !y) ||
+    if (((prob_file || (las_file && las_simple)) && !prob) ||
+        ((label_file || las_file) && !label) || (pve_file && !pve) ||
+        ((corrected_file || las_file) && !corrected) || (bias_file && !bias) || (y_file && !y) ||
         (iy_file && !iy) || (jac_file && !jac))
     {
         fprintf(stderr, "Error: out of memory.\n");
@@ -606,6 +618,48 @@ main(int argc, char *argv[])
     if (iy_file && write_deformation(iy_file, iy, dims, tmat, hdr_in)) exit(EXIT_FAILURE);
     if (jac_file && !write_nifti_float(jac_file, jac, DT_FLOAT32, 1.0, tdims, tvox, hdr_tpl))
         exit(EXIT_FAILURE);
+    if (las_file)
+    {
+        float *las = (float *)malloc(sizeof(float) * n);
+        double peaks[3] = {0.0, 0.0, 0.0};
+        int rc;
+
+        if (!las)
+        {
+            fprintf(stderr, "Error: out of memory.\n");
+            exit(EXIT_FAILURE);
+        }
+        if (las_simple)
+        {
+            /* the intensities of the pure tissues, where the model estimated
+               them: what CAT hands its simple LAS from SPM's Gaussians */
+            if (res.pve_done)
+                for (k = 0; k < 3; k++) peaks[k] = res.pve_mean[k];
+            rc = CAT_LasSimple(corrected, prob, prob + n, prob + 2 * n, dims, peaks, 1.0, las,
+                               NULL);
+        }
+        else
+        {
+            /* The peaks are left to CAT_Las(), which takes them from the label
+               map: this is CAT_VolLas on -corrected and -label, bit for bit.
+               With the means of the partial volume model instead, pure CSF
+               of a phantom came out at 0.96-0.97 of its level, not 0.99-1.00. */
+            CAT_LasOptions lopt;
+
+            CAT_LasOptionsInit(&lopt);
+            lopt.verbose = opts.verbose > 0;
+            rc = CAT_Las(corrected, label, NULL, dims, vox, &lopt, las, NULL, NULL, NULL, NULL);
+        }
+        if (rc)
+        {
+            fprintf(stderr, "Error: the local normalisation failed (%s).\n",
+                    (rc == 2) ? "a tissue has no samples" : "invalid input");
+            exit(EXIT_FAILURE);
+        }
+        if (!write_nifti_float(las_file, las, DT_FLOAT32, 1.0, dims, vox, hdr_in))
+            exit(EXIT_FAILURE);
+        free(las);
+    }
     if (params_file && CAT_UnifiedSegWriteJson(params_file, &res, &opts, argv[1], argv[2]))
     {
         fprintf(stderr, "Error writing %s.\n", params_file);

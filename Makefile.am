@@ -373,6 +373,7 @@ noinst_HEADERS = \
     Include/CAT_Cat12Utils.h \
     Include/CAT_Cat12Approx.h \
     Include/CAT_Las.h \
+    Include/CAT_Partition.h \
     3rdparty/spm_shoot/spm_shoot.h \
     3rdparty/spm_shoot/shoot_types.h \
     3rdparty/spm_shoot/shoot_namespace.h \
@@ -491,7 +492,8 @@ libCAT_la_SOURCES = \
     Lib/CAT_GeodesicShoot.c \
     Lib/CAT_UnifiedSeg.c \
     Lib/CAT_Cat12Approx.c \
-    Lib/CAT_Las.c
+    Lib/CAT_Las.c \
+    Lib/CAT_Partition.c
 .PHONY: docs docs-clean
 
 docs:
