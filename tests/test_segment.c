@@ -1,0 +1,827 @@
+#include "minunit.h"
+#include "CAT_Segment.h"
+#include "useg_phantom.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ------------------------------------------------------------------ */
+/* AMAP on a ball of shells                                            */
+/* ------------------------------------------------------------------ */
+
+/*
+ * A ball of white matter (to a radius of R_WM voxels) in grey matter (to
+ * R_GM) in CSF (to R_CSF), every boundary a ramp one voxel wide.  The brain
+ * mask of CAT_SegmentAmap(), a label of at least 0.5, reaches R_CSF voxels
+ * from the centre along every axis.
+ */
+#define R_WM 12.0
+#define R_GM 18.0
+#define R_CSF 23.0
+#define NOISE 0.02
+
+static const double vx1[3] = {1.0, 1.0, 1.0};
+
+/** \brief Label at distance r of the centre, with the white matter boundary at rwm. */
+static double
+shell_label(double r, double rwm)
+{
+    if (r <= rwm - 0.5)
+        return 3.0;
+    if (r < rwm + 0.5)
+        return 3.0 - (r - (rwm - 0.5));
+    if (r <= R_GM - 0.5)
+        return 2.0;
+    if (r < R_GM + 0.5)
+        return 2.0 - (r - (R_GM - 0.5));
+    if (r <= R_CSF - 0.5)
+        return 1.0;
+    if (r < R_CSF + 0.5)
+        return 1.0 - (r - (R_CSF - 0.5));
+    return 0.0;
+}
+
+/** \brief Noise that depends on the position in the brain only, not on the volume around it. */
+static double
+shell_noise(int dx, int dy, int dz)
+{
+    unsigned long long state = (unsigned long long)(dx + 64) + 131ULL * (unsigned long long)(dy + 64) +
+                               17161ULL * (unsigned long long)(dz + 64);
+
+    lcg_normal(&state);
+    return lcg_normal(&state);
+}
+
+/**
+ * \brief The ball with its centre at c in a volume d.
+ *
+ * \param d     (in)  dimensions
+ * \param c     (in)  centre in voxels
+ * \param rwm   (in)  radius of the white matter in the label map
+ * \param label (out) label map; NULL to skip
+ * \param img   (out) image on the scale of LAS (CSF 1/3, GM 2/3, WM 1) with
+ *                    the white matter boundary at R_WM, and noise; NULL to skip
+ * \param rad   (out) distance of every voxel from the centre; NULL to skip
+ */
+static void
+shells(const int d[3], const int c[3], double rwm, float *label, float *img, float *rad)
+{
+    int x, y, z;
+    size_t i = 0;
+
+    for (z = 0; z < d[2]; z++)
+        for (y = 0; y < d[1]; y++)
+            for (x = 0; x < d[0]; x++, i++)
+            {
+                const int dx = x - c[0], dy = y - c[1], dz = z - c[2];
+                const double r = sqrt((double)(dx * dx + dy * dy + dz * dz));
+
+                if (label)
+                    label[i] = (float)shell_label(r, rwm);
+                if (img)
+                {
+                    const double l = shell_label(r, R_WM);
+
+                    img[i] = (float)((l > 0.0) ? l / 3.0 + NOISE * shell_noise(dx, dy, dz) : 0.02);
+                }
+                if (rad)
+                    rad[i] = (float)r;
+            }
+}
+
+#define BN 56
+static const int bd[3] = {BN, BN, BN};
+static const int bc[3] = {28, 28, 28};
+static const size_t BV = (size_t)BN * BN * BN;
+
+/** \brief Mean of v where lo <= rad < hi. */
+static double
+shell_mean(const float *v, const float *rad, size_t n, double lo, double hi)
+{
+    double s = 0.0, k = 0.0;
+    size_t i;
+
+    for (i = 0; i < n; i++)
+        if (rad[i] >= lo && rad[i] < hi)
+        {
+            s += v[i];
+            k += 1.0;
+        }
+    return (k > 0.0) ? s / k : 0.0;
+}
+
+static void
+test_amap_arguments(void)
+{
+    float *label = (float *)malloc(sizeof(float) * BV), *img = (float *)malloc(sizeof(float) * BV);
+    float *out = (float *)malloc(sizeof(float) * BV);
+    const int bad[3] = {BN, 0, BN};
+    const double novox[3] = {1.0, 0.0, 1.0};
+    CAT_SegmentAmapOpts opt;
+    size_t i;
+
+    shells(bd, bc, R_WM, label, img, NULL);
+    MU_ASSERT("no image is rejected",
+              CAT_SegmentAmap(NULL, label, bd, vx1, NULL, out, NULL, NULL, NULL, NULL) == 1);
+    MU_ASSERT("no label map is rejected",
+              CAT_SegmentAmap(img, NULL, bd, vx1, NULL, out, NULL, NULL, NULL, NULL) == 1);
+    MU_ASSERT("no output is rejected",
+              CAT_SegmentAmap(img, label, bd, vx1, NULL, NULL, NULL, NULL, NULL, NULL) == 1);
+    MU_ASSERT("an empty volume is rejected",
+              CAT_SegmentAmap(img, label, bad, vx1, NULL, out, NULL, NULL, NULL, NULL) == 1);
+    MU_ASSERT("a voxel size of 0 is rejected",
+              CAT_SegmentAmap(img, label, bd, novox, NULL, out, NULL, NULL, NULL, NULL) == 1);
+    CAT_SegmentAmapOptionsInit(&opt);
+    opt.n_iters = 0;
+    MU_ASSERT("no iteration is rejected",
+              CAT_SegmentAmap(img, label, bd, vx1, &opt, out, NULL, NULL, NULL, NULL) == 1);
+    CAT_SegmentAmapOptionsInit(&opt);
+    opt.sub = 0;
+    MU_ASSERT("no lattice is rejected",
+              CAT_SegmentAmap(img, label, bd, vx1, &opt, out, NULL, NULL, NULL, NULL) == 1);
+    CAT_SegmentAmapOptionsInit(&opt);
+    opt.mrf = -1.0;
+    MU_ASSERT("a negative MRF weight is rejected",
+              CAT_SegmentAmap(img, label, bd, vx1, &opt, out, NULL, NULL, NULL, NULL) == 1);
+
+    /* a label map without white matter, and one without a brain */
+    for (i = 0; i < BV; i++)
+        if (label[i] > 2.0f)
+            label[i] = 2.0f;
+    MU_ASSERT("a label map without white matter is reported",
+              CAT_SegmentAmap(img, label, bd, vx1, NULL, out, NULL, NULL, NULL, NULL) == 3);
+    memset(label, 0, sizeof(float) * BV);
+    MU_ASSERT("a label map without a brain is reported",
+              CAT_SegmentAmap(img, label, bd, vx1, NULL, out, NULL, NULL, NULL, NULL) == 3);
+    free(label);
+    free(img);
+    free(out);
+}
+
+/* The initial label map has its white matter boundary two voxels too far in. */
+static void
+test_amap_recovers(void)
+{
+    float *truth = (float *)malloc(sizeof(float) * BV), *init = (float *)malloc(sizeof(float) * BV);
+    float *img = (float *)malloc(sizeof(float) * BV), *out = (float *)malloc(sizeof(float) * BV);
+    float *rad = (float *)malloc(sizeof(float) * BV);
+    unsigned char *prob = (unsigned char *)malloc(3 * BV);
+    double mean[3], changed = -1.0, limited = -1.0, e0 = 0.0, e1 = 0.0, nb = 0.0;
+    double n_pure = 0.0, n_mixed = 0.0;
+    int ok = 1, pure = 1;
+    size_t i;
+
+    shells(bd, bc, R_WM, truth, img, rad);
+    shells(bd, bc, R_WM - 2.0, init, NULL, NULL);
+    MU_ASSERT("runs", CAT_SegmentAmap(img, init, bd, vx1, NULL, out, prob, mean, &changed,
+                                      &limited) == 0);
+    for (i = 0; i < BV; i++)
+        if (truth[i] >= 0.5f)
+        {
+            e0 += ((double)init[i] - truth[i]) * ((double)init[i] - truth[i]);
+            e1 += ((double)out[i] - truth[i]) * ((double)out[i] - truth[i]);
+            nb += 1.0;
+        }
+    e0 = sqrt(e0 / nb);
+    e1 = sqrt(e1 / nb);
+    MU_ASSERT("the label map is far closer to the truth than the initial one", e1 < 0.25 * e0);
+    MU_ASSERT("the shell that was grey matter is white matter",
+              shell_mean(init, rad, BV, R_WM - 1.5, R_WM - 0.5) < 2.01 &&
+                  shell_mean(out, rad, BV, R_WM - 1.5, R_WM - 0.5) > 2.95);
+    MU_ASSERT("the means are those of the image", fabs(mean[0] - 1.0 / 3.0) < 0.02 &&
+                                                      fabs(mean[1] - 2.0 / 3.0) < 0.02 &&
+                                                      fabs(mean[2] - 1.0) < 0.02);
+    MU_ASSERT("the volume that changed is that shell: 2.9 ml", changed > 2.0 && changed < 4.0);
+    MU_ASSERT("nothing was limited", limited == 0.0);
+
+    /* tissue away from the boundaries is pure: nearly all of it exactly.  A
+       voxel whose noise is more than about 2.5 SD towards the neighbouring
+       tissue falls into AMAP's mixed class (33 of 4945 in white matter) and
+       gets a label between the two */
+    for (i = 0; i < BV; i++)
+    {
+        const double r = rad[i];
+        double want = 0.0;
+
+        if (r < R_WM - 1.5)
+            want = 3.0;
+        else if (r > R_WM + 1.5 && r < R_GM - 1.5)
+            want = 2.0;
+        else if (r > R_GM + 1.5 && r < R_CSF - 1.5)
+            want = 1.0;
+        if (want == 0.0)
+            continue;
+        n_pure += 1.0;
+        if ((double)out[i] != want)
+            n_mixed += 1.0;
+        if (fabs((double)out[i] - want) > 0.35)
+            pure = 0;
+    }
+    MU_ASSERT("pure tissue is exactly 1, 2 or 3 in more than 99% of its voxels",
+              n_mixed < 0.01 * n_pure);
+    MU_ASSERT("... and within 0.35 of it in the rest", pure);
+
+    /* the fractions say the label */
+    for (i = 0; i < BV; i++)
+    {
+        const double l = out[i], g = prob[i] / 255.0, w = prob[BV + i] / 255.0,
+                     c = prob[2 * BV + i] / 255.0;
+
+        if (l >= 1.0 && (fabs(g + w + c - 1.0) > 0.005 || fabs(c + 2.0 * g + 3.0 * w - l) > 0.01))
+            ok = 0;
+        if (l < 1.0 && (prob[i] || prob[BV + i] || fabs(c - l) > 0.003))
+            ok = 0;
+    }
+    MU_ASSERT("the fractions sum to 1 in the brain and give the label", ok);
+
+    /* in place */
+    MU_ASSERT("runs in place",
+              CAT_SegmentAmap(img, init, bd, vx1, NULL, init, NULL, NULL, NULL, NULL) == 0);
+    MU_ASSERT("in place gives the same", memcmp(init, out, sizeof(float) * BV) == 0);
+    free(truth);
+    free(init);
+    free(img);
+    free(out);
+    free(rad);
+    free(prob);
+}
+
+/* A sheet as bright as grey matter in the CSF, as dura and vessels are. */
+static void
+test_amap_limit(void)
+{
+    float *label = (float *)malloc(sizeof(float) * BV), *img = (float *)malloc(sizeof(float) * BV);
+    float *lim = (float *)malloc(sizeof(float) * BV), *all = (float *)malloc(sizeof(float) * BV);
+    float *rad = (float *)malloc(sizeof(float) * BV);
+    CAT_SegmentAmapOpts opt;
+    double limited = 0.0, none = -1.0, sheet = 0.0, s_lim = 0.0, s_all = 0.0;
+    int x, y, z, kept = 1, edge_kept = 1, edge_gone = 1, same = 1, n_edge = 0;
+    size_t i = 0;
+
+    shells(bd, bc, R_WM, label, img, rad);
+    for (z = 0; z < BN; z++)
+        for (y = 0; y < BN; y++)
+            for (x = 0; x < BN; x++, i++)
+                if (rad[i] >= R_GM + 2.0 && rad[i] < R_GM + 3.0 && z > bc[2] + 4)
+                {
+                    img[i] += (float)(1.0 / 3.0);
+                    sheet += 1.0;
+                }
+
+    CAT_SegmentAmapOptionsInit(&opt);
+    MU_ASSERT("the limit is on by default", opt.limit == 1);
+    MU_ASSERT("runs", CAT_SegmentAmap(img, label, bd, vx1, &opt, lim, NULL, NULL, NULL,
+                                      &limited) == 0);
+    opt.limit = 0;
+    MU_ASSERT("runs without the limit",
+              CAT_SegmentAmap(img, label, bd, vx1, &opt, all, NULL, NULL, NULL, &none) == 0);
+
+    for (i = 0; i < BV; i++)
+    {
+        if (rad[i] >= R_GM + 2.0 && rad[i] < R_GM + 3.0 && img[i] > 0.5f)
+        {
+            s_lim += lim[i];
+            s_all += all[i];
+        }
+        if (label[i] <= (float)CAT_SEGMENT_NO_TISSUE && lim[i] != label[i])
+            kept = 0;
+        if (label[i] > 0.0f && label[i] < 0.5f)
+        {
+            n_edge++;
+            if (lim[i] != label[i])
+                edge_kept = 0;
+            if (all[i] != 0.0f)
+                edge_gone = 0;
+        }
+        /* where the initial label map holds tissue both give AMAP's label */
+        if (label[i] > (float)CAT_SEGMENT_NO_TISSUE && rad[i] < R_GM - 1.5 && lim[i] != all[i])
+            same = 0;
+    }
+    MU_ASSERT("the phantom has a sheet and a soft edge", sheet > 100.0 && n_edge > 100);
+    MU_ASSERT("with the limit the initial label stays where it holds no tissue", kept);
+    MU_ASSERT("... so the sheet stays CSF", s_lim / sheet == 1.0);
+    MU_ASSERT("... and is counted", fabs(limited - sheet / 1000.0) < 0.2 * sheet / 1000.0);
+    MU_ASSERT("without the limit AMAP calls the sheet grey matter", s_all / sheet > 1.8);
+    MU_ASSERT("... and counts nothing", none == 0.0);
+    MU_ASSERT("the soft edge of the brain stays with the limit", edge_kept);
+    MU_ASSERT("... and is 0 without", edge_gone);
+    MU_ASSERT("inside the tissue the limit changes nothing", same);
+    free(label);
+    free(img);
+    free(lim);
+    free(all);
+    free(rad);
+}
+
+/* Voxels of the brain without data are CSF and take no part. */
+static void
+test_amap_nodata(void)
+{
+    float *label = (float *)malloc(sizeof(float) * BV), *img = (float *)malloc(sizeof(float) * BV);
+    float *out = (float *)malloc(sizeof(float) * BV);
+    int x, y, z, ok = 1, n = 0;
+    size_t i = 0;
+
+    shells(bd, bc, R_WM, label, img, NULL);
+    for (z = 0; z < BN; z++)
+        for (y = 0; y < BN; y++)
+            for (x = 0; x < BN; x++, i++)
+                if (x >= 30 && x < 34 && y >= 26 && y < 30)
+                {
+                    if (z >= 26 && z < 30)
+                        img[i] = (float)NAN; /* in white matter */
+                    else if (z >= 41 && z < 44)
+                        img[i] = 0.0f; /* in grey matter */
+                    else if (z >= 20 && z < 22)
+                        img[i] = -1.0f;
+                }
+    MU_ASSERT("runs", CAT_SegmentAmap(img, label, bd, vx1, NULL, out, NULL, NULL, NULL, NULL) == 0);
+    for (i = 0; i < BV; i++)
+    {
+        if (!isfinite(out[i]))
+            ok = 0;
+        if (label[i] > (float)CAT_SEGMENT_NO_TISSUE && !(isfinite(img[i]) && img[i] > 0.0f))
+        {
+            n++;
+            if (out[i] != 1.0f)
+                ok = 0;
+        }
+    }
+    MU_ASSERT("the phantom has tissue without data", n > 100);
+    MU_ASSERT("tissue without data becomes CSF, and no label is NaN", ok);
+    free(label);
+    free(img);
+    free(out);
+}
+
+/* The result depends on the brain, not on the volume around it. */
+static void
+test_amap_field_of_view(void)
+{
+    const int d2[3] = {70, 64, 60}, c2[3] = {41, 30, 29};
+    /* the brain touches the first voxel along x and the last along z */
+    const int d3[3] = {60, 56, 52}, c3[3] = {23, 28, 28};
+    const size_t n2 = (size_t)d2[0] * d2[1] * d2[2], n3 = (size_t)d3[0] * d3[1] * d3[2];
+    float *label = (float *)malloc(sizeof(float) * BV), *img = (float *)malloc(sizeof(float) * BV);
+    float *out = (float *)malloc(sizeof(float) * BV);
+    float *l2 = (float *)malloc(sizeof(float) * n2), *i2 = (float *)malloc(sizeof(float) * n2);
+    float *o2 = (float *)malloc(sizeof(float) * n2);
+    float *l3 = (float *)malloc(sizeof(float) * n3), *i3 = (float *)malloc(sizeof(float) * n3);
+    float *o3 = (float *)malloc(sizeof(float) * n3);
+    CAT_SegmentAmapOpts opt;
+    int x, y, z, same2 = 1, same3 = 1, touches = 0;
+
+    shells(bd, bc, R_WM, label, img, NULL);
+    shells(d2, c2, R_WM, l2, i2, NULL);
+    shells(d3, c3, R_WM, l3, i3, NULL);
+    MU_ASSERT("runs", CAT_SegmentAmap(img, label, bd, vx1, NULL, out, NULL, NULL, NULL, NULL) == 0);
+    MU_ASSERT("runs in a larger volume",
+              CAT_SegmentAmap(i2, l2, d2, vx1, NULL, o2, NULL, NULL, NULL, NULL) == 0);
+    MU_ASSERT("runs with the brain at the border",
+              CAT_SegmentAmap(i3, l3, d3, vx1, NULL, o3, NULL, NULL, NULL, NULL) == 0);
+    for (z = -24; z <= 24; z++)
+        for (y = -24; y <= 24; y++)
+            for (x = -24; x <= 24; x++)
+            {
+                const float a = out[((size_t)(z + bc[2]) * BN + (size_t)(y + bc[1])) * BN +
+                                    (size_t)(x + bc[0])];
+                const int x3 = x + c3[0], y3 = y + c3[1], z3 = z + c3[2];
+
+                if (a != o2[((size_t)(z + c2[2]) * d2[1] + (size_t)(y + c2[1])) * d2[0] +
+                            (size_t)(x + c2[0])])
+                    same2 = 0;
+                if (x3 < 0 || x3 >= d3[0] || y3 < 0 || y3 >= d3[1] || z3 < 0 || z3 >= d3[2])
+                    continue;
+                if (a != o3[((size_t)z3 * d3[1] + (size_t)y3) * d3[0] + (size_t)x3])
+                    same3 = 0;
+                if ((x3 == 0 || z3 == d3[2] - 1) && a >= 0.5f)
+                    touches = 1;
+            }
+    MU_ASSERT("the same brain in a larger volume gets the same labels", same2);
+    MU_ASSERT("the brain reaches the border of the third volume", touches);
+    MU_ASSERT("... and gets the same labels there", same3);
+
+    /* a lattice wider than the volume is one estimate for all of it */
+    CAT_SegmentAmapOptionsInit(&opt);
+    opt.sub = 100000;
+    MU_ASSERT("runs with one lattice point",
+              CAT_SegmentAmap(img, label, bd, vx1, &opt, o2, NULL, NULL, NULL, NULL) == 0);
+    opt.sub = 500;
+    MU_ASSERT("runs with another width beyond the volume",
+              CAT_SegmentAmap(img, label, bd, vx1, &opt, o3, NULL, NULL, NULL, NULL) == 0);
+    MU_ASSERT("which gives the same", memcmp(o2, o3, sizeof(float) * BV) == 0);
+    free(label);
+    free(img);
+    free(out);
+    free(l2);
+    free(i2);
+    free(o2);
+    free(l3);
+    free(i3);
+    free(o3);
+}
+
+/* ------------------------------------------------------------------ */
+/* the chain on the head phantom                                       */
+/* ------------------------------------------------------------------ */
+
+static const int idims[3] = {IX, IY, IZ};
+static const double ivox[3] = {IVOX, IVOX, IVOX};
+
+/** \brief An atlas on the template grid, aseg numbering: white matter and cortex of two sides. */
+static unsigned short *
+make_atlas(void)
+{
+    unsigned short *a = (unsigned short *)calloc(NT, sizeof(unsigned short));
+    double M[16], p[NCLS];
+    int i, j, k;
+
+    grid_matrix(TX, TY, TZ, TVOX, M);
+    for (k = 0; k < TZ; k++)
+        for (j = 0; j < TY; j++)
+            for (i = 0; i < TX; i++)
+            {
+                const double x = M[0] * i + M[3];
+
+                phantom(x, M[5] * j + M[7], M[10] * k + M[11], p);
+                if (p[0] + p[1] > 0.5)
+                    a[i + (size_t)TX * (j + (size_t)TY * k)] =
+                        (unsigned short)((p[1] > p[0]) ? ((x < 0.0) ? 2 : 41) : ((x < 0.0) ? 3 : 42));
+            }
+    return a;
+}
+
+/** \brief Templates, atlas and matrices of the phantom as priors. */
+static void
+phantom_priors(float **tpl, const unsigned short *atlas, CAT_SegmentPriors *pr)
+{
+    int l;
+
+    memset(pr, 0, sizeof(*pr));
+    for (l = 0; l < CAT_SHOOT_NTEMPLATES; l++)
+        pr->templates[l] = tpl[l];
+    pr->tdims[0] = TX;
+    pr->tdims[1] = TY;
+    pr->tdims[2] = TZ;
+    grid_matrix(TX, TY, TZ, TVOX, pr->tmat);
+    pr->atlas = atlas;
+    pr->adims[0] = TX;
+    pr->adims[1] = TY;
+    pr->adims[2] = TZ;
+    /* the inverse of the template matrix */
+    pr->a_world2vox[0] = pr->a_world2vox[5] = pr->a_world2vox[10] = 1.0 / TVOX;
+    pr->a_world2vox[3] = (TX - 1) / 2.0;
+    pr->a_world2vox[7] = (TY - 1) / 2.0;
+    pr->a_world2vox[11] = (TZ - 1) / 2.0;
+    pr->a_world2vox[15] = 1.0;
+}
+
+/** \brief Options of the chain for the phantom. */
+static void
+chain_options(CAT_SegmentOpts *o)
+{
+    int k;
+
+    CAT_SegmentOptionsInit(o);
+    for (k = 0; k < NCLS; k++)
+        o->uniseg.ngaus[k] = 1;
+    o->uniseg.shoot.lowres = 6.5;
+    o->uniseg.samp = 7.0;
+}
+
+/** \brief Dice of the rounded label l with class c of the truth (0 GM, 1 WM, 2 CSF). */
+static double
+label_dice(const float *label, const unsigned char *truth, int c)
+{
+    const int want = (c == 0) ? 2 : ((c == 1) ? 3 : 1);
+    double a = 0.0, b = 0.0, ab = 0.0;
+    size_t i;
+
+    for (i = 0; i < NI; i++)
+    {
+        const int is = (int)floor((double)label[i] + 0.5) == want, should = truth[i] == c;
+
+        a += is;
+        b += should;
+        ab += is && should;
+    }
+    return (a + b > 0.0) ? 2.0 * ab / (a + b) : 0.0;
+}
+
+static void
+test_chain_arguments(void)
+{
+    float **tpl = make_templates();
+    float *img = (float *)malloc(sizeof(float) * NI);
+    CAT_SegmentPriors pr;
+    CAT_SegmentOpts o;
+    CAT_SegmentResult res;
+    double M[16];
+
+    make_image(img, NULL, 2.0, 1);
+    grid_matrix(IX, IY, IZ, IVOX, M);
+    phantom_priors(tpl, NULL, &pr);
+    chain_options(&o);
+
+    MU_ASSERT("no result is rejected", CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL,
+                                                   NULL, NULL, NULL, NULL, NULL, NULL) == 1);
+    MU_ASSERT("no image is rejected", CAT_Segment(NULL, idims, M, NULL, &pr, NULL, &o, NULL, NULL,
+                                                  NULL, NULL, NULL, NULL, NULL, &res) == 1);
+    MU_ASSERT("no priors are rejected", CAT_Segment(img, idims, M, NULL, NULL, NULL, &o, NULL,
+                                                    NULL, NULL, NULL, NULL, NULL, NULL, &res) == 1);
+    pr.templates[3] = NULL;
+    MU_ASSERT("a missing template is rejected",
+              CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL, NULL,
+                          NULL, &res) == 1);
+    phantom_priors(tpl, NULL, &pr);
+    o.vox = -1.0;
+    MU_ASSERT("a negative voxel size of the hemisphere maps is rejected",
+              CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL, NULL,
+                          NULL, &res) == 1);
+    MU_ASSERT("... and leaves a result that can be freed", res.lh.map == NULL && res.rh.map == NULL);
+    CAT_SegmentResultFree(&res);
+    CAT_SegmentResultFree(NULL);
+    MU_ASSERT("the report needs a file and a result",
+              CAT_SegmentWriteJson(NULL, &res, NULL, NULL) == 1 &&
+                  CAT_SegmentWriteJson("test_segment_report.json", NULL, NULL, NULL) == 1);
+    free(img);
+    free_templates(tpl);
+}
+
+/*
+ * Without AMAP the chain is the single steps one after the other, bit for
+ * bit; with it, the label map is that of CAT_SegmentAmap() on their results.
+ */
+static void
+test_chain(void)
+{
+    float **tpl = make_templates();
+    unsigned short *atlas = make_atlas();
+    float *img = (float *)malloc(sizeof(float) * NI);
+    unsigned char *truth = (unsigned char *)malloc(NI);
+    /* the chain without AMAP */
+    float *label = (float *)malloc(sizeof(float) * NI), *cor = (float *)malloc(sizeof(float) * NI);
+    float *las = (float *)malloc(sizeof(float) * NI), *iy = (float *)malloc(sizeof(float) * 3 * NI);
+    unsigned char *prob = (unsigned char *)malloc(3 * NI);
+    /* the single steps */
+    float *rlabel = (float *)malloc(sizeof(float) * NI), *rcor = (float *)malloc(sizeof(float) * NI);
+    float *rlas = (float *)malloc(sizeof(float) * NI), *riy = (float *)malloc(sizeof(float) * 3 * NI);
+    float *mm = (float *)malloc(sizeof(float) * 3 * NI);
+    float *rlh = (float *)malloc(sizeof(float) * NI), *rrh = (float *)malloc(sizeof(float) * NI);
+    unsigned char *rpve = (unsigned char *)malloc((size_t)NCLS * NI);
+    unsigned short *onimg = (unsigned short *)malloc(sizeof(unsigned short) * NI);
+    unsigned short *roles = (unsigned short *)calloc(NI, sizeof(unsigned short));
+    /* the chain with AMAP */
+    float *alabel = (float *)malloc(sizeof(float) * NI), *ralabel = (float *)malloc(sizeof(float) * NI);
+    unsigned char *aprob = (unsigned char *)malloc(3 * NI), *raprob = (unsigned char *)malloc(3 * NI);
+    float *out = NULL;
+    const float *t[CAT_SHOOT_NTEMPLATES];
+    CAT_SegmentPriors pr;
+    CAT_SegmentOpts o;
+    CAT_SegmentResult res, ares;
+    CAT_UnifiedSegResult ures;
+    CAT_LasResult lres;
+    CAT_PartitionResult part_res;
+    double M[16], start[3], step[3], rmean[3], rchanged = 0.0, rlimited = 0.0, vol[3] = {0, 0, 0};
+    int od[3], k, rc;
+    size_t i;
+    FILE *fp;
+
+    make_image(img, truth, 2.0, 1);
+    grid_matrix(IX, IY, IZ, IVOX, M);
+    phantom_priors(tpl, atlas, &pr);
+    for (k = 0; k < CAT_SHOOT_NTEMPLATES; k++)
+        t[k] = tpl[k];
+
+    /* --- without AMAP, hemisphere maps on 1 mm voxels --- */
+    chain_options(&o);
+    o.amap = 0;
+    o.vox = 1.0;
+    /* settings of the stages that are not the defaults: they must arrive */
+    o.las.fwhm_wm = 16.0;
+    o.part.side_dilate *= 4.0;
+    o.border = 5.0;
+    rc = CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, label, prob, cor, las, NULL, iy, NULL,
+                     &res);
+    MU_ASSERT("the chain without AMAP runs", rc == 0);
+    if (rc)
+        goto done;
+    MU_ASSERT("it says what it did", res.las_done && !res.amap_done && res.part_done);
+    MU_ASSERT("grey and white matter are recovered",
+              label_dice(label, truth, 0) > 0.90 && label_dice(label, truth, 1) > 0.95);
+
+    rc = CAT_UnifiedSegEx(img, idims, M, t, pr.tdims, pr.tmat, NULL, NULL, NULL, &o.uniseg, NULL,
+                          rlabel, rpve, rcor, NULL, NULL, riy, NULL, &ures);
+    MU_ASSERT("the unified segmentation runs by itself", rc == 0);
+    if (rc)
+        goto done;
+    MU_ASSERT("the label map is that of the unified segmentation",
+              memcmp(label, rlabel, sizeof(float) * NI) == 0);
+    MU_ASSERT("the corrected image too", memcmp(cor, rcor, sizeof(float) * NI) == 0);
+    MU_ASSERT("the inverse deformation too", memcmp(iy, riy, sizeof(float) * 3 * NI) == 0);
+    MU_ASSERT("the fractions are its GM, WM and CSF", memcmp(prob, rpve, 3 * NI) == 0);
+    MU_ASSERT("the volumes are those of its fractions",
+              res.volume[0] == ures.pve_volume[2] && res.volume[1] == ures.pve_volume[0] &&
+                  res.volume[2] == ures.pve_volume[1]);
+
+    rc = CAT_Las(rcor, rlabel, NULL, idims, ivox, &o.las, rlas, NULL, NULL, NULL, &lres);
+    MU_ASSERT("the local normalisation runs by itself", rc == 0);
+    MU_ASSERT("the normalised image is that of CAT_Las()",
+              memcmp(las, rlas, sizeof(float) * NI) == 0);
+
+    /* the atlas through the inverse deformation in mm, as the tools pass it */
+    for (i = 0; i < NI; i++)
+        for (k = 0; k < 3; k++)
+            mm[k * NI + i] = (float)(pr.tmat[4 * k] * (double)riy[i] +
+                                     pr.tmat[4 * k + 1] * (double)riy[NI + i] +
+                                     pr.tmat[4 * k + 2] * (double)riy[2 * NI + i] +
+                                     pr.tmat[4 * k + 3]);
+    CAT_PartitionAtlasToImage(atlas, pr.adims, pr.a_world2vox, mm, NI, onimg);
+    CAT_PartitionRolesAseg(onimg, NI, roles);
+    rc = CAT_Partition(rlabel, roles, idims, ivox, &o.part, rlh, rrh, NULL, &part_res);
+    MU_ASSERT("the partition runs by itself", rc == 0);
+    rc = CAT_Partition(rlabel, roles, idims, ivox, NULL, rrh, NULL, NULL, NULL);
+    MU_ASSERT("... with settings that change its result",
+              rc == 0 && memcmp(rlh, rrh, sizeof(float) * NI) != 0);
+    rc = CAT_Partition(rlabel, roles, idims, ivox, &o.part, NULL, rrh, NULL, NULL);
+    MU_ASSERT("the right hemisphere map by itself", rc == 0);
+    MU_ASSERT("both hemispheres have white matter",
+              part_res.wm_ml[0] > 10.0 && part_res.wm_ml[1] > 10.0);
+    MU_ASSERT("the summary of the partition is the same",
+              res.part.wm_ml[0] == part_res.wm_ml[0] && res.part.wm_ml[1] == part_res.wm_ml[1] &&
+                  res.part.euler[0] == part_res.euler[0] && res.part.euler[1] == part_res.euler[1]);
+    for (k = 0; k < 2; k++)
+    {
+        const CAT_SegmentHemi *h = k ? &res.rh : &res.lh;
+
+        rc = CAT_PartitionResample(k ? rrh : rlh, idims, ivox, 1.0, o.border, &out, od, start,
+                                   step);
+        MU_ASSERT("a hemisphere map is resampled by itself", rc == 0);
+        if (rc)
+            continue;
+        MU_ASSERT("the hemisphere map has the same lattice",
+                  h->map && h->dims[0] == od[0] && h->dims[1] == od[1] && h->dims[2] == od[2] &&
+                      memcmp(h->start, start, sizeof(start)) == 0 &&
+                      memcmp(h->step, step, sizeof(step)) == 0);
+        MU_ASSERT("... of voxels of 1 mm", fabs(step[0] * IVOX - 1.0) < 1e-12);
+        if (h->map && h->dims[0] == od[0] && h->dims[1] == od[1] && h->dims[2] == od[2])
+            MU_ASSERT("... and the same values",
+                      memcmp(h->map, out, sizeof(float) * (size_t)od[0] * od[1] * od[2]) == 0);
+        free(out);
+        out = NULL;
+    }
+
+    /* --- with AMAP, hemisphere maps on the grid of the image, no outputs
+           but the label map and the fractions --- */
+    chain_options(&o);
+    o.vox = 0.0;
+    MU_ASSERT("AMAP is part of the default chain", o.amap == 1);
+    o.amap_opts.sub = 40; /* not the default either */
+    rc = CAT_Segment(img, idims, M, ivox, &pr, NULL, &o, alabel, aprob, NULL, NULL, NULL, NULL,
+                     NULL, &ares);
+    MU_ASSERT("the chain with AMAP runs", rc == 0);
+    if (rc)
+    {
+        CAT_SegmentResultFree(&res);
+        CAT_UnifiedSegResultFree(&ures);
+        goto done;
+    }
+    MU_ASSERT("it says what it did", ares.las_done && ares.amap_done && ares.part_done);
+    /* the normalised image of this run: its settings are the defaults again */
+    rc = CAT_Las(rcor, rlabel, NULL, idims, ivox, &o.las, rlas, NULL, NULL, NULL, NULL);
+    MU_ASSERT("the local normalisation runs with the defaults", rc == 0);
+    MU_ASSERT("... which are not the settings of the first run",
+              memcmp(las, rlas, sizeof(float) * NI) != 0);
+    rc = CAT_SegmentAmap(rlas, rlabel, idims, ivox, &o.amap_opts, ralabel, raprob, rmean,
+                         &rchanged, &rlimited);
+    MU_ASSERT("AMAP runs by itself", rc == 0);
+    MU_ASSERT("the label map is that of CAT_SegmentAmap()",
+              memcmp(alabel, ralabel, sizeof(float) * NI) == 0);
+    MU_ASSERT("the fractions too", memcmp(aprob, raprob, 3 * NI) == 0);
+    MU_ASSERT("the summary of AMAP too",
+              ares.amap_mean[0] == rmean[0] && ares.amap_mean[1] == rmean[1] &&
+                  ares.amap_mean[2] == rmean[2] && ares.amap_changed_ml == rchanged &&
+                  ares.amap_limited_ml == rlimited);
+    MU_ASSERT("AMAP's means are in order on the scale of the normalised image",
+              rmean[0] > 0.2 && rmean[0] < rmean[1] && rmean[1] < rmean[2] && rmean[2] < 1.1);
+    MU_ASSERT("grey and white matter are still recovered",
+              label_dice(alabel, truth, 0) > 0.90 && label_dice(alabel, truth, 1) > 0.95);
+    for (i = 0; i < NI; i++)
+    {
+        vol[1] += aprob[i] / 255.0;
+        vol[2] += aprob[NI + i] / 255.0;
+        vol[0] += aprob[2 * NI + i] / 255.0;
+    }
+    for (k = 0; k < 3; k++)
+        vol[k] *= IVOX * IVOX * IVOX / 1000.0;
+    MU_ASSERT("the volumes are those of the label map",
+              fabs(ares.volume[0] - vol[0]) < 0.01 * vol[0] &&
+                  fabs(ares.volume[1] - vol[1]) < 0.01 * vol[1] &&
+                  fabs(ares.volume[2] - vol[2]) < 0.01 * vol[2]);
+
+    rc = CAT_Partition(ralabel, roles, idims, ivox, &o.part, rlh, rrh, NULL, NULL);
+    MU_ASSERT("the partition of AMAP's label map runs by itself", rc == 0);
+    MU_ASSERT("the hemisphere maps are on the grid of the image",
+              ares.lh.map && ares.rh.map && ares.lh.dims[0] == IX && ares.lh.dims[1] == IY &&
+                  ares.lh.dims[2] == IZ && ares.lh.start[0] == 0.0 && ares.lh.step[0] == 1.0);
+    if (ares.lh.map && ares.rh.map)
+        MU_ASSERT("... and those of CAT_Partition(), without the caller keeping the deformation",
+                  memcmp(ares.lh.map, rlh, sizeof(float) * NI) == 0 &&
+                      memcmp(ares.rh.map, rrh, sizeof(float) * NI) == 0);
+
+    /* the report */
+    MU_ASSERT("the report is written",
+              CAT_SegmentWriteJson("test_segment_report.json", &ares, &o, "a \"phantom\"") == 0);
+    fp = fopen("test_segment_report.json", "r");
+    MU_ASSERT("... to the file", fp != NULL);
+    if (fp)
+    {
+        char buf[4096];
+        size_t len = fread(buf, 1, sizeof(buf) - 1, fp);
+
+        buf[len] = '\0';
+        fclose(fp);
+        remove("test_segment_report.json");
+        MU_ASSERT("... with the name escaped and the stages",
+                  buf[0] == '{' && strstr(buf, "a \\\"phantom\\\"") && strstr(buf, "\"amap\"") &&
+                      strstr(buf, "\"partition\"") && strstr(buf, "\"volume_ml\""));
+    }
+
+    CAT_SegmentResultFree(&res);
+    CAT_SegmentResultFree(&ares);
+    MU_ASSERT("a freed result holds no map", ares.lh.map == NULL && ares.rh.map == NULL);
+    CAT_UnifiedSegResultFree(&ures);
+
+done:
+    free(img);
+    free(truth);
+    free(label);
+    free(cor);
+    free(las);
+    free(iy);
+    free(prob);
+    free(rlabel);
+    free(rcor);
+    free(rlas);
+    free(riy);
+    free(mm);
+    free(rlh);
+    free(rrh);
+    free(rpve);
+    free(onimg);
+    free(roles);
+    free(alabel);
+    free(ralabel);
+    free(aprob);
+    free(raprob);
+    free(atlas);
+    free_templates(tpl);
+}
+
+/* Without an atlas there are no hemisphere maps, and nothing fails. */
+static void
+test_chain_without_atlas(void)
+{
+    float **tpl = make_templates();
+    float *img = (float *)malloc(sizeof(float) * NI), *label = (float *)malloc(sizeof(float) * NI);
+    CAT_SegmentPriors pr;
+    CAT_SegmentOpts o;
+    CAT_SegmentResult res;
+    double M[16];
+    int rc;
+
+    make_image(img, NULL, 2.0, 1);
+    grid_matrix(IX, IY, IZ, IVOX, M);
+    phantom_priors(tpl, NULL, &pr);
+    chain_options(&o);
+    o.amap = 0;
+    rc = CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, label, NULL, NULL, NULL, NULL, NULL,
+                     NULL, &res);
+    MU_ASSERT("the chain runs without an atlas", rc == 0);
+    MU_ASSERT("... and makes no hemisphere maps",
+              !res.part_done && res.lh.map == NULL && res.rh.map == NULL);
+    MU_ASSERT("without AMAP and without a request for it the local normalisation is skipped",
+              !res.las_done && !res.amap_done);
+    if (!rc)
+        CAT_SegmentResultFree(&res);
+    free(img);
+    free(label);
+    free_templates(tpl);
+}
+
+int
+main(void)
+{
+    MU_RUN_TEST(test_amap_arguments);
+    MU_RUN_TEST(test_amap_recovers);
+    MU_RUN_TEST(test_amap_limit);
+    MU_RUN_TEST(test_amap_nodata);
+    MU_RUN_TEST(test_amap_field_of_view);
+    MU_RUN_TEST(test_chain_arguments);
+    MU_RUN_TEST(test_chain);
+    MU_RUN_TEST(test_chain_without_atlas);
+    printf("%d tests run, %d failed\n", tests_run, tests_failed);
+    return tests_failed ? 1 : 0;
+}

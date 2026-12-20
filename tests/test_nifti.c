@@ -169,6 +169,20 @@ test_writers_drop_the_time_dimension(void)
     MU_ASSERT("float: the file holds one volume",
               size == 352 + (long)sizeof(float) * NVOX);
 
+    /* nifti_image_write() only prints when it cannot open its output */
+    MU_ASSERT("write_nifti_float reports an output that cannot be opened",
+              !write_nifti_float("no_such_directory/out.nii", fimg, DT_FLOAT32, 1.0, dims, vox,
+                                 nii));
+    MU_ASSERT("write_nifti_double too",
+              !write_nifti_double("no_such_directory/out.nii", img, DT_FLOAT32, 1.0, dims, vox,
+                                  nii));
+    MU_ASSERT("write_nifti_float_4d too",
+              !write_nifti_float_4d("no_such_directory/out.nii", fimg, DT_FLOAT32, 1.0, dims, 1,
+                                    vox, NULL));
+    MU_ASSERT("... and the header is still usable for a write that can",
+              write_nifti_float(flt, fimg, DT_FLOAT32, 1.0, dims, vox, nii) &&
+                  read_raw_header(flt, dim, &size) && size == 352 + (long)sizeof(float) * NVOX);
+
     nifti_image_free(nii);
     free(img);
     remove(src);
