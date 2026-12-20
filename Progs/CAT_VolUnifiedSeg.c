@@ -25,6 +25,7 @@
 #include "CAT_ArgvCheck.h"
 #include "CAT_UnifiedSeg.h"
 #include "CAT_Las.h"
+#include "CAT_SegmentIO.h"
 
 static CAT_UnifiedSegOpts opts; /* defaults set in main() before parsing */
 
@@ -202,15 +203,6 @@ static const CAT_Usage usage = { synopsis, description, argTable };
 /* names of -affreg, indexed by CAT_USEG_AFFREG_* */
 static const char *const affreg_names[] = {"none", "mni", "eastern", "subj", "rigid"};
 
-/* sto_xyz of a header as a row-major double matrix */
-static void
-header_matrix(const nifti_image *nii, double M[16])
-{
-    int r, c;
-    for (r = 0; r < 4; r++)
-        for (c = 0; c < 4; c++) M[4 * r + c] = (double)nii->sto_xyz.m[r][c];
-}
-
 static int
 read_matrix(const char *file, double M[16])
 {
@@ -227,176 +219,14 @@ read_matrix(const char *file, double M[16])
     return 0;
 }
 
+/* Read a volume or exit; the message comes from the reader. */
 static float *
 read_map(const char *file, int dims[3], int *nvol, nifti_image **hdr)
 {
-    float *data = NULL;
-    nifti_image *nii = read_nifti_float(file, &data, 0);
-    if (!nii)
-    {
-        fprintf(stderr, "Error reading %s.\n", file);
-        exit(EXIT_FAILURE);
-    }
-    dims[0] = nii->nx;
-    dims[1] = nii->ny;
-    dims[2] = nii->nz;
-    if (nvol)
-        *nvol = (nii->nt > 1 ? nii->nt : 1) * (nii->nu > 1 ? nii->nu : 1) *
-                (nii->nv > 1 ? nii->nv : 1) * (nii->nw > 1 ? nii->nw : 1);
-    if (hdr) *hdr = nii;
-    else nifti_image_free(nii);
+    float *data = CAT_SegmentIORead(file, dims, nvol, hdr);
+
+    if (!data) exit(EXIT_FAILURE);
     return data;
-}
-
-/* Template_0 -> Template_k by replacing the last "_0_" */
-static char *
-template_name(const char *first, int k)
-{
-    const char *p = NULL, *q = first;
-    char *name;
-    while ((q = strstr(q, "_0_")) != NULL) p = q++;
-    if (!p) return NULL;
-    name = (char *)malloc(strlen(first) + 1);
-    if (!name) return NULL;
-    strcpy(name, first);
-    name[p - first + 1] = (char)('0' + k);
-    return name;
-}
-
-/* The k-th of a comma-separated list of names, or the k-th of the series
- * that a single name with _0_ names.  NULL if there is none. */
-static char *
-series_name(const char *list, int k)
-{
-    const char *p = list, *q;
-    char *name;
-    int i;
-
-    if (!strchr(list, ',')) return template_name(list, k);
-    for (i = 0; i < k; i++)
-    {
-        p = strchr(p, ',');
-        if (!p) return NULL;
-        p++;
-    }
-    q = strchr(p, ',');
-    if (!q) q = p + strlen(p);
-    name = (char *)malloc((size_t)(q - p) + 1);
-    if (!name) return NULL;
-    memcpy(name, p, (size_t)(q - p));
-    name[q - p] = '\0';
-    return name;
-}
-
-/* The CAT series beside a six-class one: Template_0_GS_6class -> Template_0_GS,
- * if that file can be read.  NULL otherwise. */
-static char *
-gs_beside(const char *first)
-{
-    const char *p = strstr(first, "_GS_6class");
-    char *name;
-    FILE *fp;
-
-    if (!p) return NULL;
-    name = (char *)malloc(strlen(first) + 1);
-    if (!name) return NULL;
-    memcpy(name, first, (size_t)(p - first) + 3);
-    strcpy(name + (p - first) + 3, p + strlen("_GS_6class"));
-    fp = fopen(name, "rb");
-    if (!fp)
-    {
-        free(name);
-        return NULL;
-    }
-    fclose(fp);
-    return name;
-}
-
-/* Write nvol volumes of bytes with the scaling 1/255 on the grid of hdr. */
-static int
-write_bytes(const char *file, unsigned char *data, const int dims[3], int nvol,
-            const nifti_image *hdr)
-{
-    nifti_image *nim = nifti_copy_nim_info(hdr);
-
-    if (!nim) return 1;
-    nim->ndim = nim->dim[0] = (nvol > 1) ? 4 : 3;
-    nim->nx = nim->dim[1] = dims[0];
-    nim->ny = nim->dim[2] = dims[1];
-    nim->nz = nim->dim[3] = dims[2];
-    nim->nt = nim->dim[4] = nvol;
-    nim->nu = nim->dim[5] = 1;
-    nim->nv = nim->dim[6] = 1;
-    nim->nw = nim->dim[7] = 1;
-    nim->nvox = (size_t)dims[0] * dims[1] * dims[2] * nvol;
-    nim->datatype = DT_UINT8;
-    nim->nbyper = 1;
-    nim->scl_slope = 1.0f / 255.0f;
-    nim->scl_inter = 0.0f;
-    nim->cal_min = 0.0f;
-    nim->cal_max = 1.0f;
-    if (nifti_set_filenames(nim, file, 0, 1))
-    {
-        nifti_image_free(nim);
-        return 1;
-    }
-    nim->data = data;
-    nifti_image_write(nim);
-    nim->data = NULL; /* the caller's */
-    nifti_image_free(nim);
-    return 0;
-}
-
-/* Write a deformation in SPM's 5-D layout (x, y, z, 1, 3) on the grid of
- * grid: the field holds voxel coordinates (0-based) of the other grid, which
- * vmat turns into mm.  Undefined voxels (NaN) stay NaN. */
-static int
-write_deformation(const char *file, const float *vox, const int dims[3],
-                  const double vmat[16], const nifti_image *grid)
-{
-    nifti_image *nim = nifti_copy_nim_info(grid);
-    size_t n = (size_t)dims[0] * dims[1] * dims[2], i;
-    float *mm;
-    int j;
-
-    if (!nim) return 1;
-    mm = (float *)malloc(sizeof(float) * 3 * n);
-    if (!mm)
-    {
-        nifti_image_free(nim);
-        return 1;
-    }
-    for (i = 0; i < n; i++)
-    {
-        double a = vox[i], b = vox[n + i], c = vox[2 * n + i];
-        for (j = 0; j < 3; j++)
-            mm[j * n + i] = (float)(vmat[4 * j] * a + vmat[4 * j + 1] * b +
-                                    vmat[4 * j + 2] * c + vmat[4 * j + 3]);
-    }
-    nim->ndim = nim->dim[0] = 5;
-    nim->nx = nim->dim[1] = dims[0];
-    nim->ny = nim->dim[2] = dims[1];
-    nim->nz = nim->dim[3] = dims[2];
-    nim->nt = nim->dim[4] = 1;
-    nim->nu = nim->dim[5] = 3;
-    nim->nv = nim->dim[6] = 1;
-    nim->nw = nim->dim[7] = 1;
-    nim->nvox = 3 * n;
-    nim->datatype = DT_FLOAT32;
-    nim->nbyper = 4;
-    nim->scl_slope = 1.0f;
-    nim->scl_inter = 0.0f;
-    nim->intent_code = NIFTI_INTENT_VECTOR;
-    if (nifti_set_filenames(nim, file, 0, 1))
-    {
-        free(mm);
-        nifti_image_free(nim);
-        return 1;
-    }
-    nim->data = mm;
-    nifti_image_write(nim);
-    nifti_image_free(nim); /* frees mm as nim->data */
-    return 0;
 }
 
 static int
@@ -461,7 +291,7 @@ main(int argc, char *argv[])
 
     /* the image */
     src = read_map(argv[1], dims, NULL, &hdr_in);
-    header_matrix(hdr_in, mat);
+    CAT_SegmentIOMatrix(hdr_in, mat);
     vox[0] = hdr_in->dx;
     vox[1] = hdr_in->dy;
     vox[2] = hdr_in->dz;
@@ -471,7 +301,7 @@ main(int argc, char *argv[])
     for (k = 0; k < CAT_SHOOT_NTEMPLATES; k++)
     {
         nifti_image *h;
-        char *tn = (argc == 3) ? template_name(argv[2], k) : NULL;
+        char *tn = (argc == 3) ? CAT_SegmentIOSeriesName(argv[2], k) : NULL;
         const char *name = (argc == 3) ? tn : argv[2 + k];
         if (!name)
         {
@@ -489,7 +319,7 @@ main(int argc, char *argv[])
         if (k == 0)
         {
             memcpy(tdims, d2, sizeof(tdims));
-            header_matrix(h, tmat);
+            CAT_SegmentIOMatrix(h, tmat);
             hdr_tpl = h;
         }
         else
@@ -510,7 +340,7 @@ main(int argc, char *argv[])
     if (opts.deform && (y_file || iy_file || jac_file || opts.resegment))
     {
         if (deform_tpl_file) dfirst = deform_tpl_file;
-        else if (argc == 3) dfirst = gs_beside(argv[2]);
+        else if (argc == 3) dfirst = CAT_SegmentIOGsBeside(argv[2]);
         if (!dfirst)
             fprintf(stderr, "Note: no Template_*_GS beside the templates: the deformation uses "
                             "the GM and WM of the six-class series, which deform less like "
@@ -519,7 +349,7 @@ main(int argc, char *argv[])
         {
             nifti_image *h;
             double dm[16];
-            char *name = series_name(dfirst, k);
+            char *name = CAT_SegmentIOSeriesName(dfirst, k);
             int j;
             if (!name)
             {
@@ -528,7 +358,7 @@ main(int argc, char *argv[])
                 exit(EXIT_FAILURE);
             }
             dtpl[k] = read_map(name, d2, &nvol, &h);
-            header_matrix(h, dm);
+            CAT_SegmentIOMatrix(h, dm);
             nifti_image_free(h);
             if (d2[0] != tdims[0] || d2[1] != tdims[1] || d2[2] != tdims[2] || nvol < 2)
             {
@@ -604,9 +434,10 @@ main(int argc, char *argv[])
         exit(EXIT_FAILURE);
     }
 
-    if (prob_file && write_bytes(prob_file, prob, dims, CAT_USEG_NCLASSES, hdr_in))
+    if (prob_file && CAT_SegmentIOWriteBytes(prob_file, prob, dims, CAT_USEG_NCLASSES, hdr_in))
         exit(EXIT_FAILURE);
-    if (pve_file && write_bytes(pve_file, pve, dims, CAT_USEG_NCLASSES, hdr_in)) exit(EXIT_FAILURE);
+    if (pve_file && CAT_SegmentIOWriteBytes(pve_file, pve, dims, CAT_USEG_NCLASSES, hdr_in))
+        exit(EXIT_FAILURE);
     if (label_file && !write_nifti_float(label_file, label, DT_FLOAT32, 1.0, dims, vox, hdr_in))
         exit(EXIT_FAILURE);
     if (corrected_file &&
@@ -614,8 +445,10 @@ main(int argc, char *argv[])
         exit(EXIT_FAILURE);
     if (bias_file && !write_nifti_float(bias_file, bias, DT_FLOAT32, 1.0, dims, vox, hdr_in))
         exit(EXIT_FAILURE);
-    if (y_file && write_deformation(y_file, y, tdims, mat, hdr_tpl)) exit(EXIT_FAILURE);
-    if (iy_file && write_deformation(iy_file, iy, dims, tmat, hdr_in)) exit(EXIT_FAILURE);
+    if (y_file && CAT_SegmentIOWriteDeformation(y_file, y, tdims, mat, hdr_tpl))
+        exit(EXIT_FAILURE);
+    if (iy_file && CAT_SegmentIOWriteDeformation(iy_file, iy, dims, tmat, hdr_in))
+        exit(EXIT_FAILURE);
     if (jac_file && !write_nifti_float(jac_file, jac, DT_FLOAT32, 1.0, tdims, tvox, hdr_tpl))
         exit(EXIT_FAILURE);
     if (las_file)

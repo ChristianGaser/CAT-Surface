@@ -98,5 +98,6 @@ bin_PROGRAMS = \
     CAT_VolShoot \
     CAT_VolUnifiedSeg \
     CAT_VolLas \
-    CAT_VolPartition
+    CAT_VolPartition \
+    CAT_VolSegment
 

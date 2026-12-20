@@ -14,6 +14,7 @@
 #include "ParseArgv.h"
 #include "CAT_NiftiLib.h"
 #include "CAT_Partition.h"
+#include "CAT_SegmentIO.h"
 #include "CAT_ArgvCheck.h"
 
 static char *lh_file = NULL;
@@ -94,27 +95,14 @@ Examples:\n\
 
 static const CAT_Usage usage = {synopsis, description, argTable};
 
+/* Read a volume or exit; the message comes from the reader. */
 static float *
 read_volume(const char *file, int dims[3], int *nvol, nifti_image **hdr)
 {
-    float *data = NULL;
-    nifti_image *nii = read_nifti_float(file, &data, 0);
+    float *data = CAT_SegmentIORead(file, dims, nvol, hdr);
 
-    if (!nii)
-    {
-        fprintf(stderr, "Error reading %s.\n", file);
+    if (!data)
         exit(EXIT_FAILURE);
-    }
-    dims[0] = nii->nx;
-    dims[1] = nii->ny;
-    dims[2] = nii->nz;
-    if (nvol)
-        *nvol = (nii->nt > 1 ? nii->nt : 1) * (nii->nu > 1 ? nii->nu : 1) *
-                (nii->nv > 1 ? nii->nv : 1) * (nii->nw > 1 ? nii->nw : 1);
-    if (hdr)
-        *hdr = nii;
-    else
-        nifti_image_free(nii);
     return data;
 }
 
@@ -123,22 +111,12 @@ read_volume(const char *file, int dims[3], int *nvol, nifti_image **hdr)
 static unsigned short *
 read_atlas(const char *prog, const char *file, const float *iy, const int dims[3], size_t n)
 {
-    nifti_image *ahdr = NULL;
+    double w2v[16];
     int adims[3];
-    float *a = read_volume(file, adims, NULL, &ahdr);
-    const size_t an = (size_t)adims[0] * adims[1] * adims[2];
-    unsigned short *a16 = (unsigned short *)malloc(sizeof(unsigned short) * an), *out;
-    size_t i;
+    unsigned short *a16 = CAT_SegmentIOReadAtlas(file, adims, w2v), *out;
 
     if (!a16)
-    {
-        fprintf(stderr, "%s: Memory allocation error.\n", prog);
         exit(EXIT_FAILURE);
-    }
-    for (i = 0; i < an; i++)
-        a16[i] = (a[i] > 0.0f && a[i] < 65535.5f) ? (unsigned short)floor(a[i] + 0.5f) : 0;
-    free(a);
-
     if (!iy)
     {
         if (adims[0] != dims[0] || adims[1] != dims[1] || adims[2] != dims[2])
@@ -147,26 +125,16 @@ read_atlas(const char *prog, const char *file, const float *iy, const int dims[3
                             "atlas in template space.\n", prog, file);
             exit(EXIT_FAILURE);
         }
-        out = a16;
+        return a16;
     }
-    else
+    out = (unsigned short *)malloc(sizeof(unsigned short) * n);
+    if (!out)
     {
-        double w2v[16];
-        int r, c;
-
-        out = (unsigned short *)malloc(sizeof(unsigned short) * n);
-        if (!out)
-        {
-            fprintf(stderr, "%s: Memory allocation error.\n", prog);
-            exit(EXIT_FAILURE);
-        }
-        for (r = 0; r < 4; r++)
-            for (c = 0; c < 4; c++)
-                w2v[4 * r + c] = (double)ahdr->sto_ijk.m[r][c];
-        CAT_PartitionAtlasToImage(a16, adims, w2v, iy, n, out);
-        free(a16);
+        fprintf(stderr, "%s: Memory allocation error.\n", prog);
+        exit(EXIT_FAILURE);
     }
-    nifti_image_free(ahdr);
+    CAT_PartitionAtlasToImage(a16, adims, w2v, iy, n, out);
+    free(a16);
     return out;
 }
 
@@ -178,37 +146,14 @@ write_map(const char *file, float *vol, int datatype, int dims[3], double vox[3]
         exit(EXIT_FAILURE);
 }
 
-/* The product a * b of two affine matrices. */
-static mat44
-mat44_product(mat44 a, mat44 b)
-{
-    mat44 c;
-    int i, j, k;
-
-    for (i = 0; i < 4; i++)
-    {
-        for (j = 0; j < 4; j++)
-        {
-            double sum = 0.0;
-
-            for (k = 0; k < 4; k++)
-                sum += (double)a.m[i][k] * (double)b.m[k][j];
-            c.m[i][j] = (float)sum;
-        }
-    }
-    return c;
-}
-
 /* Write a hemisphere map on voxels of out_vox mm, cropped to its content. */
 static void
 write_resampled(const char *prog, const char *file, const float *map, int dims[3],
                 double vox[3], const nifti_image *hdr)
 {
-    nifti_image *out = nifti_copy_nim_info(hdr);
-    float *res = NULL, dx, dy, dz;
+    float *res = NULL;
     double start[3], step[3], ovox[3];
-    int odims[3], k, rc;
-    mat44 A;
+    int odims[3], rc;
 
     rc = CAT_PartitionResample(map, dims, vox, out_vox, out_border, &res, odims, start, step);
     if (rc == 2)
@@ -216,32 +161,15 @@ write_resampled(const char *prog, const char *file, const float *map, int dims[3
         fprintf(stderr, "%s: Nothing is left of the hemisphere for %s.\n", prog, file);
         exit(EXIT_FAILURE);
     }
-    if (rc || !out)
+    if (rc)
     {
         fprintf(stderr, "%s: Resampling to %g mm failed.\n", prog, out_vox);
         exit(EXIT_FAILURE);
     }
-    memset(&A, 0, sizeof(A));
-    A.m[3][3] = 1.0f;
-    for (k = 0; k < 3; k++)
-    {
-        A.m[k][k] = (float)step[k];
-        A.m[k][3] = (float)start[k];
-        ovox[k] = out_vox;
-    }
-    out->sto_xyz = mat44_product(hdr->sto_xyz, A);
-    out->sto_ijk = nifti_mat44_inverse(out->sto_xyz);
-    if (hdr->qform_code > 0)
-    {
-        out->qto_xyz = mat44_product(hdr->qto_xyz, A);
-        out->qto_ijk = nifti_mat44_inverse(out->qto_xyz);
-        nifti_mat44_to_quatern(out->qto_xyz, &out->quatern_b, &out->quatern_c,
-                               &out->quatern_d, &out->qoffset_x, &out->qoffset_y,
-                               &out->qoffset_z, &dx, &dy, &dz, &out->qfac);
-    }
-    write_map(file, res, DT_FLOAT32, odims, ovox, out);
+    ovox[0] = ovox[1] = ovox[2] = out_vox;
+    if (CAT_SegmentIOWriteLattice(file, res, odims, start, step, ovox, hdr))
+        exit(EXIT_FAILURE);
     free(res);
-    nifti_image_free(out);
 }
 
 int main(int argc, char *argv[])
