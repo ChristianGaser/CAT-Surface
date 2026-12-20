@@ -151,6 +151,7 @@ Below is a summary of the available command-line programs in CAT-Surface, each d
 | **CAT_VolOrnlm**                | Optimized blockwise non-local means (ORNLM) denoising with Rician correction; the strength follows the noise estimated from the image. |
 | **CAT_VolLas**                  | Local adaptive segmentation (LAS): maps a bias-corrected T1 image onto the label scale through tissue levels that vary over the image, from the corrected image and label map of `CAT_VolUnifiedSeg`. `-simple` is CAT12's simple LAS. |
 | **CAT_VolPartition**            | Splits a label map into the two hemisphere maps the surface tools start from: the other hemisphere, cerebellum and brainstem become CSF, deep nuclei and lateral ventricles white matter. Atlases come through the `-iy` of `CAT_VolUnifiedSeg`; `-vox 0.5` writes the maps on 0.5 mm voxels for `CAT_VolThicknessPbt`. |
+| **CAT_VolSegment**              | Tissue segmentation of a T1 image in one call, in the order of CAT12: unified segmentation (`CAT_VolUnifiedSeg`), local adaptive segmentation (`CAT_VolLas`), AMAP on the normalised image (`-no-amap` skips it) and, with `-atlas`, the two hemisphere maps of `CAT_VolPartition` on 0.5 mm voxels (`-lh`, `-rh`) for `CAT_VolThicknessPbt` and `CAT_VolMarchingCubes`. Few options; every stage has a tool of its own with all of them. |
 
 ### Thin structures and the sheetness family
 

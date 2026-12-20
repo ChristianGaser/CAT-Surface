@@ -106,6 +106,22 @@ array API `cat_surf.vol_thickness_pbt` does **not** -- T1Prep runs its own vesse
 before calling it, so a second one inside would apply it twice. Every other PBT keyword,
 `oriented_filter` included, is a sentinel that keeps the `CAT_PbtOptionsInit()` default.
 
+LAS and the partition have both layers: `cat_surf.vol_las`, `vol_las_simple`,
+`vol_las_defaults`, `vol_las_atlas_to_image`, `vol_partition`, `vol_partition_defaults`,
+`vol_partition_roles_aseg` / `_nmm`, `vol_partition_atlas_to_image`,
+`vol_partition_resample`, and the mirrors `cat_surf.cli.vol_las` / `cli.vol_partition`.
+Every option keyword is `None` for the default of `CAT_LasOptionsInit()` /
+`CAT_PartitionOptionsInit()`. **The two mirrors read and write through libCAT's own NIfTI
+functions, not nibabel**, so the files they write are those of the binaries byte for byte
+(24 files per subject on IXI199 and HR075, ten command variants) and CI, which has numpy
+only, can test them. Two things are duplicated from `Progs/` because the library does not
+hold them: the CLI-only defaults `-lasstr` 1.0 and `-border` 3.0, and the header of a
+`-vox` map (`_NiftiHeader.write_lattice`; `CAT_SegmentIOWriteLattice()` now exists and
+could replace it). The smoke test reads the option tables of `Progs/CAT_VolLas.c` and
+`Progs/CAT_VolPartition.c`, so a new option of either tool fails it until the mirror has
+it. `CAT_VolSegment`, `CAT_SegmentAmap()` and the `-las` options of `CAT_VolUnifiedSeg`
+have no binding yet.
+
 `cat_surf/_*.c` are Cython build artifacts, gitignored and regenerated from the `.pyx` at
 build time — never commit them. Building needs Cython (`pip install cython`, or just build
 through pip, which installs it from `build-system.requires`).
@@ -2865,6 +2881,158 @@ Measured and not done:
   0.7-0.8). Sparing it changes the PBT thickness at 5-21% of the lingual and fusiform vertices
   and raises it by 0.02-0.05 mm where plain PBT already exceeds FreeSurfer's thickness by
   0.4-0.6 mm: the error against FreeSurfer grew in both regions on 3 of 3 brains.
+
+## The segmentation chain (`CAT_VolSegment`, `Include/CAT_Segment.h`)
+
+`CAT_VolSegment` runs the stages in the order CAT12 runs them (`cat_main1639.m`): unified
+segmentation, LAS, AMAP on the LAS image, partition into hemisphere maps. It is a thin
+wrapper around `CAT_Segment()`, and its options are deliberately few: the outputs (`-label`,
+`-prob`, `-corrected`, `-las`, `-lh`, `-rh`, `-y`, `-iy`, `-report`, `-params`), the atlases
+(`-atlas`, `-guard`, `-deform-template`), `-no-las`, `-no-amap`, `-skullstripped`,
+`-no-ornlm`, `-mask`, `-vox`, `-threads`, `-verbose`. Everything else stays at the library
+defaults of the stages; whoever needs another setting chains the single tools.
+
+**Without AMAP it is the chain of the single tools bit for bit.** On IXI199 the label map,
+corrected image, `iy` and LAS image equal the files of `CAT_VolUnifiedSeg` and `CAT_VolLas`
+byte for byte, and `-lh` / `-rh` those of `CAT_VolPartition -vox 0.5 -iy -guard` on that
+label map. The atlases are sampled through the positions in mm in single precision, as the
+tools pass them in a file. `tests/test_segment.c` asserts the same for the library calls on
+the head phantom of `tests/useg_phantom.h` (shared with `test_unifiedseg.c`).
+
+The file helpers the segmentation tools share (reading a template series, the atlas, the
+`-vox` header, the deformation file) are in `Lib/CAT_SegmentIO.c`; `CAT_VolUnifiedSeg` and
+`CAT_VolPartition` use them too, with byte-identical output (14 files compared).
+
+One run of IXI199 (1 mm) takes 40 s on the MacBook Air M5 with the default threads and a
+load of about 3 from other jobs: unified segmentation 37 s, LAS 0.9 s, AMAP 1.8 s, partition
+and resampling 0.6 s. Under a higher load three images took 54-79 s, AMAP 7 s at 0.75 mm.
+
+### AMAP after LAS (`CAT_SegmentAmap()`, on by default, `-no-amap`)
+
+CAT12 runs AMAP on the LAS image, from the labels of the unified segmentation
+(`cat_main_amap1639.m`: 10 iterations, lattice 64 mm, partial volumes, adaptive MRF), and
+cleans up after it. `CAT_SegmentAmap()` is libCAT's `Amap()` with what that needs:
+
+- the brain is where the initial label is at least 0.5, the initial classes are the rounded
+  labels, and the estimation runs on the bounding box of the brain, so the result does not
+  depend on the field of view (asserted: same labels in a larger volume and with the brain
+  at the border);
+- brain voxels without data take no part and become CSF (CAT12 fills them with noise);
+- the label of a mixed voxel is computed in single precision from the tissue means, not in
+  the 255 steps of `Pve5()`;
+- **the limit** (`limit`, on): AMAP only replaces the label where the initial label map
+  holds grey or white matter (above `CAT_SEGMENT_NO_TISSUE` = 1.05).
+
+**Why the limit.** Inside the mask AMAP knows intensities only, and dura and vessels in the
+CSF are as bright as grey matter. Without the limit, on three real images AMAP puts
+16-23 ml of tissue more than 1.1 mm from any tissue of the unified segmentation (which has
+0-9 ml there, CAT's `p0` 2-3 ml), and CAT calls only 14-29% of what AMAP adds tissue. On
+three simulated images whose truth leaves out the dura that the image shows (t1sim), the
+tissue beyond 1.1 mm of true tissue is 9.6 / 10.0 / 15.5 ml without the limit and 2.2 / 0.3
+/ 5.4 ml with it; Dice of CSF and GM rise on 3 of 3 (CSF +0.002 to +0.009), the label RMSE
+falls on 3 of 3. Against CAT's `p0` the GM Dice goes 0.932 -> 0.943, 0.924 -> 0.933, 0.910
+-> 0.918. The thickness does not see it (MAE within 0.003 mm on 9 of 9). It needs an initial label
+map with partial volumes: with hard labels it would freeze the CSF/GM boundary. A threshold
+of 1.0, 1.05 or 1.25 gives the same within 0.0005 of Dice. Measured and not better: capping
+the label at `initial + 0.5`, keeping bright CSF voxels out of the estimation (the same
+within 0.0005), keeping all pure CSF out (worse on 3 of 4).
+
+**What AMAP buys is thickness, not accuracy of the label map.** Label map -> partition ->
+PBT, sampled at FreeSurfer 8's central surface, against FreeSurfer's thickness (nine
+subjects; MAE in mm / r):
+
+| subject | unified segmentation | + LAS + AMAP, 64 mm | 96 mm | one estimate |
+| --- | --- | --- | --- | --- |
+| IXI199 | 0.514 / 0.669 | 0.419 / 0.687 | 0.437 / 0.689 | 0.464 / 0.688 |
+| HR075 | 0.479 / 0.605 | 0.440 / 0.671 | 0.434 / 0.669 | 0.427 / 0.669 |
+| yv98 | 0.451 / 0.562 | 0.391 / 0.607 | 0.421 / 0.592 | 0.444 / 0.588 |
+| ADNI_014 | 0.556 / 0.637 | 0.538 / 0.655 | 0.529 / 0.656 | 0.505 / 0.656 |
+| OASIS1_AD | 0.601 / 0.522 | 0.395 / 0.610 | 0.424 / 0.597 | 0.421 / 0.595 |
+| 002 | 0.580 / 0.568 | 0.406 / 0.606 | 0.423 / 0.610 | 0.438 / 0.606 |
+| ADNI_AD | 0.586 / 0.603 | 0.513 / 0.618 | 0.521 / 0.616 | 0.508 / 0.616 |
+| Schneider sub-03 | 0.718 / 0.527 | 0.498 / 0.602 | 0.499 / 0.601 | 0.492 / 0.603 |
+| sii39 | 0.725 / 0.536 | 0.449 / 0.623 | 0.452 / 0.598 | 0.490 / 0.606 |
+| mean | 0.579 / 0.581 | **0.450 / 0.631** | 0.460 / 0.625 | 0.465 / 0.625 |
+
+Better in 9 of 9 for both measures at every lattice; the bias against FreeSurfer halves
+(+0.40 -> +0.19 mm; PBT stays above FreeSurfer everywhere). CAT's own `p0` through the same
+partition and PBT has 0.463 / 0.654, 0.555 / 0.629 and 0.618 / 0.475 on the first three.
+The MAE follows the mean thickness, which follows the grey matter volume, so the
+correlation is the measure that does not reward thinning.
+
+Against a known truth the label map does not get more accurate. Label RMSE in the brain
+and Dice of the rounded labels, unified segmentation -> AMAP (64 mm, limit):
+
+| phantom | RMSE | Dice CSF | Dice GM | Dice WM |
+| --- | --- | --- | --- | --- |
+| IXI199, flat tissues | 0.077 -> 0.097 | 0.952 -> 0.952 | 0.967 -> 0.968 | 0.977 -> 0.979 |
+| HR075, flat tissues | 0.070 -> 0.098 | 0.944 -> 0.946 | 0.972 -> 0.974 | 0.980 -> 0.981 |
+| IXI199, t1sim | 0.165 -> 0.183 | 0.929 -> 0.921 | 0.932 -> 0.930 | 0.948 -> 0.953 |
+| HR075, t1sim | 0.136 -> 0.153 | 0.928 -> 0.927 | 0.947 -> 0.953 | 0.958 -> 0.965 |
+| ADNI_005, t1sim | 0.142 -> 0.161 | 0.935 -> 0.932 | 0.941 -> 0.940 | 0.966 -> 0.969 |
+
+The RMSE is worse on 5 of 5, which is partly by construction -- the label of the unified
+segmentation is a posterior mean, the estimator that minimises it, and AMAP decides per
+voxel between a pure tissue and a mixture: in `test_segment.c` 33 of 4945 pure white matter
+voxels, those more than about 2.5 SD towards grey matter, come out as mixtures. WM Dice
+rises on 5 of 5 (+0.001 to +0.007), GM Dice on 3 (-0.002 to +0.006), CSF Dice falls on the
+three t1sim images. The truth of the flat phantoms is the label map of the unified
+segmentation of the real image, which favours it; the t1sim images are simulated from such
+a label map too, with noise, a bias field, and dura and vessels the truth leaves out.
+
+**Volumes: neither is the one to trust.** Error against the true volumes of the t1sim
+images in ml (CSF / GM / WM):
+
+| | fractions of the unified segmentation | AMAP's label map |
+| --- | --- | --- |
+| IXI199 | +16 / -65 / +54 | +16 / -53 / +33 |
+| HR075 | -29 / -40 / +48 | -57 / +18 / +11 |
+| ADNI_005 | +64 / -43 / +4 | +34 / -1 / -22 |
+
+AMAP is closer for grey matter on 3 of 3 and for white matter on 2. On the flat phantoms
+(label-derived volumes on both sides) it is the same on one (GM -6 -> -4 ml) and 29 ml of
+grey matter too high on the other (+0.2 -> +29 ml, at every lattice). The report holds
+both: `volume_ml` at the top is that of the final label map, `"unified_seg"` has the
+fractions of the unified segmentation. **Open: the unified segmentation loses 7-11% of the
+grey matter of these three simulated images to white matter** (40-65 ml), far more than on
+the flat phantoms; not looked into.
+
+**The lattice (`sub`, 64 mm as in CAT12) moves the volumes, and no value is right.** GM
+volume against CAT's `p0` at 32 / 64 / 96 / 128 mm / one estimate for the brain: IXI199
+-29 / -14 / -2 / +14 / +12 ml, HR075 -32 / -18 / -21 / -23 / -24 ml, ADNI_005 +44 / +61 /
++64 / +57 / +48 ml; on the flat IXI199 phantom -16 / -4 / +25 / +26 / +26 ml against the
+truth. The thickness table above is a tie (64 mm best in 5 subjects, one estimate in 4,
+mean r 0.631 against 0.625), so CAT12's value stays, and with LAS in front the local
+estimates of AMAP are not what makes the difference. The lattice is not a CLI option.
+`n_iters` is a limit: `Amap()` stops when the likelihood no longer changes, after 10 to 20
+iterations, with identical results from 20 on.
+
+**LAS before AMAP matters.** AMAP on the globally normalised image against AMAP on the LAS
+image (`CAT_VolAmap`, 96 mm, without the limit): r is higher with LAS in 9 of 9 (mean 0.627
+against 0.581), and on Schneider sub-03 and sii39 the MAE falls from 0.595 to 0.474 and
+from 0.763 to 0.479 mm. CAT12's simple LAS in front gives the lowest bias (-0.23 to
++0.20 mm, against +0.10 to +0.32) but a lower r than `CAT_Las` in 9 of 9 (mean 0.583).
+
+**No MRF.** With a weight of 0.1 the MAE is worse in 9 of 9 (by 0.05-0.09 mm, 0.31 mm on
+sii39) and r lower in 9 of 9. CAT12's weight is adaptive and at most 0.075; that rule was
+not ported, so its own setting is untested here.
+
+Two defects in `Amap()` found on the way, both fixed: the accumulation worker read the
+intensity limits `thresh[]` that nothing ever set (now -HUGE / HUGE: the label map says
+which voxels count; `CAT_VolAmap` writes the same bytes as before on two images with two
+settings each), and a lattice wider than the volume made the accumulators allocate `sub`^3
+and exit with a memory error (now clamped to the largest dimension, which is one estimate).
+
+A third defect concerns every tool: `write_nifti_float()`, `write_nifti_float_4d()` and
+`write_nifti_double()` returned success when the output could not be opened, because
+`nifti_image_write()` returns nothing and only prints -- `CAT_VolLas -las missing/x.nii`
+exited 0 without a file. They now test that the files of the header can be opened and
+return 0 (`tests/test_nifti.c`). A write that fails later (a full disk) is still not seen.
+
+Not done: CAT12's cleanup after AMAP (`cat_main_clean_gwc1639`, `cat_main_cleanup`; the
+unified segmentation's cleanup acts before it here, and the limit keeps AMAP from adding
+tissue where that removed it), a Python binding of `CAT_Segment()` / `CAT_SegmentAmap()`,
+and any test on children or lesioned brains.
 
 ## Architecture rules
 
