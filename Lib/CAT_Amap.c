@@ -1205,6 +1205,11 @@ int Amap(float *src, unsigned char *label, unsigned char *prob, double *mean,
     area = dims[0] * dims[1];
     vol = area * dims[2];
 
+    /* No intensity limits for the local class statistics: the label map says
+       which voxels count.  The bounds used to be read without ever being set. */
+    thresh[0] = -HUGE;
+    thresh[1] = HUGE;
+
     /* Labels index per-class arrays and the MRF tables directly, and an empty
        class has no mean to start from, so check the input before anything is
        indexed by it.  The MRF tables hold four neighbour classes (at most 5
@@ -1262,7 +1267,11 @@ int Amap(float *src, unsigned char *label, unsigned char *prob, double *mean,
     }
     else
     {
-        sub_steps[n_steps++] = sub;
+        /* a lattice wider than the volume has two points per axis either way,
+           but its accumulators grow with sub^3 */
+        int max_dim = MAX(dims[0], MAX(dims[1], dims[2]));
+
+        sub_steps[n_steps++] = MIN(sub, max_dim);
     }
 
     /* run multi-step schedule: small -> large */

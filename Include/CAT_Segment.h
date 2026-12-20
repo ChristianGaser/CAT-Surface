@@ -1,0 +1,326 @@
+/* Christian Gaser - christian.gaser@uni-jena.de
+ * Department of Psychiatry
+ * University of Jena
+ *
+ * Tissue segmentation of a T1-weighted image as one chain: unified
+ * segmentation (CAT_UnifiedSeg), local adaptive segmentation (CAT_Las), AMAP
+ * (Amap) and the partition into hemispheres (CAT_Partition), in the order
+ * CAT12 runs them (cat_main1639.m).
+ *
+ * Copyright Christian Gaser, University of Jena.
+ */
+
+#ifndef _CAT_SEGMENT_H_
+#define _CAT_SEGMENT_H_
+
+#include <stddef.h>
+
+#include "CAT_UnifiedSeg.h"
+#include "CAT_Las.h"
+#include "CAT_Partition.h"
+
+#ifdef __cplusplus
+extern "C"
+{
+#endif
+
+/** Largest initial label that still counts as "no grey or white matter" for
+    CAT_SegmentAmapOpts::limit.  Measured on four images: 1.0, 1.05 and 1.25
+    give the same result within 0.0005 of Dice. */
+#define CAT_SEGMENT_NO_TISSUE 1.05
+
+    /**
+     * \brief Options of CAT_SegmentAmap().  Initialise with
+     *        CAT_SegmentAmapOptionsInit().
+     */
+    typedef struct
+    {
+        int n_iters;     /**< largest number of iterations of the estimation,
+                              which stops when the likelihood no longer
+                              changes (after 10 to 20 on real images) */
+        int sub;         /**< distance in mm of the points the local means and
+                              variances of the tissues are estimated at (64,
+                              as in CAT12).  A distance beyond the size of
+                              the brain is one estimate for all of it.  The
+                              tissue volumes depend on it: grey matter by up
+                              to 47 ml between 32 mm and one estimate */
+        double mrf;      /**< weight of the Markov random field (0: none) */
+        int n_iters_icm; /**< iterations of the iterated conditional modes,
+                              with mrf > 0 */
+        int limit;       /**< 1: AMAP only replaces the label where the
+                              initial label map holds grey or white matter
+                              (a label above CAT_SEGMENT_NO_TISSUE); elsewhere
+                              the initial label stays.  Inside the brain mask
+                              AMAP knows intensities only, so it reads dura
+                              and vessels in the CSF as grey matter.  It needs
+                              an initial label map with partial volumes: with
+                              hard labels it would freeze the CSF/GM boundary
+                              on the CSF side.  0: AMAP's label everywhere in
+                              the mask, 0 outside */
+        int verbose;     /**< print the iterations and the tissue means */
+    } CAT_SegmentAmapOpts;
+
+    /**
+     * \brief Options of CAT_Segment().  Initialise with
+     *        CAT_SegmentOptionsInit().
+     */
+    typedef struct
+    {
+        CAT_UnifiedSegOpts uniseg;   /**< the unified segmentation */
+        CAT_LasOptions las;        /**< the local normalisation; strength 0 is
+                                        the global mapping through the tissue
+                                        peaks alone */
+        int amap;                  /**< 1: AMAP on the locally normalised image
+                                        gives the final label map; 0: the
+                                        label map of the unified segmentation
+                                        is the final one */
+        CAT_SegmentAmapOpts amap_opts; /**< its settings */
+        CAT_PartitionOptions part; /**< the partition into hemispheres */
+        double vox;                /**< voxel size in mm of the hemisphere
+                                        maps, which are cropped to the
+                                        hemisphere (0.5, what the surface
+                                        tools work on); 0: the grid of the
+                                        image */
+        double border;             /**< with vox > 0: margin in mm around the
+                                        hemisphere */
+        int verbose;               /**< 1: the stages and their summaries; it
+                                        is handed on to every stage */
+    } CAT_SegmentOpts;
+
+    /**
+     * \brief Templates and atlases of CAT_Segment(), all in template space.
+     */
+    typedef struct
+    {
+        const float *templates[CAT_SHOOT_NTEMPLATES]; /**< six-class shooting
+                                        templates, coarse to fine (see
+                                        CAT_UnifiedSeg()) */
+        int tdims[3];              /**< their dimensions */
+        double tmat[16];           /**< their voxel-to-world matrix */
+        const float *deform_templates[CAT_SHOOT_NTEMPLATES]; /**< templates of
+                                        the deformation that y, iy and jac
+                                        return, on the same grid (CAT's
+                                        Template_*_GS; see
+                                        CAT_UnifiedSegEx()); the first NULL:
+                                        the GM and WM of the six-class
+                                        series */
+        const unsigned short *atlas; /**< atlas with FreeSurfer's aseg
+                                        numbering that names the structures
+                                        for the partition (T1Prep's IBSR);
+                                        NULL: no hemisphere maps */
+        int adims[3];              /**< its dimensions */
+        double a_world2vox[16];    /**< row-major matrix from mm to its voxels
+                                        (0-based) */
+        const unsigned short *guard; /**< Neuromorphometrics atlas that locates
+                                        the grey matter no fill may enter;
+                                        NULL: none */
+        int gdims[3];              /**< its dimensions */
+        double g_world2vox[16];    /**< from mm to its voxels */
+    } CAT_SegmentPriors;
+
+    /**
+     * \brief A hemisphere map of CAT_Segment().
+     */
+    typedef struct
+    {
+        float *map;      /**< the map, x fastest; allocated by CAT_Segment() */
+        int dims[3];     /**< its dimensions */
+        double start[3]; /**< position of its first voxel in voxels of the
+                              image, counted from 0 */
+        double step[3];  /**< size of its voxels in voxels of the image */
+    } CAT_SegmentHemi;
+
+    /**
+     * \brief What CAT_Segment() did.  Release with CAT_SegmentResultFree().
+     */
+    typedef struct
+    {
+        CAT_UnifiedSegResult uniseg; /**< parameters and summary of the unified
+                                        segmentation */
+        int las_done;              /**< the local normalisation ran */
+        CAT_LasResult las;         /**< its summary */
+        int amap_done;             /**< AMAP ran */
+        double amap_mean[3];       /**< AMAP's intensity of pure CSF, GM and WM
+                                        in the locally normalised image */
+        double amap_changed_ml;    /**< volume whose rounded label AMAP
+                                        changed */
+        double amap_limited_ml;    /**< volume AMAP called grey or white
+                                        matter that amap_opts.limit left as
+                                        it was */
+        double volume[3];          /**< CSF, GM and WM in ml: from the final
+                                        label map with AMAP, the fractions of
+                                        the unified segmentation without (its
+                                        label map is a posterior mean, which
+                                        reads a voxel that is CSF or WM as
+                                        GM) */
+        int part_done;             /**< the hemisphere maps were made */
+        CAT_PartitionResult part;  /**< summary of the partition */
+        CAT_SegmentHemi lh;        /**< left hemisphere map */
+        CAT_SegmentHemi rh;        /**< right hemisphere map */
+        double time_useg;          /**< seconds, wall clock: unified
+                                        segmentation */
+        double time_las;           /**< local normalisation */
+        double time_amap;          /**< AMAP */
+        double time_part;          /**< partition and resampling */
+        double time_total;         /**< all of it */
+    } CAT_SegmentResult;
+
+    /**
+     * \brief Set the default options of CAT_SegmentAmap().
+     *
+     * \param opt (out) options
+     */
+    void CAT_SegmentAmapOptionsInit(CAT_SegmentAmapOpts *opt);
+
+    /**
+     * \brief Set the default options of CAT_Segment(): those of every stage.
+     *
+     * \param opt (out) options
+     */
+    void CAT_SegmentOptionsInit(CAT_SegmentOpts *opt);
+
+    /**
+     * \brief Release what CAT_Segment() allocated inside a result.
+     *
+     * \param res (in/out) result; NULL is ignored
+     */
+    void CAT_SegmentResultFree(CAT_SegmentResult *res);
+
+    /**
+     * \brief AMAP segmentation of a normalised image from an initial label
+     *        map, as CAT12 runs it after LAS (cat_main_amap1639.m).
+     *
+     * Amap() estimates means and variances of CSF, GM and WM on a coarse
+     * lattice (opt->sub), so that the tissue intensities may vary over the
+     * image, classifies every voxel of the brain into the three tissues and
+     * the two mixtures GM/CSF and WM/GM, and the fraction of a mixed voxel
+     * follows from its intensity between the two tissue means.  Here:
+     *
+     *  - the brain is where the initial label is at least 0.5, and the
+     *    initial classes are the rounded labels;
+     *  - the estimation runs on the bounding box of the brain with a margin
+     *    of one voxel, so the lattice follows the brain and not the field of
+     *    view;
+     *  - voxels of the brain without data (not finite or not above 0) take
+     *    no part and become CSF, where CAT12 fills them with noise;
+     *  - the label map is computed in single precision from the fractions,
+     *    not in 255 steps;
+     *  - with opt->limit the result only replaces the initial label where
+     *    that holds grey or white matter.
+     *
+     * \param src       (in)  normalised image, x fastest: CSF darker than GM
+     *                        darker than WM, and one intensity per tissue
+     *                        everywhere, as CAT_Las() returns it
+     * \param label0    (in)  initial label map: 0 background, 1 CSF, 2 GM,
+     *                        3 WM, partial volumes in between
+     * \param dims      (in)  {nx, ny, nz}
+     * \param voxelsize (in)  voxel size in mm
+     * \param opt       (in)  options; NULL: the defaults
+     * \param label     (out) label map; may be label0 itself
+     * \param prob      (out) optional (NULL): 3 volumes, the fractions of GM,
+     *                        WM and CSF times 255, from the label map
+     * \param mean      (out) optional (NULL): intensity of pure CSF, GM and
+     *                        WM as AMAP estimated them
+     * \param changed_ml (out) optional (NULL): volume in ml whose rounded
+     *                        label differs from that of label0
+     * \param limited_ml (out) optional (NULL): volume in ml AMAP called grey
+     *                        or white matter (label >= 1.5) that opt->limit
+     *                        left as it was
+     * \return 0 on success, 1 for invalid arguments, 2 if memory ran out, 3
+     *         if a tissue has no voxels in the initial label map or the
+     *         estimation failed
+     */
+    int CAT_SegmentAmap(const float *src, const float *label0, const int dims[3],
+                        const double voxelsize[3], const CAT_SegmentAmapOpts *opt,
+                        float *label, unsigned char *prob, double mean[3],
+                        double *changed_ml, double *limited_ml);
+
+    /**
+     * \brief Segment a T1-weighted image: unified segmentation, local
+     *        normalisation, AMAP and the partition into hemispheres.
+     *
+     * The stages, in the order of CAT12 (cat_main1639.m):
+     *
+     * 1. CAT_UnifiedSegEx(): bias correction, the six classes of the
+     *    templates, a label map with partial volumes, cleaned up, and the
+     *    deformation to template space.
+     * 2. CAT_Las() on the bias-corrected image and that label map: tissue
+     *    levels that vary over the image (opts->las; strength 0 is the
+     *    global mapping).
+     * 3. CAT_SegmentAmap() on the locally normalised image (opts->amap): the
+     *    final label map.  Without it the label map of stage 1 is final.
+     * 4. With an atlas: the atlases are brought onto the image through the
+     *    inverse deformation and CAT_Partition() splits the final label map
+     *    into the two hemisphere maps the surface tools start from, which
+     *    CAT_PartitionResample() puts on voxels of opts->vox mm.
+     *
+     * Given the files the single tools write, the result is that of the
+     * chain CAT_VolUnifiedSeg, CAT_VolLas, CAT_VolPartition; AMAP differs
+     * from CAT_VolAmap as CAT_SegmentAmap() describes.
+     *
+     * Volumes are stored x fastest; matrices are 4x4, row-major, NIfTI
+     * convention (0-based voxels to mm).
+     *
+     * \param src       (in)  image
+     * \param dims      (in)  its dimensions
+     * \param mat       (in)  its voxel-to-world matrix
+     * \param voxelsize (in)  optional (NULL): voxel size in mm as the stages
+     *                        after the first use it; NULL: the lengths of
+     *                        the columns of mat
+     * \param priors    (in)  templates and atlases
+     * \param mask      (in)  optional (NULL) mask on the image grid: voxels
+     *                        where it is zero carry no data (lesions)
+     * \param opts      (in)  options; NULL: the defaults
+     * \param label     (out) optional (NULL), dims: the final label map, 0
+     *                        background, 1 CSF, 2 GM, 3 WM, partial volumes
+     *                        in between
+     * \param prob      (out) optional (NULL), 3 volumes of dims: the
+     *                        fractions of GM, WM and CSF times 255 -- from
+     *                        the final label map with AMAP, the fractions of
+     *                        the unified segmentation without
+     * \param corrected (out) optional (NULL), dims: bias-corrected image
+     * \param las       (out) optional (NULL), dims: locally normalised image
+     *                        (background 0, CSF 1/3, GM 2/3, WM 1)
+     * \param y         (out) optional (NULL), tdims x 3: for every template
+     *                        voxel the image voxel (0-based) it pulls from
+     * \param iy        (out) optional (NULL), dims x 3: for every image voxel
+     *                        the template voxel (0-based) it maps to
+     * \param jac       (out) optional (NULL), tdims: Jacobian determinant of
+     *                        y (see CAT_UnifiedSeg())
+     * \param res       (out) summary, and the hemisphere maps if
+     *                        priors->atlas is given; release with
+     *                        CAT_SegmentResultFree()
+     * \return 0 on success, 1 for invalid arguments, 2 if memory ran out, 3
+     *         if the unified segmentation failed, 4 if the local
+     *         normalisation failed (a tissue has no samples), 5 if AMAP
+     *         failed, 6 if the partition failed (the atlas names no
+     *         hemisphere on the image, or nothing is left of one)
+     */
+    int CAT_Segment(const float *src, const int dims[3], const double mat[16],
+                    const double voxelsize[3], const CAT_SegmentPriors *priors,
+                    const unsigned char *mask, const CAT_SegmentOpts *opts, float *label,
+                    unsigned char *prob, float *corrected, float *las, float *y, float *iy,
+                    float *jac, CAT_SegmentResult *res);
+
+    /**
+     * \brief Write the summary of CAT_Segment() as JSON.
+     *
+     * The stages that ran with their settings, the tissue volumes of the
+     * final label map, the tissue levels of the local normalisation, AMAP's
+     * means and the volumes of the partition.  The parameters of the unified
+     * segmentation are written by CAT_UnifiedSegWriteJson().
+     *
+     * \param file  (in) output file
+     * \param res   (in) result of CAT_Segment()
+     * \param opts  (in) the options it ran with; NULL: the defaults
+     * \param image (in) optional (NULL) name of the image
+     * \return 0 on success, 1 if the file cannot be written
+     */
+    int CAT_SegmentWriteJson(const char *file, const CAT_SegmentResult *res,
+                             const CAT_SegmentOpts *opts, const char *image);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

@@ -425,6 +425,39 @@ static void set_output_filenames(nifti_image *nim, const char *basename,
     (void)snprintf(nim->fname, len, "%s%s", basename, hdr_extension);
 }
 
+
+/*
+ * Whether the files of a header can be opened for writing.
+ * nifti_image_write() returns nothing and only prints a message when it
+ * cannot open its output, so the writers here used to report success without
+ * a file.  An output that does not exist yet is created empty by this test
+ * and written right after it.
+ */
+static int
+output_is_writable(const nifti_image *nii)
+{
+    const char *names[2];
+    int i;
+
+    names[0] = nii->fname;
+    names[1] = (nii->iname && nii->fname && strcmp(nii->iname, nii->fname)) ? nii->iname : NULL;
+    for (i = 0; i < 2; i++)
+    {
+        FILE *fp;
+
+        if (!names[i])
+            continue;
+        fp = fopen(names[i], "ab");
+        if (!fp)
+        {
+            fprintf(stderr, "Cannot write %s.\n", names[i]);
+            return 0;
+        }
+        fclose(fp);
+    }
+    return 1;
+}
+
 /**
  * \brief Write double-precision volume data to NIfTI file with type conversion.
  *
@@ -448,7 +481,7 @@ int write_nifti_double(const char *output_filename, double image[], int data_typ
 {
     nifti_image *nii_ptr, nii_rec;
     char *extension, *basename;
-    int i;
+    int i, written;
     double img_range[2], dt_range[2], val;
 
     if ((data_type != DT_UINT8) &&
@@ -737,7 +770,9 @@ int write_nifti_double(const char *output_filename, double image[], int data_typ
     set_output_filenames(nii_ptr, basename, extension);
     free(basename);
 
-    nifti_image_write(nii_ptr);
+    written = output_is_writable(nii_ptr);
+    if (written)
+        nifti_image_write(nii_ptr);
 
     free(nii_ptr->data);
     nii_ptr->data = NULL;
@@ -748,7 +783,7 @@ int write_nifti_double(const char *output_filename, double image[], int data_typ
         free(nii_rec.fname);
     }
 
-    return (1);
+    return (written);
 }
 
 /**
@@ -776,7 +811,7 @@ static int write_nifti_float_volumes(const char *output_filename, float image[],
     nifti_image *nii_ptr, nii_rec;
     char *extension, *basename;
     size_t i;
-    int borrowed = 0;
+    int borrowed = 0, written;
     double img_range[2], dt_range[2], val;
 
     if ((data_type != DT_UINT8) &&
@@ -1056,7 +1091,9 @@ static int write_nifti_float_volumes(const char *output_filename, float image[],
     set_output_filenames(nii_ptr, basename, extension);
     free(basename);
 
-    nifti_image_write(nii_ptr);
+    written = output_is_writable(nii_ptr);
+    if (written)
+        nifti_image_write(nii_ptr);
 
     if (!borrowed)
         free(nii_ptr->data);
@@ -1068,7 +1105,7 @@ static int write_nifti_float_volumes(const char *output_filename, float image[],
         free(nii_rec.fname);
     }
 
-    return (1);
+    return (written);
 }
 
 /**

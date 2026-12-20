@@ -1,0 +1,760 @@
+/* Christian Gaser - christian.gaser@uni-jena.de
+ * Department of Psychiatry
+ * University of Jena
+ *
+ * Tissue segmentation of a T1-weighted image as one chain: unified
+ * segmentation, local adaptive segmentation, AMAP and the partition into
+ * hemispheres.  See CAT_Segment.h.
+ *
+ * Copyright Christian Gaser, University of Jena.
+ */
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+
+#include "CAT_Segment.h"
+#include "CAT_Amap.h"
+#include "CAT_Vol.h"
+
+/* Wall-clock seconds, for the timings that are reported. */
+static double
+wall_time(void)
+{
+    struct timeval tv;
+
+    gettimeofday(&tv, NULL);
+    return (double)tv.tv_sec + 1e-6 * (double)tv.tv_usec;
+}
+
+/**
+ * \brief Set the default options of CAT_SegmentAmap().
+ *
+ * \param opt (out) options
+ */
+void CAT_SegmentAmapOptionsInit(CAT_SegmentAmapOpts *opt)
+{
+    opt->n_iters = 50; /* a limit: Amap() stops when it has converged, after 10 to 20 */
+    opt->sub = 64;     /* as CAT12 (cat_main_amap1639.m) */
+    opt->mrf = 0.0;
+    opt->n_iters_icm = 50;
+    opt->limit = 1;
+    opt->verbose = 0;
+}
+
+/**
+ * \brief Set the default options of CAT_Segment(): those of every stage.
+ *
+ * \param opt (out) options
+ */
+void CAT_SegmentOptionsInit(CAT_SegmentOpts *opt)
+{
+    CAT_UnifiedSegOptionsInit(&opt->uniseg);
+    CAT_LasOptionsInit(&opt->las);
+    opt->amap = 1;
+    CAT_SegmentAmapOptionsInit(&opt->amap_opts);
+    CAT_PartitionOptionsInit(&opt->part);
+    opt->vox = 0.5;
+    opt->border = 3.0;
+    opt->verbose = 0;
+}
+
+/**
+ * \brief Release what CAT_Segment() allocated inside a result.
+ *
+ * \param res (in/out) result; NULL is ignored
+ */
+void CAT_SegmentResultFree(CAT_SegmentResult *res)
+{
+    if (!res)
+        return;
+    CAT_UnifiedSegResultFree(&res->uniseg);
+    free(res->lh.map);
+    free(res->rh.map);
+    res->lh.map = NULL;
+    res->rh.map = NULL;
+}
+
+/* The fractions of CSF, GM and WM a label says: below 1 the rest is no
+   brain, between 1 and 2 CSF and GM, between 2 and 3 GM and WM. */
+static void
+label_fractions(double l, double f[3])
+{
+    f[0] = f[1] = f[2] = 0.0;
+    if (!(l > 0.0))
+        return;
+    if (l <= 1.0)
+        f[0] = l;
+    else if (l <= 2.0)
+    {
+        f[0] = 2.0 - l;
+        f[1] = l - 1.0;
+    }
+    else
+    {
+        f[2] = (l < 3.0) ? l - 2.0 : 1.0;
+        f[1] = 1.0 - f[2];
+    }
+}
+
+/**
+ * \brief AMAP segmentation of a normalised image from an initial label map,
+ *        as CAT12 runs it after LAS (cat_main_amap1639.m).
+ *
+ * The brain is where the initial label is at least 0.5.  Amap() runs on its
+ * bounding box with a margin of one voxel (it does not classify the outermost
+ * layer of a volume), from the rounded labels, with partial volumes.  The
+ * label of a mixed voxel is computed here, in single precision, the way
+ * Pve5() computes it in 255 steps: by the position of its intensity between
+ * the means of the two tissues.  With opt->limit the initial label stays
+ * wherever it holds no grey or white matter.
+ *
+ * \param src       (in)  normalised image, x fastest
+ * \param label0    (in)  initial label map: 0 background, 1 CSF, 2 GM, 3 WM,
+ *                        partial volumes in between
+ * \param dims      (in)  {nx, ny, nz}
+ * \param voxelsize (in)  voxel size in mm
+ * \param opt_in    (in)  options; NULL: the defaults
+ * \param label     (out) label map; may be label0 itself
+ * \param prob      (out) optional (NULL): 3 volumes, the fractions of GM, WM
+ *                        and CSF times 255, from the label map
+ * \param mean      (out) optional (NULL): intensity of pure CSF, GM and WM
+ * \param changed_ml (out) optional (NULL): volume in ml whose rounded label
+ *                        differs from that of label0
+ * \param limited_ml (out) optional (NULL): volume in ml AMAP called grey or
+ *                        white matter that opt->limit left as it was
+ * \return 0 on success, 1 for invalid arguments, 2 if memory ran out, 3 if a
+ *         tissue has no voxels in the initial label map or the estimation
+ *         failed
+ */
+int CAT_SegmentAmap(const float *src, const float *label0, const int dims[3],
+                    const double voxelsize[3], const CAT_SegmentAmapOpts *opt_in,
+                    float *label, unsigned char *prob, double mean[3], double *changed_ml,
+                    double *limited_ml)
+{
+    CAT_SegmentAmapOpts opt;
+    float *csrc = NULL;
+    unsigned char *clab = NULL, *cprob = NULL;
+    double m5[MAX_NC], vs[3], mc, mg, mw, voxvol, n_changed = 0.0, n_limited = 0.0;
+    int lo[3], hi[3], cd[3], x, y, z, k, rc;
+    size_t n, cn, count[3] = {0, 0, 0};
+
+    if (!src || !label0 || !dims || !voxelsize || !label)
+        return 1;
+    if (opt_in)
+        opt = *opt_in;
+    else
+        CAT_SegmentAmapOptionsInit(&opt);
+    if (dims[0] < 1 || dims[1] < 1 || dims[2] < 1 || !(voxelsize[0] > 0.0) ||
+        !(voxelsize[1] > 0.0) || !(voxelsize[2] > 0.0) || opt.n_iters < 1 || opt.sub < 1 ||
+        !(opt.mrf >= 0.0) || opt.n_iters_icm < 0)
+        return 1;
+    n = (size_t)dims[0] * dims[1] * dims[2];
+    voxvol = voxelsize[0] * voxelsize[1] * voxelsize[2] / 1000.0;
+
+    /* the bounding box of the brain */
+    for (k = 0; k < 3; k++)
+    {
+        lo[k] = dims[k];
+        hi[k] = -1;
+    }
+    for (z = 0; z < dims[2]; z++)
+        for (y = 0; y < dims[1]; y++)
+        {
+            const float *row = label0 + ((size_t)z * dims[1] + y) * dims[0];
+
+            for (x = 0; x < dims[0]; x++)
+                if (row[x] >= 0.5f && isfinite(row[x]))
+                {
+                    if (x < lo[0]) lo[0] = x;
+                    if (x > hi[0]) hi[0] = x;
+                    if (y < lo[1]) lo[1] = y;
+                    if (y > hi[1]) hi[1] = y;
+                    if (z < lo[2]) lo[2] = z;
+                    if (z > hi[2]) hi[2] = z;
+                }
+        }
+    if (hi[0] < 0)
+        return 3;
+    for (k = 0; k < 3; k++)
+    {
+        lo[k] -= 1; /* the margin lies outside the volume where the brain touches its border */
+        cd[k] = hi[k] - lo[k] + 2;
+        vs[k] = voxelsize[k];
+    }
+    cn = (size_t)cd[0] * cd[1] * cd[2];
+
+    csrc = (float *)calloc(cn, sizeof(float));
+    clab = (unsigned char *)calloc(cn, 1);
+    cprob = (unsigned char *)malloc(5 * cn); /* Amap() keeps five classes with partial volumes */
+    if (!csrc || !clab || !cprob)
+    {
+        free(csrc);
+        free(clab);
+        free(cprob);
+        return 2;
+    }
+
+    /* image and initial classes inside the box; a brain voxel without data
+       stays class 0 and takes no part */
+    for (z = 1; z < cd[2] - 1; z++)
+        for (y = 1; y < cd[1] - 1; y++)
+        {
+            const size_t ci = ((size_t)z * cd[1] + y) * cd[0];
+            const size_t vi = ((size_t)(z + lo[2]) * dims[1] + (size_t)(y + lo[1])) * dims[0];
+
+            for (x = 1; x < cd[0] - 1; x++)
+            {
+                const size_t vx = vi + (size_t)(x + lo[0]);
+                const float l = label0[vx], v = src[vx];
+
+                if (l >= 0.5f && isfinite(l) && isfinite(v) && v > 0.0f)
+                {
+                    int c = (int)floor((double)l + 0.5);
+
+                    if (c < 1) c = 1;
+                    if (c > 3) c = 3;
+                    csrc[ci + x] = v;
+                    clab[ci + x] = (unsigned char)c;
+                    count[c - 1]++;
+                }
+            }
+        }
+    if (!count[0] || !count[1] || !count[2])
+    {
+        free(csrc);
+        free(clab);
+        free(cprob);
+        return 3;
+    }
+
+    for (k = 0; k < MAX_NC; k++)
+        m5[k] = 0.0;
+    rc = Amap(csrc, clab, cprob, m5, 3, opt.n_iters, opt.sub, cd, 1, opt.mrf, vs,
+              opt.n_iters_icm, opt.verbose, 0, NULL, 0);
+    free(cprob);
+    mc = m5[CSFLABEL - 1];
+    mg = m5[GMLABEL - 1];
+    mw = m5[WMLABEL - 1];
+    if (rc || !isfinite(mc) || !isfinite(mg) || !isfinite(mw) || !(mc < mg) || !(mg < mw))
+    {
+        free(csrc);
+        free(clab);
+        return 3;
+    }
+    if (mean)
+    {
+        mean[0] = mc;
+        mean[1] = mg;
+        mean[2] = mw;
+    }
+    if (opt.verbose)
+        printf("AMAP: CSF %.4f  GM %.4f  WM %.4f\n", mc, mg, mw);
+
+    /* the label map */
+    for (z = 0; z < dims[2]; z++)
+        for (y = 0; y < dims[1]; y++)
+        {
+            const int cz = z - lo[2], cy = y - lo[1];
+            const int inside = cz >= 1 && cz < cd[2] - 1 && cy >= 1 && cy < cd[1] - 1;
+            const size_t vi = ((size_t)z * dims[1] + y) * dims[0];
+            const size_t ci = inside ? ((size_t)cz * cd[1] + cy) * cd[0] : 0;
+
+            for (x = 0; x < dims[0]; x++)
+            {
+                const float l0 = isfinite(label0[vi + x]) ? label0[vi + x] : 0.0f;
+                const int cx = x - lo[0];
+                float out;
+
+                if (l0 >= 0.5f && inside && cx >= 1 && cx < cd[0] - 1)
+                {
+                    const double v = (double)csrc[ci + cx];
+                    double a = 1.0, w; /* no data: CSF */
+
+                    switch (clab[ci + cx])
+                    {
+                    case CSFLABEL:
+                        a = 1.0;
+                        break;
+                    case GMLABEL:
+                        a = 2.0;
+                        break;
+                    case WMLABEL:
+                        a = 3.0;
+                        break;
+                    case GMCSFLABEL:
+                        w = (v - mc) / (mg - mc);
+                        a = 1.0 + ((w < 0.0) ? 0.0 : ((w > 1.0) ? 1.0 : w));
+                        break;
+                    case WMGMLABEL:
+                        w = (v - mg) / (mw - mg);
+                        a = 2.0 + ((w < 0.0) ? 0.0 : ((w > 1.0) ? 1.0 : w));
+                        break;
+                    default:
+                        break;
+                    }
+                    if (opt.limit && l0 <= (float)CAT_SEGMENT_NO_TISSUE)
+                    {
+                        out = l0;
+                        if (a >= 1.5)
+                            n_limited += 1.0;
+                    }
+                    else
+                        out = (float)a;
+                }
+                else
+                    out = opt.limit ? l0 : 0.0f;
+
+                if (floor((double)out + 0.5) != floor((double)l0 + 0.5))
+                    n_changed += 1.0;
+                label[vi + x] = out;
+            }
+        }
+    free(csrc);
+    free(clab);
+
+    if (prob)
+    {
+        size_t i;
+
+        for (i = 0; i < n; i++)
+        {
+            double f[3];
+
+            label_fractions((double)label[i], f);
+            prob[i] = (unsigned char)floor(255.0 * f[1] + 0.5);
+            prob[n + i] = (unsigned char)floor(255.0 * f[2] + 0.5);
+            prob[2 * n + i] = (unsigned char)floor(255.0 * f[0] + 0.5);
+        }
+    }
+    if (changed_ml)
+        *changed_ml = n_changed * voxvol;
+    if (limited_ml)
+        *limited_ml = n_limited * voxvol;
+    return 0;
+}
+
+/* An atlas on the grid of the image, through the positions in mm, and its
+   roles added.  guard: the roles of the guard atlas instead of the aseg ones.
+   Returns 0, or 2 if memory ran out. */
+static int
+add_roles(const unsigned short *atlas, const int adims[3], const double world2vox[16],
+          const float *mm, size_t n, int guard, unsigned short *roles)
+{
+    unsigned short *a = (unsigned short *)malloc(sizeof(unsigned short) * n);
+
+    if (!a)
+        return 2;
+    CAT_PartitionAtlasToImage(atlas, adims, world2vox, mm, n, a);
+    if (guard)
+        CAT_PartitionRolesNmm(a, n, roles);
+    else
+        CAT_PartitionRolesAseg(a, n, roles);
+    free(a);
+    return 0;
+}
+
+/* A hemisphere map on voxels of vox mm, or as it is (vox 0); map is taken
+   over or freed.  Returns 0, 2 if memory ran out, 6 if the map is empty. */
+static int
+finish_hemi(float *map, const int dims[3], const double voxelsize[3], double vox,
+            double border, CAT_SegmentHemi *h)
+{
+    int k, rc;
+
+    if (!(vox > 0.0))
+    {
+        h->map = map;
+        for (k = 0; k < 3; k++)
+        {
+            h->dims[k] = dims[k];
+            h->start[k] = 0.0;
+            h->step[k] = 1.0;
+        }
+        return 0;
+    }
+    rc = CAT_PartitionResample(map, dims, voxelsize, vox, border, &h->map, h->dims, h->start,
+                               h->step);
+    free(map);
+    if (rc == 3)
+        return 2;
+    return rc ? 6 : 0;
+}
+
+/**
+ * \brief Segment a T1-weighted image: unified segmentation, local
+ *        normalisation, AMAP and the partition into hemispheres.
+ *
+ * The atlases are sampled right after the unified segmentation, through the
+ * positions in mm in single precision, as CAT_VolPartition reads them from
+ * the file CAT_VolUnifiedSeg writes; the inverse deformation is not kept
+ * beyond that unless the caller asks for it.
+ *
+ * \param src       (in)  image
+ * \param dims      (in)  its dimensions
+ * \param mat       (in)  its voxel-to-world matrix
+ * \param voxelsize (in)  optional (NULL): voxel size in mm for the stages
+ *                        after the first; NULL: the lengths of the columns
+ *                        of mat
+ * \param priors    (in)  templates and atlases
+ * \param mask      (in)  optional (NULL) mask: zero where the image carries
+ *                        no data
+ * \param opts      (in)  options; NULL: the defaults
+ * \param label     (out) optional (NULL): the final label map
+ * \param prob      (out) optional (NULL): fractions of GM, WM and CSF times
+ *                        255
+ * \param corrected (out) optional (NULL): bias-corrected image
+ * \param las       (out) optional (NULL): locally normalised image
+ * \param y         (out) optional (NULL): deformation, template to image
+ * \param iy        (out) optional (NULL): inverse deformation
+ * \param jac       (out) optional (NULL): Jacobian determinant
+ * \param res       (out) summary and hemisphere maps; release with
+ *                        CAT_SegmentResultFree()
+ * \return 0 on success, 1 invalid arguments, 2 out of memory, 3 the unified
+ *         segmentation failed, 4 the local normalisation failed, 5 AMAP
+ *         failed, 6 the partition failed
+ */
+int CAT_Segment(const float *src, const int dims[3], const double mat[16],
+                const double voxelsize[3], const CAT_SegmentPriors *priors,
+                const unsigned char *mask, const CAT_SegmentOpts *opts, float *label,
+                unsigned char *prob, float *corrected, float *las, float *y, float *iy,
+                float *jac, CAT_SegmentResult *res)
+{
+    CAT_SegmentOpts o;
+    float *lab = NULL, *cor = NULL, *lasb = NULL, *iyb = NULL, *lh = NULL, *rh = NULL;
+    unsigned char *pve6 = NULL;
+    unsigned short *roles = NULL;
+    double vox[3], voxvol, t0, t1;
+    int k, rc, ret = 0, need_las, need_part, have_d;
+    size_t n, i;
+
+    if (!res)
+        return 1;
+    memset(res, 0, sizeof(*res));
+    if (!src || !dims || !mat || !priors)
+        return 1;
+    for (k = 0; k < CAT_SHOOT_NTEMPLATES; k++)
+        if (!priors->templates[k])
+            return 1;
+    if (opts)
+        o = *opts;
+    else
+        CAT_SegmentOptionsInit(&o);
+    if (dims[0] < 2 || dims[1] < 2 || dims[2] < 2 || !isfinite(o.vox) || o.vox < 0.0 ||
+        !isfinite(o.border) || o.border < 0.0)
+        return 1;
+    for (k = 0; k < 3; k++)
+    {
+        vox[k] = voxelsize ? voxelsize[k]
+                           : sqrt(mat[k] * mat[k] + mat[4 + k] * mat[4 + k] +
+                                  mat[8 + k] * mat[8 + k]);
+        if (!(vox[k] > 0.0) || !isfinite(vox[k]))
+            return 1;
+    }
+    if (o.verbose)
+    {
+        if (!o.uniseg.verbose)
+            o.uniseg.verbose = 1;
+        o.las.verbose = 1;
+        o.amap_opts.verbose = 1;
+        o.part.verbose = 1;
+    }
+    n = (size_t)dims[0] * dims[1] * dims[2];
+    voxvol = vox[0] * vox[1] * vox[2] / 1000.0;
+    need_las = o.amap || las != NULL;
+    need_part = priors->atlas != NULL;
+    have_d = priors->deform_templates[0] != NULL;
+    t0 = wall_time();
+
+    lab = label ? label : (float *)malloc(sizeof(float) * n);
+    cor = corrected ? corrected : (need_las ? (float *)malloc(sizeof(float) * n) : NULL);
+    if (prob && !o.amap)
+        pve6 = (unsigned char *)malloc((size_t)CAT_USEG_NCLASSES * n);
+    iyb = iy ? iy : (need_part ? (float *)malloc(sizeof(float) * 3 * n) : NULL);
+    if (!lab || (need_las && !cor) || (prob && !o.amap && !pve6) || (need_part && !iyb))
+    {
+        ret = 2;
+        goto done;
+    }
+
+    /* 1. unified segmentation */
+    rc = CAT_UnifiedSegEx(src, dims, mat, priors->templates, priors->tdims, priors->tmat,
+                          have_d ? priors->deform_templates : NULL, mask, NULL, &o.uniseg, NULL,
+                          lab, pve6, cor, NULL, y, iyb, jac, &res->uniseg);
+    t1 = wall_time();
+    res->time_useg = t1 - t0;
+    if (rc)
+    {
+        ret = (rc == 2) ? 2 : ((rc == 3) ? 3 : 1);
+        goto done;
+    }
+
+    /* the atlases on the image, now, so that the positions can go */
+    if (need_part)
+    {
+        float *mm = iyb;
+        const double *tm = priors->tmat;
+
+        if (iy)
+        {
+            mm = (float *)malloc(sizeof(float) * 3 * n);
+            if (!mm)
+            {
+                ret = 2;
+                goto done;
+            }
+        }
+        /* template voxels to mm, as CAT_VolUnifiedSeg writes -iy */
+        for (i = 0; i < n; i++)
+        {
+            const double a = iyb[i], b = iyb[n + i], c = iyb[2 * n + i];
+
+            for (k = 0; k < 3; k++)
+                mm[k * n + i] = (float)(tm[4 * k] * a + tm[4 * k + 1] * b + tm[4 * k + 2] * c +
+                                        tm[4 * k + 3]);
+        }
+        if (!iy)
+            iyb = NULL; /* now mm, which owns it */
+        roles = (unsigned short *)calloc(n, sizeof(unsigned short));
+        rc = roles ? add_roles(priors->atlas, priors->adims, priors->a_world2vox, mm, n, 0, roles)
+                   : 2;
+        if (!rc && priors->guard)
+            rc = add_roles(priors->guard, priors->gdims, priors->g_world2vox, mm, n, 1, roles);
+        free(mm);
+        if (rc)
+        {
+            ret = rc;
+            goto done;
+        }
+        res->time_part += wall_time() - t1;
+    }
+
+    /* 2. local normalisation */
+    if (need_las)
+    {
+        t1 = wall_time();
+        lasb = las ? las : (float *)malloc(sizeof(float) * n);
+        if (!lasb)
+        {
+            ret = 2;
+            goto done;
+        }
+        rc = CAT_Las(cor, lab, NULL, dims, vox, &o.las, lasb, NULL, NULL, NULL, &res->las);
+        res->time_las = wall_time() - t1;
+        if (rc)
+        {
+            ret = (rc == 2) ? 4 : 1;
+            goto done;
+        }
+        res->las_done = 1;
+    }
+    if (cor != corrected)
+    {
+        free(cor);
+        cor = NULL;
+    }
+
+    /* 3. AMAP */
+    if (o.amap)
+    {
+        t1 = wall_time();
+        rc = CAT_SegmentAmap(lasb, lab, dims, vox, &o.amap_opts, lab, prob, res->amap_mean,
+                             &res->amap_changed_ml, &res->amap_limited_ml);
+        res->time_amap = wall_time() - t1;
+        if (rc)
+        {
+            ret = (rc == 3) ? 5 : rc;
+            goto done;
+        }
+        res->amap_done = 1;
+    }
+    else if (prob)
+        memcpy(prob, pve6, 3 * n); /* GM, WM and CSF are the first three classes */
+    if (lasb != las)
+    {
+        free(lasb);
+        lasb = NULL;
+    }
+    if (o.amap)
+    {
+        /* AMAP's label holds two tissues at most, so it says the fractions */
+        for (i = 0; i < n; i++)
+        {
+            double f[3];
+
+            label_fractions((double)lab[i], f);
+            res->volume[0] += f[0];
+            res->volume[1] += f[1];
+            res->volume[2] += f[2];
+        }
+        for (k = 0; k < 3; k++)
+            res->volume[k] *= voxvol;
+    }
+    else
+    {
+        /* a posterior mean does not: a voxel that is CSF or WM reads as GM */
+        res->volume[0] = res->uniseg.pve_volume[2];
+        res->volume[1] = res->uniseg.pve_volume[0];
+        res->volume[2] = res->uniseg.pve_volume[1];
+    }
+    if (o.verbose)
+        printf("Final segmentation: CSF %.1f  GM %.1f  WM %.1f ml\n", res->volume[0],
+               res->volume[1], res->volume[2]);
+
+    /* 4. the hemisphere maps */
+    if (need_part)
+    {
+        t1 = wall_time();
+        lh = (float *)malloc(sizeof(float) * n);
+        rh = (float *)malloc(sizeof(float) * n);
+        if (!lh || !rh)
+        {
+            ret = 2;
+            goto done;
+        }
+        rc = CAT_Partition(lab, roles, dims, vox, &o.part, lh, rh, NULL, &res->part);
+        if (rc)
+        {
+            ret = (rc == 2) ? 6 : 1;
+            goto done;
+        }
+        free(roles);
+        roles = NULL;
+        ret = finish_hemi(lh, dims, vox, o.vox, o.border, &res->lh);
+        lh = NULL;
+        if (!ret)
+        {
+            ret = finish_hemi(rh, dims, vox, o.vox, o.border, &res->rh);
+            rh = NULL;
+        }
+        if (ret)
+            goto done;
+        res->part_done = 1;
+        res->time_part += wall_time() - t1;
+    }
+
+done:
+    if (lab != label)
+        free(lab);
+    if (cor != corrected)
+        free(cor);
+    if (lasb != las)
+        free(lasb);
+    if (iyb != iy)
+        free(iyb);
+    free(pve6);
+    free(roles);
+    free(lh);
+    free(rh);
+    res->time_total = wall_time() - t0;
+    if (ret)
+    {
+        free(res->lh.map);
+        free(res->rh.map);
+        res->lh.map = NULL;
+        res->rh.map = NULL;
+    }
+    return ret;
+}
+
+/* "key": [a, b, c] */
+static void
+json_triple(FILE *fp, const char *key, const double v[3], const char *sep)
+{
+    fprintf(fp, "\"%s\": [%.6g, %.6g, %.6g]%s", key, v[0], v[1], v[2], sep);
+}
+
+/* a string with the characters JSON does not take escaped */
+static void
+json_text(FILE *fp, const char *s)
+{
+    fputc('"', fp);
+    for (; *s; s++)
+    {
+        if (*s == '"' || *s == '\\')
+            fprintf(fp, "\\%c", *s);
+        else if ((unsigned char)*s < 0x20)
+            fprintf(fp, "\\u%04x", (unsigned char)*s);
+        else
+            fputc(*s, fp);
+    }
+    fputc('"', fp);
+}
+
+/**
+ * \brief Write the summary of CAT_Segment() as JSON.
+ *
+ * \param file  (in) output file
+ * \param res   (in) result of CAT_Segment()
+ * \param opts  (in) the options it ran with; NULL: the defaults
+ * \param image (in) optional (NULL) name of the image
+ * \return 0 on success, 1 if the file cannot be written
+ */
+int CAT_SegmentWriteJson(const char *file, const CAT_SegmentResult *res,
+                         const CAT_SegmentOpts *opts, const char *image)
+{
+    CAT_SegmentOpts o;
+    FILE *fp;
+    int k;
+
+    if (!file || !res)
+        return 1;
+    if (opts)
+        o = *opts;
+    else
+        CAT_SegmentOptionsInit(&o);
+    fp = fopen(file, "w");
+    if (!fp)
+        return 1;
+
+    fprintf(fp, "{\n  \"tool\": \"CAT_VolSegment\",\n  \"image\": ");
+    json_text(fp, image ? image : "");
+    fprintf(fp, ",\n  \"volume_ml\": {\"CSF\": %.3f, \"GM\": %.3f, \"WM\": %.3f, \"TIV\": %.3f},\n",
+            res->volume[0], res->volume[1], res->volume[2],
+            res->volume[0] + res->volume[1] + res->volume[2]);
+
+    fprintf(fp, "  \"unified_seg\": {\"skullstripped\": %d, \"head_coverage\": %.4f, "
+                "\"log_likelihood\": %.6g,\n    ",
+            res->uniseg.skullstripped, res->uniseg.head_coverage, res->uniseg.ll);
+    json_triple(fp, "pve_mean", res->uniseg.pve_mean, ",\n    ");
+    fprintf(fp, "\"volume_ml\": {\"CSF\": %.3f, \"GM\": %.3f, \"WM\": %.3f},\n    \"affine\": [",
+            res->uniseg.pve_volume[2], res->uniseg.pve_volume[0], res->uniseg.pve_volume[1]);
+    for (k = 0; k < 16; k++)
+        fprintf(fp, "%.9g%s", res->uniseg.affine[k], (k < 15) ? ", " : "]},\n");
+
+    fprintf(fp, "  \"las\": {\"done\": %d", res->las_done);
+    if (res->las_done)
+    {
+        fprintf(fp, ", \"strength\": %g, ", o.las.strength);
+        json_triple(fp, "peaks", res->las.peaks, ", ");
+        json_triple(fp, "level_sd", res->las.level_sd, ", ");
+        json_triple(fp, "sample_ml", res->las.sample_ml, "");
+    }
+    fprintf(fp, "},\n  \"amap\": {\"done\": %d", res->amap_done);
+    if (res->amap_done)
+    {
+        fprintf(fp, ", \"iterations\": %d, \"sub_mm\": %d, \"mrf\": %g, \"limit\": %d, ",
+                o.amap_opts.n_iters, o.amap_opts.sub, o.amap_opts.mrf, o.amap_opts.limit);
+        json_triple(fp, "mean", res->amap_mean, ", ");
+        fprintf(fp, "\"changed_ml\": %.3f, \"limited_ml\": %.3f", res->amap_changed_ml,
+                res->amap_limited_ml);
+    }
+    fprintf(fp, "},\n  \"partition\": {\"done\": %d", res->part_done);
+    if (res->part_done)
+    {
+        fprintf(fp, ", \"voxel_size\": %g, \"fill_ml\": %.3f, \"ventricle_ml\": %.3f, "
+                    "\"exclude_ml\": %.3f,\n    \"wm_ml\": [%.3f, %.3f], \"gm_ml\": [%.3f, %.3f], "
+                    "\"euler\": [%ld, %ld],\n    \"lh_dims\": [%d, %d, %d], "
+                    "\"rh_dims\": [%d, %d, %d]",
+                o.vox, res->part.fill_ml, res->part.ventricle_ml, res->part.exclude_ml,
+                res->part.wm_ml[0], res->part.wm_ml[1], res->part.gm_ml[0], res->part.gm_ml[1],
+                res->part.euler[0], res->part.euler[1], res->lh.dims[0], res->lh.dims[1],
+                res->lh.dims[2], res->rh.dims[0], res->rh.dims[1], res->rh.dims[2]);
+    }
+    fprintf(fp, "},\n  \"seconds\": {\"unified_seg\": %.2f, \"las\": %.2f, \"amap\": %.2f, "
+                "\"partition\": %.2f, \"total\": %.2f}\n}\n",
+            res->time_useg, res->time_las, res->time_amap, res->time_part, res->time_total);
+    return fclose(fp) ? 1 : 0;
+}
