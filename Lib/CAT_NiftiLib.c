@@ -504,7 +504,8 @@ int check_nifti_writable(const nifti_image *nii_ptr)
 int write_nifti_double(const char *output_filename, double image[], int data_type, double slope, int dim[], double vox[], nifti_image *in_ptr)
 {
     nifti_image *nii_ptr, nii_rec;
-    char *extension, *basename;
+    const char *extension;
+    char *basename;
     int i, written;
     double img_range[2], dt_range[2], val;
 
@@ -547,7 +548,7 @@ int write_nifti_double(const char *output_filename, double image[], int data_typ
     if (strcmp(extension, ".hdr") == 0)
     {
         nii_ptr->nifti_type = 2;
-        strcpy(extension, ".img");
+        extension = ".img"; /* never through the caller's string */
     }
 
     basename = nifti_makebasename(output_filename);
@@ -833,7 +834,8 @@ static int write_nifti_float_volumes(const char *output_filename, float image[],
                                      double vox[], nifti_image *in_ptr)
 {
     nifti_image *nii_ptr, nii_rec;
-    char *extension, *basename;
+    const char *extension;
+    char *basename;
     size_t i;
     int borrowed = 0, written;
     double img_range[2], dt_range[2], val;
@@ -877,7 +879,7 @@ static int write_nifti_float_volumes(const char *output_filename, float image[],
     if (strcmp(extension, ".hdr") == 0)
     {
         nii_ptr->nifti_type = 2;
-        strcpy(extension, ".img");
+        extension = ".img"; /* never through the caller's string */
     }
 
     basename = nifti_makebasename(output_filename);
@@ -1192,20 +1194,24 @@ int write_nifti_float_4d(const char *output_filename, float image[], int data_ty
    an x.nii next to it came back with the header of the one and the voxels
    of the other (upstream nifti1_io does the same).  A single-file NIfTI
    keeps its voxels in the file the header was read from, so read them from
-   there; .hdr/.img pairs keep the library's own search. */
+   there; of a .hdr/.img pair the image file the library finds is read.
+   Either way a file that holds fewer voxels than its header says is an
+   error. */
 static nifti_image *
 nifti_image_read_exact(const char *filename)
 {
     nifti_image *nim = nifti_image_read(filename, 0);
     znzFile fp;
     size_t ntot;
-    char *same;
+    char *name;
 
     if (!nim)
         return NULL;
-    if (nim->nifti_type != NIFTI_FTYPE_NIFTI1_1 || nim->fname == NULL ||
-        nim->iname_offset < 0)
+    if (nim->nifti_type == NIFTI_FTYPE_ASCII || nim->iname_offset < 0 ||
+        nim->fname == NULL || nim->iname == NULL)
     {
+        /* the library's own search and offset rules; a short read is not
+           seen on this path */
         if (nifti_image_load(nim) < 0)
         {
             nifti_image_free(nim);
@@ -1214,20 +1220,29 @@ nifti_image_read_exact(const char *filename)
         return nim;
     }
 
-    /* keep the header consistent with the file the voxels come from */
-    same = (char *)malloc(strlen(nim->fname) + 1);
-    if (!same)
+    if (nim->nifti_type == NIFTI_FTYPE_NIFTI1_1)
+    {
+        /* keep the header consistent with the file the voxels come from */
+        name = (char *)malloc(strlen(nim->fname) + 1);
+        if (name)
+            strcpy(name, nim->fname);
+    }
+    else
+        name = nifti_findimgname(nim->iname, nim->nifti_type); /* x.img or x.img.gz */
+    if (!name)
     {
         nifti_image_free(nim);
         return NULL;
     }
-    strcpy(same, nim->fname);
     free(nim->iname);
-    nim->iname = same;
+    nim->iname = name;
 
-    /* the steps of nifti_image_load(), on the file that was asked for */
+    /* the steps of nifti_image_load(), on the file that was asked for.
+       nifti_read_buffer() returns (size_t)-1 for a short read, which is
+       never below ntot: nifti_image_load() tests "< ntot" and so takes a
+       truncated file for a complete one, its missing voxels left at 0. */
     ntot = nifti_get_volsize(nim);
-    fp = znzopen(nim->fname, "rb", nifti_is_gzfile(nim->fname));
+    fp = znzopen(nim->iname, "rb", nifti_is_gzfile(nim->iname));
     if (znz_isnull(fp))
     {
         nifti_image_free(nim);
@@ -1235,8 +1250,9 @@ nifti_image_read_exact(const char *filename)
     }
     nim->data = calloc(1, ntot);
     if (!nim->data || znzseek(fp, (long)nim->iname_offset, SEEK_SET) < 0 ||
-        nifti_read_buffer(fp, nim->data, ntot, nim) < ntot)
+        nifti_read_buffer(fp, nim->data, ntot, nim) != ntot)
     {
+        fprintf(stderr, "%s holds fewer voxels than its header says.\n", nim->iname);
         znzclose(fp);
         nifti_image_free(nim);
         return NULL;
