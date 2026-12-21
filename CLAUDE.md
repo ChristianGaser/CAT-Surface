@@ -113,14 +113,20 @@ LAS and the partition have both layers: `cat_surf.vol_las`, `vol_las_simple`,
 Every option keyword is `None` for the default of `CAT_LasOptionsInit()` /
 `CAT_PartitionOptionsInit()`. **The two mirrors read and write through libCAT's own NIfTI
 functions, not nibabel**, so the files they write are those of the binaries byte for byte
-(24 files per subject on IXI199 and HR075, ten command variants) and CI, which has numpy
-only, can test them. Two things are duplicated from `Progs/` because the library does not
-hold them: the CLI-only defaults `-lasstr` 1.0 and `-border` 3.0, and the header of a
-`-vox` map (`_NiftiHeader.write_lattice`; `CAT_SegmentIOWriteLattice()` now exists and
-could replace it). The smoke test reads the option tables of `Progs/CAT_VolLas.c` and
-`Progs/CAT_VolPartition.c`, so a new option of either tool fails it until the mirror has
-it. `CAT_VolSegment`, `CAT_SegmentAmap()` and the `-las` options of `CAT_VolUnifiedSeg`
-have no binding yet.
+(24 files per subject on IXI199 and HR075, ten command variants; 24 files of twelve variants
+again after the audit below) and CI, which has numpy only, can test them -- against the
+array API: CI keeps no byte comparison with the binaries, that is a local check. What the
+tools check on files the mirrors check through the same functions of `Lib/CAT_SegmentIO.c`
+(`_NiftiHeader`: same grid, voxel size, derived header, output names before the work, and
+`CAT_SegmentIOWriteLattice()` for the header of a `-vox` map). Still duplicated from
+`Progs/`, because the library does not hold it: the CLI-only defaults `-lasstr` 1.0 and
+`-border` 3.0, the class maps `-simple` makes from a rounded label map or `-prob`, and the
+order of reading, checking and writing. Two known differences: an input name must be the
+file itself (the binaries also find `t1.nii` for `t1`), and what the library prints with
+`verbose` goes to the C `stdout`, which `contextlib.redirect_stdout` does not capture. The
+smoke test reads the option tables of `Progs/CAT_VolLas.c` and `Progs/CAT_VolPartition.c`,
+so a new option of either tool fails it until the mirror has it. `CAT_VolSegment`,
+`CAT_SegmentAmap()` and the `-las` options of `CAT_VolUnifiedSeg` have no binding yet.
 
 `cat_surf/_*.c` are Cython build artifacts, gitignored and regenerated from the `.pyx` at
 build time — never commit them. Building needs Cython (`pip install cython`, or just build
@@ -2574,9 +2580,13 @@ with a weight that falls to 0 at the edge of that window, that lie neither on an
 (|divergence| of the gradient direction above its 85th percentile, `div_pct`). T1Prep's
 `apply_LAS` selects the same way. The levels are a normalised convolution of the samples on a
 2 mm grid; where a kernel holds less than `support` the level of a kernel twice as wide takes
-over, and finally the global one, so nothing is extrapolated from distant voxels. The white
-matter level comes first (`fwhm_wm` 8 mm); grey matter (`fwhm_gm` 12 mm) and CSF are
-estimated as ratios to it. Above white matter the mapping keeps the GM-WM slope.
+over, and finally the global one. That limits how far a level is carried, it does not make
+it local: the widest white matter kernel of the defaults has 64 mm FWHM, and on IXI199 the
+level still differed from the global one by up to 2.4% at 60-75 mm from the nearest sample.
+The white matter level comes first (`fwhm_wm` 8 mm); grey matter (`fwhm_gm` 12 mm) is
+estimated as a ratio to it, and the CSF level is the global CSF/WM ratio times the local
+white matter level (a kernel of its own only with `fwhm_csf` > 0). Above white matter the
+mapping keeps the GM-WM slope.
 
 **The test is a spatial hold-out.** The levels are estimated from the samples in every other
 12 mm cube of a checkerboard and scored in the cubes left out: SD over the cubes of the median
@@ -2708,8 +2718,10 @@ In CAT's own LAS images of the phantoms pure grey matter varies with an SD x100 
 (simple) and 4.0 / 5.4 (full) over 12 mm cubes -- on the outputs of `CAT_VolUnifiedSeg`,
 `CAT_Las` has 2.0 / 2.3 and the global mapping 2.4 / 2.1 -- and the full LAS puts deep white
 matter at 2.987 / 2.988. What this does not show is what a LAS gains where tissue levels do vary: the phantom
-is the null case, and its truth is the mixture model of `CAT_VolUnifiedSeg`. `CAT_Las` has
-not been through AMAP yet, so its own effect on a final segmentation is not measured.
+is the null case, and its truth is the mixture model of `CAT_VolUnifiedSeg`. What `CAT_Las`
+does to a final segmentation is measured under *AMAP after LAS* below: through AMAP,
+partition and PBT the thickness follows FreeSurfer's better with it than with the global
+normalisation or CAT12's simple LAS in front, in 9 of 9 subjects.
 
 Found in CAT12 on the way (to report there): `cat_main1639.m` passes `LASstr` > 1 unreduced
 to `cat_main_LASsimple`, whose smoothing is therefore always 0; `LABl1 = 0` in
@@ -2736,7 +2748,20 @@ tools. `-parts` says what was done where.
 maps equal those of `get_partition` in every voxel -- with the guard, without it, and with
 the atlases sampled through `-iy` in C -- and the Euler numbers equal T1Prep's. It takes 4.6 s
 with reading and writing. The options are T1Prep's step counts as lengths (count x 0.5 mm),
-so the steps follow the voxel size: `max(1, round(mm / mean voxel size))`.
+so the steps follow the voxel size: `max(1, round(mm / mean voxel size))`, with a tolerance
+of 1e-4 steps so that a voxel size carrying the rounding of a float32 header (1.00000012)
+gives the count of 1.0 -- at 1 mm five of the defaults sit exactly on a tie.
+
+**One deliberate departure: the closings are exact at the border of the volume.** T1Prep's
+closings (and `morph_box()`) take what lies outside the volume for background in their final
+erosion too, so they delete everything within their radius of a face. A tissue voxel there
+ended on neither side, and what is on neither side stays in *both* maps: with IXI199 cut
+10 mm into the hemispheres at each of its six faces, 1554-3988 voxels per cut. `part_close()`
+continues the volume by background where the mask comes that close to a face, and the count
+is 0 in all six. A brain that keeps its distance from the faces is not touched (lh and rh
+byte-identical on IXI199, HR075, ADNI_005 and two oblique volumes, native and at 0.5 mm);
+where it does not, 0.7-4.9 ml per map change, all of it tissue of the other side removed.
+T1Prep's `get_partition` still has the defect.
 
 **It is made for the 0.5 mm grid.** On the native grid against the same label map resampled
 to 0.5 mm, maps compared after resampling back (per hemisphere):
@@ -2794,7 +2819,8 @@ the partition the whole-cortex error was 0.594 mm.
 The thickness itself is not the partition's: from the label map of `CAT_VolUnifiedSeg` PBT
 gives a mean of 2.73 mm on IXI199, from CAT's `p0` of the same brain 2.59 mm (FreeSurfer
 2.37), with errors of 0.50 and 0.42 mm. What CAT does between its unified segmentation and
-`p0` (LAS, AMAP, cleanup) is the next thing the C chain lacks.
+`p0` is LAS, AMAP and a cleanup; the first two are in the chain now (*The segmentation
+chain* below), the cleanup is not.
 
 ### Against CAT12's partition (`cat_vol_partvol.m`), which was not ported
 
@@ -2888,7 +2914,7 @@ Measured and not done:
 segmentation, LAS, AMAP on the LAS image, partition into hemisphere maps. It is a thin
 wrapper around `CAT_Segment()`, and its options are deliberately few: the outputs (`-label`,
 `-prob`, `-corrected`, `-las`, `-lh`, `-rh`, `-y`, `-iy`, `-report`, `-params`), the atlases
-(`-atlas`, `-guard`, `-deform-template`), `-no-las`, `-no-amap`, `-skullstripped`,
+(`-atlas`, `-guard`, `-deform-template`), `-no-las`, `-amap`, `-skullstripped`,
 `-no-ornlm`, `-mask`, `-vox`, `-threads`, `-verbose`. Everything else stays at the library
 defaults of the stages; whoever needs another setting chains the single tools.
 
@@ -2899,15 +2925,20 @@ label map. The atlases are sampled through the positions in mm in single precisi
 tools pass them in a file. `tests/test_segment.c` asserts the same for the library calls on
 the head phantom of `tests/useg_phantom.h` (shared with `test_unifiedseg.c`).
 
-The file helpers the segmentation tools share (reading a template series, the atlas, the
-`-vox` header, the deformation file) are in `Lib/CAT_SegmentIO.c`; `CAT_VolUnifiedSeg` and
-`CAT_VolPartition` use them too, with byte-identical output (14 files compared).
+The file helpers the segmentation tools share are in `Lib/CAT_SegmentIO.c`, and all four
+tools (`CAT_VolSegment`, `CAT_VolUnifiedSeg`, `CAT_VolLas`, `CAT_VolPartition`) and the two
+Python mirrors go through them: a template series from one name, a list or all names
+(`CAT_SegmentIOReadSeries()`), the atlas, an inverse deformation with its voxels without a
+position (`CAT_SegmentIOReadInverseDeformation()`), whether two files share a grid
+(`CAT_SegmentIOSameGrid()`), the voxel size, the header of a derived image, the test of every
+output name before any work (`CAT_SegmentIOCheckOutput()`), the `-vox` header and the
+deformation file. `CAT_VolShoot` still has a series reader of its own.
 
 One run of IXI199 (1 mm) takes 40 s on the MacBook Air M5 with the default threads and a
 load of about 3 from other jobs: unified segmentation 37 s, LAS 0.9 s, AMAP 1.8 s, partition
 and resampling 0.6 s. Under a higher load three images took 54-79 s, AMAP 7 s at 0.75 mm.
 
-### AMAP after LAS (`CAT_SegmentAmap()`, on by default, `-no-amap`)
+### AMAP after LAS (`CAT_SegmentAmap()`, off by default since 32ea298, `-amap`)
 
 CAT12 runs AMAP on the LAS image, from the labels of the unified segmentation
 (`cat_main_amap1639.m`: 10 iterations, lattice 64 mm, partial volumes, adaptive MRF), and
@@ -2916,13 +2947,17 @@ cleans up after it. `CAT_SegmentAmap()` is libCAT's `Amap()` with what that need
 - the brain is where the initial label is at least 0.5, the initial classes are the rounded
   labels, and the estimation runs on the bounding box of the brain, so the result does not
   depend on the field of view (asserted: same labels in a larger volume and with the brain
-  at the border);
+  at the border). It does depend on that box, whose corner anchors the lattice: one stray
+  voxel with a label of 1 placed 16 slices below the brain of IXI199 moves 28729 voxels by
+  more than 0.1 and grey matter by -9.9 ml -- as much as a change of the lattice spacing
+  does. On the real label map the extreme planes of the box hold 2, 28 and 44 voxels.
+  Taking the box from robust extents would change results; open;
 - brain voxels without data (not finite, or not above 0) take no part and keep their
   initial label (CAT12 fills them with noise). The unified segmentation gives such voxels
   the label of its priors on purpose, and AMAP has nothing to replace it with; they used
   to become CSF, which made a hole of every masked lesion;
-- the label of a mixed voxel is computed in single precision from the tissue means, not in
-  the 255 steps of `Pve5()`;
+- the label of a mixed voxel is computed in double from the tissue means and stored in
+  single precision, not in the 255 steps of `Pve5()`;
 - **the limit** (`limit`, on): AMAP only replaces the label where the initial label map
   holds grey or white matter (above `CAT_SEGMENT_NO_TISSUE` = 1.05).
 
@@ -3007,8 +3042,37 @@ volume against CAT's `p0` at 32 / 64 / 96 / 128 mm / one estimate for the brain:
 truth. The thickness table above is a tie (64 mm best in 5 subjects, one estimate in 4,
 mean r 0.631 against 0.625), so CAT12's value stays, and with LAS in front the local
 estimates of AMAP are not what makes the difference. The lattice is not a CLI option.
-`n_iters` is a limit: `Amap()` stops when the likelihood no longer changes, after 10 to 20
-iterations, with identical results from 20 on.
+`n_iters` is a limit, and `Amap()` does not converge before it: the stop rule (CAT12's)
+counts every iteration whose relative change of the likelihood is below 1e-4 -- including
+those in which it got *worse*, since the update is a hard classification and the likelihood
+is not monotone -- never resets the count, and ends at the third. On IXI199 that is after 7
+iterations; without the rule the labels move until about the 40th (GM 587.7 -> 584.1 ml,
+WM 521.7 -> 524.9 ml, 11.2 ml of voxels by more than 0.1 of label).
+
+**When the EM stops does not matter measurably, so CAT12's rule stays.** The EM is
+deterministic, so every rule leaves the same trajectory at another iteration. Measured on
+the nine subjects of the thickness table (label map -> partition -> PBT against FreeSurfer
+8) and on five images with a truth (the three t1sim images, the two flat phantoms):
+
+| rule | iterations (mean, range) | MAE | r |
+| --- | --- | --- | --- |
+| CAT12's | 11.9 (7-32) | 0.450 | 0.631 |
+| share of brain voxels changing class < 1e-3 | 13.1 (4-21) | 0.452 | 0.631 |
+| relative change of the likelihood < 1e-3, 3 in a row | 19.6 (6-32) | 0.452 | 0.631 |
+| share changing class < 1e-4 | 25.4 (11-35) | 0.453 | 0.631 |
+| 50 iterations (labels no longer move in 7 of 9) | 50 | 0.453 | 0.631 |
+
+Against CAT12's rule, 50 iterations change the MAE by -0.006 to +0.018 mm (lower in 3,
+higher in 5), the mean thickness by -0.023 to +0.035 mm, and move a vertex by 0.022 mm on
+average (p95 0.066; 2.2% of the vertices by more than 0.1 mm, 5.8% on ADNI_014). Against
+the truth the label RMSE changes by at most 0.0014 and the Dice by at most 0.0008; GM moves
+by up to 4 ml (HR075 t1sim +0.7 -> +4.6 ml). The rule stops early because the likelihood it
+reads is not descended: on seven of the nine real images it gets worse in 16-39 of 49 steps
+and is lowest at the first iteration on five of them; where it does fall in nearly every
+step (Schneider sub-03, sii39, four of the five simulated images) the rule runs 12-32
+iterations. A rule that reads it is reading a non-monotone quantity; one that counts
+changed labels is well defined but costs two to four times the iterations for nothing that
+was measured.
 
 **LAS before AMAP matters.** AMAP on the globally normalised image against AMAP on the LAS
 image (`CAT_VolAmap`, 96 mm, without the limit): r is higher with LAS in 9 of 9 (mean 0.627
@@ -3057,11 +3121,14 @@ as before (IXI199: default, `-sub 96`, `-use-median`, `-multistep`, `-mrf 0.1`, 
   on. It is allocated for the median only now, and no larger than the volume. Peak memory
   of `CAT_VolAmap` on IXI199: 513 -> 474 MB, with `-multistep` 1396 -> 474 MB;
 - `ComputeInitialPveLabelSub()` read `mean[]` / `var[]` from the stack before the first
-  lattice point with a level for every class (now 0). A lattice point with fewer than
-  `AMAP_MIN_VOXELS` + 1 voxels of a class still has no level for it, and the first labelling
-  then takes that of the voxel before: with a step of 8 voxels the ball of `test_segment.c`
-  loses 2600 CSF voxels to grey matter, with 16 or more nothing. Keep `sub` at 16 voxels or
-  more; nothing enforces it.
+  lattice point with a level for every class. A lattice point with fewer than
+  `AMAP_MIN_VOXELS` + 1 voxels of a class has no level for it and takes that of the voxel
+  before; before the first one the class got the likelihood `HUGE` -- copied from the
+  energy, where the smallest value wins, to a place where the largest does -- so every voxel
+  scanned before the first level became that class or its mixture. Now it starts from the
+  level of the class over the whole volume: on a ball phantom at a step of 16 / 24 voxels
+  799 / 61331 CSF voxels of `CAT_SegmentAmap()` were off by half a class, now none. The old
+  advice to keep `sub` at 16 voxels or more no longer applies.
 
 `Amap()` still ends the process when it cannot allocate (as `CAT_Las()` and
 `CAT_Partition()` do through `SAFE_MALLOC`), so "2: out of memory" of `CAT_Segment()` covers
@@ -3078,8 +3145,9 @@ and `-iy` of `CAT_VolSegment` and `CAT_VolUnifiedSeg`). A write that fails later
 disk) is still not seen.
 
 A `-vox` map of a volume without sform and qform lost where its lattice starts, since the
-header then holds voxel sizes only; `CAT_SegmentIOWriteLattice()` and the binding's copy of
-it give such an output an sform.
+header then holds voxel sizes only; `CAT_SegmentIOWriteLattice()`, which the binding calls
+too, gives such an output an sform -- unless the lattice is that of the volume itself
+(start 0, step 1), which stays without one, as the native maps of the tools do.
 
 **New tests go through the address sanitizer on Linux before they are handed over.**
 `test_segment.c` wrote two results of 56^3 voxels into buffers of a smaller volume, 896
@@ -3094,6 +3162,80 @@ Not done: CAT12's cleanup after AMAP (`cat_main_clean_gwc1639`, `cat_main_cleanu
 unified segmentation's cleanup acts before it here, and the limit keeps AMAP from adding
 tissue where that removed it), a Python binding of `CAT_Segment()` / `CAT_SegmentAmap()`,
 and any test on children or lesioned brains.
+
+### Audit of the chain (December 2026)
+
+Six reviews (partition, LAS, AMAP, chain and file I/O, binding, documentation), the tools
+under ASan, UBSan and LSan on Linux and TSan on `CAT_VolAmap`, and line coverage of the
+unit tests. Every fix was checked against the binaries before it, byte for byte on IXI199:
+`CAT_VolSegment` (full run with atlas, guard and `-vox 0.5`, with and without `-amap`;
+`-amap -mask`), `CAT_VolUnifiedSeg` (all outputs, `-las`, `-las-simple`), `CAT_VolLas`
+(four variants), `CAT_VolPartition` (three variants), `CAT_VolAmap` (seven settings) and
+the 24 files of the Python mirrors write the same bytes. The deliberate exceptions are listed per stage.
+
+**File I/O.** A truncated NIfTI file was read as complete with a zero tail:
+`nifti_read_buffer()` returns `size_t` and reports a short read as `-1`, which a test
+`< ntot` never sees. `nifti_image_read_exact()` now refuses it (`tests/test_nifti.c`).
+Grids used to be compared by their dimensions only -- a mask, label map, `-prob`, `-iy` or
+an atlas without `-iy` from another position was accepted -- and are now compared corner by
+corner (`CAT_SegmentIOSameGrid()`, half the smallest voxel). Every output name is tested
+before the work (`CAT_SegmentIOCheckOutput()`: folder, NIfTI extension, writable, no file
+changed), so a typo no longer costs a whole segmentation. A six-class series must hold
+exactly six volumes. The voxel size is the absolute pixdim (a negative one made `-las` of
+`CAT_VolUnifiedSeg` fail). Derived images no longer inherit `cal_min` / `cal_max` and the
+slice fields of their input. `-iy` voxels without a position are NaN again after reading
+(the reader returns 0 for them).
+
+**`-vox` is bounded.** `CAT_PartitionResample()` refuses an output of more than
+`CAT_PART_RESAMPLE_MAX` (2^28) voxels or 32767 along an axis before it allocates: a
+hemisphere passes at 0.2 mm, not at 0.1 mm. Before, a mistyped voxel size allocated and
+touched what it computed (240 GB for a hemisphere at 0.05 mm) -- a review harness that ran
+it at 0.0001 mm exhausted memory and swap of the machine. `CAT_Segment()` refuses `vox`
+below `CAT_SEGMENT_VOX_MIN` (0.1) before the unified segmentation runs, and an atlas
+without a left or right label before it as well.
+
+**Partition.** The exact closings are described above. Further: a step count on a tie no
+longer depends on float32 rounding of the voxel size; return 2 for a side without tissue,
+for one with less tissue than the atlas has deep nuclei there (its map would be the atlas
+-- 61 ml of "white matter" from an empty label map), and when the mask keeps less than half
+of a side's tissue (the hemispheres are not joined). A brain with one hemisphere missing is
+refused for that reason. Non-finite options, voxel sizes and map values return 1. Where the
+crop box reaches a face of the volume with content, the resampling continues the map by its
+edge instead of by 0 (white matter at the face was 2.16, now 3.0). `-parts` sets the fill
+bits only where nothing was removed (9889 voxels on IXI199). Maps of whole heads are
+unchanged.
+
+**LAS.** A label above 3 + `pure` is no sample (CAT's WMH code 4 counted as full-weight
+white matter), and a map that lies there with more than 10% of its brain voxels is refused:
+an image given as label map used to run. Non-finite or absurd `res`, `fwhm_*` and voxel
+sizes return 1 (`-res 1e10` set every brain voxel to 1.667). `CAT_LasSimple()` compares an
+estimated peak with its outlier limit on the same scale (changes `-simple` without peaks by
+at most 0.0033), and returns 2 for a class at the minimum of the image and when the darkest
+peak is not above min + 1 -- an image with white matter near 1, which MATLAB's background
+at min + 1 cannot map. Given peaks follow MATLAB as before. `CAT_VolUnifiedSeg -mask -las`
+now leaves the masked voxels out of the samples, as the chain does; its LAS image equals
+the chain's byte for byte.
+
+**AMAP.** `Amap()` never classified the outermost layer of the volume, and with partial
+volumes `Pve5()` then read its three-class codes as five-class ones: white matter in a
+border slice came out as 2.000 (`CAT_VolAmap` and `cat_surf.vol_amap`; `CAT_SegmentAmap()`
+pads by a voxel and was not affected). A class without a level got the likelihood `HUGE`
+(see above). A tissue of one intensity had variance 0 and turned the whole segmentation into
+one mixed class; the variance now has a relative floor that no measured tissue reaches.
+`Amap()` checks its input (finite intensities in labelled voxels, positive class means,
+`niters` >= 1, voxel sizes, the int range) and returns -2 when a class loses all its voxels.
+A failed `pthread_create()` dropped that thread's share of the class statistics; its worker
+now runs in the caller. A beta that cannot be estimated (two slices) skips the MRF prior
+instead of wiping the labels. A voxel no class explains takes the nearest pure tissue
+instead of CSF; an extreme outlier still spoils the statistics of its lattice windows.
+`-use-bmap` read one voxel past the end and crashed on IXI199 (3 of 3 runs). `-pve 0`
+wrote uninitialised class maps outside the brain. IXI199 is byte-identical in all seven
+settings.
+
+Open, with the evidence for a decision: the lattice anchor (above), the cells of
+`MrfPrior()`, and an allocation that fails inside `Amap()`,
+`CAT_Las()`, `CAT_Partition()` or the B-spline still ends the process, also the Python one.
+To report in CAT12: the stop rule and `MrfPrior()` are its code too.
 
 ## Architecture rules
 
