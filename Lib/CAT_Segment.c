@@ -53,7 +53,7 @@ void CAT_SegmentOptionsInit(CAT_SegmentOpts *opt)
 {
     CAT_UnifiedSegOptionsInit(&opt->uniseg);
     CAT_LasOptionsInit(&opt->las);
-    opt->amap = 1;
+    opt->amap = 0;
     CAT_SegmentAmapOptionsInit(&opt->amap_opts);
     CAT_PartitionOptionsInit(&opt->part);
     opt->vox = 0.5;

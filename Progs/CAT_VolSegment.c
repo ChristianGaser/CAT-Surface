@@ -75,8 +75,8 @@ static ArgvInfo argTable[] = {
     {NULL, ARGV_HELP, NULL, NULL, "Stages:"},
     {"-no-las", ARGV_CONSTANT, (char *)1, (char *)&no_las,
      "Global instead of local intensity normalisation: one level per tissue for\n\t\t\tthe whole image."},
-    {"-no-amap", ARGV_CONSTANT, (char *)0, (char *)&opts.amap,
-     "No AMAP: the label map of the unified segmentation is the final one."},
+    {"-amap", ARGV_CONSTANT, (char *)1, (char *)&opts.amap,
+     "AMAP: the label map of the unified segmentation is refined with AMAP."},
 
     {NULL, ARGV_HELP, NULL, NULL, "Image:"},
     {"-skullstripped", ARGV_INT, (char *)1, (char *)&opts.uniseg.skullstripped,
