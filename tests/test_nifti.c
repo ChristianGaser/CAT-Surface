@@ -615,6 +615,157 @@ test_writes_long_paths(void)
     }
 }
 
+/* Keep the first part of a file: num / den of its bytes. */
+static int
+cut_file(const char *name, long num, long den)
+{
+    FILE *fp = fopen(name, "rb");
+    unsigned char *buf;
+    long len, keep;
+
+    if (!fp)
+        return 0;
+    fseek(fp, 0L, SEEK_END);
+    len = ftell(fp);
+    fseek(fp, 0L, SEEK_SET);
+    keep = len / den * num;
+    buf = (unsigned char *)malloc((size_t)len + 1);
+    if (!buf || fread(buf, 1, (size_t)len, fp) != (size_t)len)
+    {
+        free(buf);
+        fclose(fp);
+        return 0;
+    }
+    fclose(fp);
+    fp = fopen(name, "wb");
+    if (!fp || fwrite(buf, 1, (size_t)keep, fp) != (size_t)keep)
+    {
+        free(buf);
+        if (fp)
+            fclose(fp);
+        return 0;
+    }
+    fclose(fp);
+    free(buf);
+    return keep < len;
+}
+
+#define TN 16
+#define TNVOX (TN * TN * TN)
+
+/**
+ * \brief A file that holds fewer voxels than its header says is not read.
+ *
+ * nifti_read_buffer() returns (size_t)-1 for a short read and its callers
+ * tested "< ntot", so a truncated file came back as a complete one with the
+ * missing voxels at 0: a segmentation of 60% of an image ended with exit
+ * status 0.  Single files, compressed ones and .hdr/.img pairs, through both
+ * readers.
+ */
+static void
+test_refuses_truncated_files(void)
+{
+    const char *nii = "/tmp/test_nifti_trunc.nii";
+    const char *gz = "/tmp/test_nifti_trunc.nii.gz";
+    const char *img = "/tmp/test_nifti_trunc.img";
+    const char *hdr = "/tmp/test_nifti_trunc.hdr";
+    const char *names[3];
+    int dims[3] = {TN, TN, TN};
+    double vox[3] = {1.0, 1.0, 1.0};
+    float *vol = (float *)malloc(sizeof(float) * TNVOX), *fback;
+    double *dback;
+    nifti_image *nim;
+    int i, k;
+
+    names[0] = nii;
+    names[1] = gz;
+    names[2] = img;
+    /* values that do not compress to nothing */
+    for (i = 0; i < TNVOX; i++)
+        vol[i] = (float)((i * 2654435761u) % 1000u) + 1.0f;
+    for (k = 0; k < 3; k++)
+    {
+        const char *cut = names[k];
+
+        remove(nii);
+        remove(gz);
+        remove(img);
+        remove(hdr);
+        MU_ASSERT("the volume is written", write_nifti_float(names[k], vol, DT_FLOAT32, 1.0, dims,
+                                                             vox, NULL) == 1);
+        fback = NULL;
+        nim = read_nifti_float(names[k], &fback, 0);
+        MU_ASSERT("and reads back complete",
+                  nim != NULL && fback != NULL && fback[TNVOX - 1] == vol[TNVOX - 1]);
+        if (nim)
+            nifti_image_free(nim);
+        free(fback);
+
+        MU_ASSERT("the file is cut to 3/5", cut_file(cut, 3, 5));
+        fback = NULL;
+        nim = read_nifti_float(names[k], &fback, 0);
+        MU_ASSERT("a truncated file is not read (float)", nim == NULL);
+        if (nim)
+        {
+            nifti_image_free(nim);
+            free(fback);
+        }
+        dback = NULL;
+        nim = read_nifti_double(names[k], &dback, 0);
+        MU_ASSERT("a truncated file is not read (double)", nim == NULL);
+        if (nim)
+        {
+            nifti_image_free(nim);
+            free(dback);
+        }
+    }
+    remove(nii);
+    remove(gz);
+    remove(img);
+    remove(hdr);
+    free(vol);
+}
+
+/**
+ * \brief The writers leave the name they are given alone.
+ *
+ * For "x.hdr" they wrote ".img" into the caller's string, through a const
+ * parameter: the caller's name changed, and a string literal would have been
+ * written to.
+ */
+static void
+test_writers_keep_the_name(void)
+{
+    char fname[] = "/tmp/test_nifti_name.hdr";
+    char dname[] = "/tmp/test_nifti_name.hdr";
+    int dims[3] = {NX, NY, NZ};
+    double vox[3] = {1.0, 1.0, 1.0};
+    float fimg[NVOX], *back = NULL;
+    double img[NVOX];
+    nifti_image *nim;
+    int i;
+
+    for (i = 0; i < NVOX; i++)
+    {
+        fimg[i] = (float)i;
+        img[i] = (double)i;
+    }
+    MU_ASSERT("a pair is written from the name of its header (float)",
+              write_nifti_float(fname, fimg, DT_FLOAT32, 1.0, dims, vox, NULL) == 1);
+    MU_ASSERT("and the name is as it was", strcmp(fname, "/tmp/test_nifti_name.hdr") == 0);
+    MU_ASSERT("a pair is written from the name of its header (double)",
+              write_nifti_double(dname, img, DT_FLOAT32, 1.0, dims, vox, NULL) == 1);
+    MU_ASSERT("and the name is as it was", strcmp(dname, "/tmp/test_nifti_name.hdr") == 0);
+    nim = read_nifti_float("/tmp/test_nifti_name.hdr", &back, 0);
+    MU_ASSERT("the pair reads back",
+              nim != NULL && back != NULL && back[NVOX - 1] == (float)(NVOX - 1));
+    if (nim)
+        nifti_image_free(nim);
+    free(back);
+    remove("/tmp/test_nifti_name.hdr");
+    remove("/tmp/test_nifti_name.img");
+}
+
 int main(void)
 {
     MU_RUN_TEST(test_reads_the_file_asked_for);
@@ -625,6 +776,8 @@ int main(void)
     MU_RUN_TEST(test_world_matrix);
     MU_RUN_TEST(test_fsl_matrices);
     MU_RUN_TEST(test_writes_long_paths);
+    MU_RUN_TEST(test_refuses_truncated_files);
+    MU_RUN_TEST(test_writers_keep_the_name);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
 }

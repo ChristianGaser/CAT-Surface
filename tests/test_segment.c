@@ -548,7 +548,13 @@ test_chain_arguments(void)
     MU_ASSERT("... and leaves a result that can be freed", res.lh.map == NULL && res.rh.map == NULL);
     CAT_SegmentResultFree(&res);
     CAT_SegmentResultFree(NULL);
+    o.vox = 0.5 * CAT_SEGMENT_VOX_MIN;
+    MU_ASSERT("... and one that asks for maps of billions of voxels",
+              CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL, NULL,
+                          NULL, &res) == 1);
+    MU_ASSERT("... before the unified segmentation has run", res.time_useg == 0.0);
     chain_options(&o);
+    o.amap = 1;
     o.amap_opts.sub = 0;
     MU_ASSERT("an invalid option of AMAP is rejected",
               CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL, NULL,
@@ -560,20 +566,49 @@ test_chain_arguments(void)
                           NULL, &res) == 0);
     CAT_SegmentResultFree(&res);
     {
-        /* an atlas that names the left side only: the partition fails, after
-           the unified segmentation has filled its result */
-        unsigned short *atlas = make_atlas();
-        size_t i;
+        /* an atlas that names the left side only cannot be partitioned: that
+           is seen in the atlas itself, before the unified segmentation */
+        unsigned short *atlas = make_atlas(), *wide;
+        const int WX = TX + 8;
+        int i, j, k;
+        size_t v;
 
-        for (i = 0; i < NT; i++)
-            if (atlas[i] == 41 || atlas[i] == 42)
-                atlas[i] = (unsigned short)((atlas[i] == 41) ? 2 : 3);
+        for (v = 0; v < NT; v++)
+            if (atlas[v] == 41 || atlas[v] == 42)
+                atlas[v] = (unsigned short)((atlas[v] == 41) ? 2 : 3);
         phantom_priors(tpl, atlas, &pr);
-        MU_ASSERT("an atlas without a right hemisphere fails in the partition",
+        MU_ASSERT("an atlas without a right hemisphere is refused",
                   CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL,
                               NULL, NULL, &res) == 6);
+        MU_ASSERT("... before the unified segmentation has run", res.time_useg == 0.0);
         MU_ASSERT("... and leaves nothing to free",
                   res.uniseg.bias_coef == NULL && res.lh.map == NULL && res.rh.map == NULL);
+
+        /* an atlas whose right side lies where the image does not reach,
+           120 mm from the midline: the partition finds that out, after the
+           unified segmentation has filled its result */
+        wide = (unsigned short *)calloc((size_t)WX * TY * TZ, sizeof(unsigned short));
+        for (k = 0; k < TZ; k++)
+            for (j = 0; j < TY; j++)
+            {
+                for (i = 0; i < TX; i++)
+                {
+                    const unsigned short a = atlas[i + (size_t)TX * (j + (size_t)TY * k)];
+
+                    wide[i + (size_t)WX * (j + (size_t)TY * k)] =
+                        (unsigned short)((i < TX / 2) ? a : 0);
+                }
+                wide[(WX - 1) + (size_t)WX * (j + (size_t)TY * k)] = 41;
+            }
+        phantom_priors(tpl, wide, &pr);
+        pr.adims[0] = WX;
+        MU_ASSERT("an atlas without a right hemisphere on the image fails in the partition",
+                  CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL,
+                              NULL, NULL, &res) == 6);
+        MU_ASSERT("... after the unified segmentation", res.time_useg > 0.0);
+        MU_ASSERT("... and leaves nothing to free either",
+                  res.uniseg.bias_coef == NULL && res.lh.map == NULL && res.rh.map == NULL);
+        free(wide);
         free(atlas);
         phantom_priors(tpl, NULL, &pr);
     }
@@ -607,6 +642,10 @@ test_chain(void)
     unsigned char *rpve = (unsigned char *)malloc((size_t)NCLS * NI);
     unsigned short *onimg = (unsigned short *)malloc(sizeof(unsigned short) * NI);
     unsigned short *roles = (unsigned short *)calloc(NI, sizeof(unsigned short));
+    /* a guard atlas, Neuromorphometrics numbering: the cortex of the atlas
+       as one parcel per side */
+    unsigned short *guard = (unsigned short *)calloc(NT, sizeof(unsigned short));
+    size_t nguard = 0;
     /* the chain with AMAP */
     float *alabel = (float *)malloc(sizeof(float) * NI), *ralabel = (float *)malloc(sizeof(float) * NI);
     unsigned char *aprob = (unsigned char *)malloc(3 * NI), *raprob = (unsigned char *)malloc(3 * NI);
@@ -626,6 +665,11 @@ test_chain(void)
     make_image(img, truth, 2.0, 1);
     grid_matrix(IX, IY, IZ, IVOX, M);
     phantom_priors(tpl, atlas, &pr);
+    for (i = 0; i < NT; i++)
+        guard[i] = (unsigned short)((atlas[i] == 3) ? 101 : ((atlas[i] == 42) ? 100 : 0));
+    pr.guard = guard;
+    memcpy(pr.gdims, pr.adims, sizeof(pr.gdims));
+    memcpy(pr.g_world2vox, pr.a_world2vox, sizeof(pr.g_world2vox));
     for (k = 0; k < CAT_SHOOT_NTEMPLATES; k++)
         t[k] = tpl[k];
 
@@ -674,6 +718,11 @@ test_chain(void)
                                      pr.tmat[4 * k + 3]);
     CAT_PartitionAtlasToImage(atlas, pr.adims, pr.a_world2vox, mm, NI, onimg);
     CAT_PartitionRolesAseg(onimg, NI, roles);
+    CAT_PartitionAtlasToImage(guard, pr.gdims, pr.g_world2vox, mm, NI, onimg);
+    CAT_PartitionRolesNmm(onimg, NI, roles);
+    for (i = 0; i < NI; i++)
+        nguard += (roles[i] & CAT_PART_GUARD_CORTEX) != 0;
+    MU_ASSERT("the guard atlas names cortex on the image", nguard > 1000);
     rc = CAT_Partition(rlabel, roles, idims, ivox, &o.part, rlh, rrh, NULL, &part_res);
     MU_ASSERT("the partition runs by itself", rc == 0);
     rc = CAT_Partition(rlabel, roles, idims, ivox, NULL, rrh, NULL, NULL, NULL);
@@ -711,7 +760,8 @@ test_chain(void)
            but the label map and the fractions --- */
     chain_options(&o);
     o.vox = 0.0;
-    MU_ASSERT("AMAP is part of the default chain", o.amap == 1);
+    MU_ASSERT("AMAP is not part of the default chain", o.amap == 0);
+    o.amap = 1;
     o.amap_opts.sub = 40; /* not the default either */
     rc = CAT_Segment(img, idims, M, ivox, &pr, NULL, &o, alabel, aprob, NULL, NULL, NULL, NULL,
                      NULL, &ares);
@@ -806,6 +856,7 @@ done:
     free(rpve);
     free(onimg);
     free(roles);
+    free(guard);
     free(alabel);
     free(ralabel);
     free(aprob);
@@ -883,6 +934,7 @@ test_chain_mask(void)
     grid_matrix(IX, IY, IZ, IVOX, M);
     phantom_priors(tpl, NULL, &pr);
     chain_options(&o);
+    o.amap = 1;
     rc = CAT_Segment(img, idims, M, NULL, &pr, mask, &o, label, NULL, NULL, las, NULL, NULL, NULL,
                      &res);
     MU_ASSERT("the chain runs with a mask", rc == 0 && res.las_done && res.amap_done);
@@ -958,10 +1010,326 @@ test_io_writers(void)
         nifti_image_free(rd);
     }
     free(back);
+    back = NULL;
+    {
+        /* the lattice of the volume itself needs no sform, and gets none */
+        const double start0[3] = {0.0, 0.0, 0.0}, step1[3] = {1.0, 1.0, 1.0},
+                     mm1[3] = {1.0, 1.0, 1.0};
+
+        MU_ASSERT("a map on the lattice of the volume is written",
+                  CAT_SegmentIOWriteLattice("test_segment_lattice.nii", map, od, start0, step1, mm1,
+                                            hdr) == 0);
+        rd = read_nifti_float("test_segment_lattice.nii", &back, 0);
+        MU_ASSERT("... without a world matrix the volume does not have",
+                  rd != NULL && rd->sform_code == 0 && rd->qform_code == 0);
+        if (rd)
+            nifti_image_free(rd);
+        free(back);
+    }
+    MU_ASSERT("class maps need a NIfTI name",
+              CAT_SegmentIOWriteBytes("test_segment_bytes.txt", bytes, d, 1, hdr) == 1);
+    MU_ASSERT("a deformation too",
+              CAT_SegmentIOWriteDeformation("test_segment_y", vox, d, I, hdr) == 1);
     nifti_image_free(hdr);
     remove("test_segment_bytes.nii");
     remove("test_segment_y.nii");
     remove("test_segment_lattice.nii");
+}
+
+/** \brief Whether a file exists, and its size in bytes (-1: it does not). */
+static long
+file_size(const char *file)
+{
+    FILE *fp = fopen(file, "rb");
+    long size = -1;
+
+    if (fp)
+    {
+        if (!fseek(fp, 0L, SEEK_END))
+            size = ftell(fp);
+        fclose(fp);
+    }
+    return size;
+}
+
+/** \brief Write a few bytes to a file. */
+static void
+touch_file(const char *file, const char *text)
+{
+    FILE *fp = fopen(file, "wb");
+
+    if (fp)
+    {
+        fputs(text, fp);
+        fclose(fp);
+    }
+}
+
+/* The names of a template series follow the file name, not its folders. */
+static void
+test_io_names(void)
+{
+    char *s;
+
+    s = CAT_SegmentIOTemplateName("run_0_a/Template_0_GS.nii", 3);
+    MU_ASSERT("the level is replaced in the file name, not in a folder",
+              s && !strcmp(s, "run_0_a/Template_3_GS.nii"));
+    free(s);
+    s = CAT_SegmentIOTemplateName("run_0_a\\Template_0_GS.nii", 4);
+    MU_ASSERT("... behind a backslash too", s && !strcmp(s, "run_0_a\\Template_4_GS.nii"));
+    free(s);
+    s = CAT_SegmentIOTemplateName("Template_0_GS_0_.nii", 1);
+    MU_ASSERT("the last _0_ of the name is the level", s && !strcmp(s, "Template_0_GS_1_.nii"));
+    free(s);
+    MU_ASSERT("a folder with _0_ does not make a series",
+              CAT_SegmentIOTemplateName("run_0_a/Template.nii", 1) == NULL);
+    MU_ASSERT("a level has one digit", CAT_SegmentIOTemplateName("Template_0_GS.nii", 10) == NULL &&
+                                           CAT_SegmentIOTemplateName("Template_0_GS.nii", -1) == NULL);
+
+    s = CAT_SegmentIOSeriesName("a.nii,b.nii,c.nii,d.nii,e.nii", 3);
+    MU_ASSERT("a list names its entries", s && !strcmp(s, "d.nii"));
+    free(s);
+    MU_ASSERT("a list that is too short names nothing",
+              CAT_SegmentIOSeriesName("a.nii,b.nii", 2) == NULL);
+    MU_ASSERT("an empty entry is no name", CAT_SegmentIOSeriesName("a.nii,,c.nii", 1) == NULL);
+    s = CAT_SegmentIOSeriesName("Template_0_GS.nii", 2);
+    MU_ASSERT("a single name is a series", s && !strcmp(s, "Template_2_GS.nii"));
+    free(s);
+    /* a file whose name holds a comma is one name, not a list */
+    touch_file("test_segment_a,b_0_.nii", "x");
+    s = CAT_SegmentIOSeriesName("test_segment_a,b_0_.nii", 1);
+    MU_ASSERT("a file with a comma in its name is a single name",
+              s && !strcmp(s, "test_segment_a,b_1_.nii"));
+    free(s);
+    remove("test_segment_a,b_0_.nii");
+
+    MU_ASSERT("no CAT series beside a name without _GS_6class",
+              CAT_SegmentIOGsBeside("test_segment_0_GS.nii") == NULL);
+    MU_ASSERT("... nor beside a series whose CAT templates are not there",
+              CAT_SegmentIOGsBeside("test_segment_0_GS_6class.nii") == NULL);
+    touch_file("test_segment_0_GS.nii", "x");
+    s = CAT_SegmentIOGsBeside("test_segment_0_GS_6class.nii");
+    MU_ASSERT("the CAT series beside a six-class one", s && !strcmp(s, "test_segment_0_GS.nii"));
+    free(s);
+    remove("test_segment_0_GS.nii");
+}
+
+/** \brief A header of nx x ny x nz voxels of vox mm with an sform that starts at x0. */
+static nifti_image *
+grid_header(int nx, int ny, int nz, float vox, float x0)
+{
+    nifti_image *h = nifti_simple_init_nim();
+
+    h->nx = h->dim[1] = nx;
+    h->ny = h->dim[2] = ny;
+    h->nz = h->dim[3] = nz;
+    h->nvox = (size_t)nx * ny * nz;
+    h->dx = h->dy = h->dz = h->pixdim[1] = h->pixdim[2] = h->pixdim[3] = vox;
+    memset(&h->sto_xyz, 0, sizeof(h->sto_xyz));
+    h->sto_xyz.m[0][0] = h->sto_xyz.m[1][1] = h->sto_xyz.m[2][2] = vox;
+    h->sto_xyz.m[0][3] = x0;
+    h->sto_xyz.m[3][3] = 1.0f;
+    h->sto_ijk = nifti_mat44_inverse(h->sto_xyz);
+    h->sform_code = NIFTI_XFORM_SCANNER_ANAT;
+    return h;
+}
+
+/* Two volumes lie on one grid if their voxels do, not if they have as many. */
+static void
+test_io_grid(void)
+{
+    nifti_image *a = grid_header(10, 12, 8, 2.0f, -9.0f), *b = grid_header(10, 12, 8, 2.0f, -9.0f);
+    nifti_image *c = grid_header(10, 12, 9, 2.0f, -9.0f);
+    double vox[3];
+
+    MU_ASSERT("the same grid", CAT_SegmentIOSameGrid(a, b) == 0);
+    MU_ASSERT("other dimensions", CAT_SegmentIOSameGrid(a, c) == 1);
+    MU_ASSERT("no header is no grid", CAT_SegmentIOSameGrid(a, NULL) == 1);
+    b->sto_xyz.m[0][3] = -9.0f + 0.8f;
+    MU_ASSERT("less than half a voxel apart is the same grid", CAT_SegmentIOSameGrid(a, b) == 0);
+    b->sto_xyz.m[0][3] = -9.0f + 1.2f;
+    MU_ASSERT("more than half a voxel apart is not", CAT_SegmentIOSameGrid(a, b) == 2);
+    /* the same voxels stored from right to left */
+    b->sto_xyz.m[0][0] = -2.0f;
+    b->sto_xyz.m[0][3] = 9.0f;
+    MU_ASSERT("a mirrored storage is another grid", CAT_SegmentIOSameGrid(a, b) == 2);
+    b->sform_code = b->qform_code = 0;
+    MU_ASSERT("a volume without world matrix is compared by its dimensions",
+              CAT_SegmentIOSameGrid(a, b) == 0 && CAT_SegmentIOSameGrid(b, a) == 0);
+
+    a->dx = a->pixdim[1] = -2.0f;
+    MU_ASSERT("a voxel size is a length",
+              CAT_SegmentIOVoxelSize(a, vox) == 0 && vox[0] == 2.0 && vox[1] == 2.0 && vox[2] == 2.0);
+    a->dz = a->pixdim[3] = 3.0f;
+    MU_ASSERT("a header whose matrix says another size is reported",
+              CAT_SegmentIOVoxelSize(a, vox) == 1 && vox[2] == 3.0);
+    a->sform_code = 0;
+    MU_ASSERT("... not without a matrix", CAT_SegmentIOVoxelSize(a, vox) == 0);
+
+    a->cal_min = 10.0f;
+    a->cal_max = 4095.0f;
+    a->slice_start = 2;
+    a->slice_end = 40;
+    a->slice_code = NIFTI_SLICE_SEQ_INC;
+    a->slice_duration = 0.05f;
+    CAT_SegmentIODerivedHeader(a);
+    MU_ASSERT("a derived volume has no display range and no slice timing of its source",
+              a->cal_min == 0.0f && a->cal_max == 0.0f && a->slice_start == 0 &&
+                  a->slice_end == 0 && a->slice_code == 0 && a->slice_duration == 0.0f);
+    CAT_SegmentIODerivedHeader(NULL);
+    nifti_image_free(a);
+    nifti_image_free(b);
+    nifti_image_free(c);
+}
+
+/* An output is checked before the work, and the check changes no file. */
+static void
+test_io_outputs(void)
+{
+    MU_ASSERT("an output needs a name", CAT_SegmentIOCheckOutput(NULL, 1) == 1 &&
+                                            CAT_SegmentIOCheckOutput("", 0) == 1);
+    MU_ASSERT("a volume into a missing folder cannot be written",
+              CAT_SegmentIOCheckOutput("no_such_directory/x.nii", 1) == 1);
+    MU_ASSERT("a report neither", CAT_SegmentIOCheckOutput("no_such_directory/x.json", 0) == 1);
+    MU_ASSERT("a volume needs a NIfTI name",
+              CAT_SegmentIOCheckOutput("test_segment_out.txt", 1) == 1);
+    MU_ASSERT("... and the check left no file", file_size("test_segment_out.txt") < 0);
+    MU_ASSERT("a volume here can be written",
+              CAT_SegmentIOCheckOutput("test_segment_out.nii", 1) == 0);
+    MU_ASSERT("... and the check left no file", file_size("test_segment_out.nii") < 0);
+    MU_ASSERT("a pair too", CAT_SegmentIOCheckOutput("test_segment_out.img", 1) == 0 &&
+                                file_size("test_segment_out.img") < 0 &&
+                                file_size("test_segment_out.hdr") < 0);
+    MU_ASSERT("a compressed one too", CAT_SegmentIOCheckOutput("test_segment_out.nii.gz", 1) == 0 &&
+                                          file_size("test_segment_out.nii.gz") < 0);
+    MU_ASSERT("a report here can be written",
+              CAT_SegmentIOCheckOutput("test_segment_out.json", 0) == 0);
+    MU_ASSERT("... and the check left no file", file_size("test_segment_out.json") < 0);
+    touch_file("test_segment_out.json", "abc");
+    touch_file("test_segment_out.nii", "abcd");
+    MU_ASSERT("files that exist can be written",
+              CAT_SegmentIOCheckOutput("test_segment_out.json", 0) == 0 &&
+                  CAT_SegmentIOCheckOutput("test_segment_out.nii", 1) == 0);
+    MU_ASSERT("... and are left as they are", file_size("test_segment_out.json") == 3 &&
+                                                  file_size("test_segment_out.nii") == 4);
+    remove("test_segment_out.json");
+    remove("test_segment_out.nii");
+}
+
+/* The series reader checks what the tools used to check each in its own way. */
+static void
+test_io_series(void)
+{
+    static const char *const names[5] = {"test_segment_s_0_.nii", "test_segment_s_1_.nii",
+                                         "test_segment_s_2_.nii", "test_segment_s_3_.nii",
+                                         "test_segment_s_4_.nii"};
+    const char *const one[1] = {names[0]};
+    const char *const list[1] = {"test_segment_s_0_.nii,test_segment_s_1_.nii,"
+                                 "test_segment_s_2_.nii,test_segment_s_3_.nii,"
+                                 "test_segment_s_4_.nii"};
+    const float *tpl[5];
+    nifti_image *hdr = grid_header(6, 5, 4, 2.0f, -5.0f), *first = NULL, *other;
+    int dims[3] = {6, 5, 4}, td[3], k, rc;
+    double vox[3] = {2.0, 2.0, 2.0}, tm[16], shifted[16];
+    float data[2 * 120], iy[3 * 120], *back;
+    size_t i;
+
+    for (i = 0; i < 240; i++)
+        data[i] = (float)i;
+    for (k = 0; k < 5; k++)
+    {
+        data[0] = (float)(100 + k);
+        MU_ASSERT("a template of the series is written",
+                  write_nifti_float_4d(names[k], data, DT_FLOAT32, 1.0, dims, 2, vox, hdr));
+    }
+
+    rc = CAT_SegmentIOReadSeries(one, 1, 5, 2, 0, tpl, td, tm, &first, 0, NULL);
+    MU_ASSERT("a series is read from its first name", rc == 0 && first != NULL);
+    if (!rc)
+    {
+        MU_ASSERT("... with its grid",
+                  td[0] == 6 && td[1] == 5 && td[2] == 4 && tm[0] == 2.0 && tm[3] == -5.0);
+        MU_ASSERT("... every level from its own file",
+                  tpl[0][0] == 100.0f && tpl[3][0] == 103.0f && tpl[4][239] == 239.0f);
+        for (k = 0; k < 5; k++)
+            free((void *)tpl[k]);
+        nifti_image_free(first);
+    }
+    rc = CAT_SegmentIOReadSeries(list, 1, 5, 2, 2, tpl, td, tm, NULL, 0, NULL);
+    MU_ASSERT("... from a list of names", rc == 0 && tpl[2][0] == 102.0f);
+    if (!rc)
+        for (k = 0; k < 5; k++)
+            free((void *)tpl[k]);
+    rc = CAT_SegmentIOReadSeries(names, 5, 5, 2, 2, tpl, td, tm, NULL, 0, NULL);
+    MU_ASSERT("... and from all of its names", rc == 0 && tpl[1][0] == 101.0f);
+    if (!rc)
+        for (k = 0; k < 5; k++)
+            free((void *)tpl[k]);
+
+    tpl[0] = data;
+    MU_ASSERT("templates with too few volumes are refused",
+              CAT_SegmentIOReadSeries(one, 1, 5, 6, 6, tpl, td, tm, &first, 0, NULL) == 1);
+    MU_ASSERT("... and nothing is left to free", tpl[0] == NULL && tpl[4] == NULL && first == NULL);
+    MU_ASSERT("templates with too many volumes too",
+              CAT_SegmentIOReadSeries(one, 1, 5, 1, 1, tpl, td, tm, NULL, 0, NULL) == 1);
+    MU_ASSERT("two names are neither one nor all",
+              CAT_SegmentIOReadSeries(names, 2, 5, 2, 0, tpl, td, tm, NULL, 0, NULL) == 1);
+    {
+        const char *const none[1] = {"test_segment_s.nii"};
+
+        MU_ASSERT("a name that is no series is refused",
+                  CAT_SegmentIOReadSeries(none, 1, 5, 2, 0, tpl, td, tm, NULL, 0, NULL) == 1);
+    }
+
+    /* a grid that is given: the same dimensions somewhere else are refused */
+    memcpy(shifted, tm, sizeof(shifted));
+    shifted[3] += 2.0;
+    MU_ASSERT("a series on the given grid",
+              CAT_SegmentIOReadSeries(one, 1, 5, 2, 0, tpl, td, tm, NULL, 1, NULL) == 0);
+    for (k = 0; k < 5; k++)
+        free((void *)tpl[k]);
+    MU_ASSERT("a series beside the given grid is refused",
+              CAT_SegmentIOReadSeries(one, 1, 5, 2, 0, tpl, td, shifted, NULL, 1, NULL) == 1);
+
+    /* one level on another grid */
+    other = grid_header(6, 5, 4, 2.0f, -3.0f);
+    MU_ASSERT("a shifted level is written",
+              write_nifti_float_4d(names[3], data, DT_FLOAT32, 1.0, dims, 2, vox, other));
+    MU_ASSERT("a level beside the grid of the series is refused",
+              CAT_SegmentIOReadSeries(one, 1, 5, 2, 0, tpl, td, tm, NULL, 0, NULL) == 1);
+    MU_ASSERT("... and nothing is left to free", tpl[0] == NULL && tpl[2] == NULL);
+    nifti_image_free(other);
+
+    /* the inverse deformation */
+    for (i = 0; i < 360; i++)
+        iy[i] = 1.0f + (float)i;
+    iy[7] = iy[120 + 7] = iy[240 + 7] = 0.0f; /* a voxel without a position, as it is read */
+    iy[9] = 0.0f;                             /* a position on a plane through the origin */
+    MU_ASSERT("a deformation is written",
+              write_nifti_float_4d("test_segment_iy.nii", iy, DT_FLOAT32, 1.0, dims, 3, vox, hdr));
+    back = CAT_SegmentIOReadInverseDeformation("test_segment_iy.nii", hdr, "the image");
+    MU_ASSERT("... and read", back != NULL);
+    if (back)
+    {
+        MU_ASSERT("a voxel without a position is not finite",
+                  isnan(back[7]) && isnan(back[120 + 7]) && isnan(back[240 + 7]));
+        MU_ASSERT("every other one is kept",
+                  back[9] == 0.0f && back[120 + 9] == iy[120 + 9] && back[359] == iy[359]);
+        free(back);
+    }
+    other = grid_header(6, 5, 4, 2.0f, 20.0f);
+    MU_ASSERT("a deformation of another grid is refused",
+              CAT_SegmentIOReadInverseDeformation("test_segment_iy.nii", other, NULL) == NULL);
+    nifti_image_free(other);
+    MU_ASSERT("a file with two volumes is no deformation",
+              CAT_SegmentIOReadInverseDeformation(names[0], hdr, NULL) == NULL);
+    MU_ASSERT("a missing file neither",
+              CAT_SegmentIOReadInverseDeformation("test_segment_none.nii", hdr, NULL) == NULL);
+
+    for (k = 0; k < 5; k++)
+        remove(names[k]);
+    remove("test_segment_iy.nii");
+    nifti_image_free(hdr);
 }
 
 int
@@ -977,6 +1345,10 @@ main(void)
     MU_RUN_TEST(test_chain_without_atlas);
     MU_RUN_TEST(test_chain_mask);
     MU_RUN_TEST(test_io_writers);
+    MU_RUN_TEST(test_io_names);
+    MU_RUN_TEST(test_io_grid);
+    MU_RUN_TEST(test_io_outputs);
+    MU_RUN_TEST(test_io_series);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
 }
