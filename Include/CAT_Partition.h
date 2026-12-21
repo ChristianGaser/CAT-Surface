@@ -37,7 +37,9 @@ extern "C"
     /* Bits of the parts map CAT_Partition() returns. */
 #define CAT_PART_OUT_LEFT 1       /**< left side */
 #define CAT_PART_OUT_RIGHT 2      /**< right side */
-#define CAT_PART_OUT_FILL 4       /**< set to white matter in both hemisphere maps */
+#define CAT_PART_OUT_FILL 4       /**< white matter fill: 3 in the map of its side (in both maps
+                                       if it is on neither side); never set together with
+                                       CAT_PART_OUT_EXCLUDE */
 #define CAT_PART_OUT_VENTRICLE 8  /**< of those, reached by the ventricle fill */
 #define CAT_PART_OUT_EXCLUDE 16   /**< removed from both: cerebellum, brainstem, outside the atlas */
 #define CAT_PART_OUT_GUARD 32     /**< grey matter no fill may enter */
@@ -47,13 +49,31 @@ extern "C"
     an island of it does not count for the box of CAT_PartitionResample(). */
 #define CAT_PART_CROP_ISLAND 0.001
 
+/** Largest output of CAT_PartitionResample() along one axis: what a NIfTI-1
+    header can hold. */
+#define CAT_PART_RESAMPLE_MAX_DIM 32767
+
+/** Largest output of CAT_PartitionResample() in voxels, 2^28.  The box of a
+    hemisphere is 11.6 and 12.4 million voxels at 0.5 mm (IXI199), so 0.2 mm
+    (194 million) and a whole head of 256 mm at 0.5 mm (134 million) pass,
+    while 0.1 mm (1.6 thousand million) and a mistyped 0.05 mm are refused.
+    While it samples, the function holds 16 bytes per output voxel (12 of
+    them the positions), 4.3 GB at the limit. */
+#define CAT_PART_RESAMPLE_MAX 268435456
+
     /**
      * \brief Options of CAT_Partition().  Initialise with
      *        CAT_PartitionOptionsInit().
      *
-     * All lengths are in mm and are turned into steps of one voxel by the
-     * mean voxel size, rounded, with at least one step.  The defaults are
-     * the step counts of T1Prep on its 0.5 mm grid.
+     * All lengths are in mm, finite and not negative, and are turned into
+     * steps of one voxel by the mean voxel size: rounded, with half a step
+     * going up, at least one step for any length above 0 and never more than
+     * the largest dimension of the volume.  A length of 0 is no step at
+     * all, which switches that operation off (the seeds of a fill are still
+     * filled).  At a voxel size of 1 mm five of the defaults are 1.5 or 2.5
+     * steps; the rounding takes a voxel size that differs from 1 by the
+     * rounding of a float32 header for 1.  The defaults are the step counts
+     * of T1Prep on its 0.5 mm grid.
      */
     typedef struct
     {
@@ -87,9 +107,14 @@ extern "C"
      */
     typedef struct
     {
-        double fill_ml;      /**< volume set to white matter that was not (label < 2.5) */
+        double fill_ml;      /**< volume set to white matter that was not (label < 2.5):
+                                  the voxels of the fill, of either kind, that are not
+                                  removed; those outside the final mask count too */
         double fill_gm_ml;   /**< of that, grey matter (1.5 <= label < 2.5) */
-        double ventricle_ml; /**< volume the ventricle fill reached */
+        double ventricle_ml; /**< volume the ventricle fill reached (label < 2.5),
+                                  including what is then removed (it can reach into
+                                  the margin of the third ventricle); only the rest is
+                                  part of fill_ml and marked CAT_PART_OUT_VENTRICLE */
         double guard_ml;     /**< grey matter the guard protects */
         double exclude_ml;   /**< tissue (label >= 1.5) removed from both hemispheres */
         double island_ml;    /**< tissue removed because it lies outside the final mask */
@@ -179,8 +204,15 @@ extern "C"
      * neither a seed nor crossed by a fill.
      *
      * Given the same label map and atlases on a 0.5 mm grid the result is
-     * that of T1Prep bit for bit.  On another grid the steps are scaled by
-     * the voxel size, which T1Prep does for the ventricle fill only.
+     * that of T1Prep bit for bit, with one exception.  T1Prep's closings
+     * take what lies outside the volume for background in their erosion as
+     * well and so delete what lies within their radius of the border of the
+     * volume; a voxel there was on neither side and stayed in both maps.
+     * Here the closings are exact (the volume is continued by background),
+     * so the result differs from T1Prep's where a side of the atlas or the
+     * tissue comes within a closing radius of the border: a field of view
+     * that cuts the brain.  On another grid the steps are scaled by the
+     * voxel size, which T1Prep does for the ventricle fill only.
      *
      * \param label     (in)  label map, x fastest: 0 background, 1 CSF, 2 GM,
      *                        3 WM; values above 3 (lesions) count as 3, values
@@ -188,15 +220,26 @@ extern "C"
      * \param roles     (in)  CAT_PART_* per voxel, from
      *                        CAT_PartitionRolesAseg() and, for the guard,
      *                        CAT_PartitionRolesNmm()
-     * \param dims      (in)  {nx, ny, nz}
-     * \param voxelsize (in)  voxel size in mm
+     * \param dims      (in)  {nx, ny, nz}; at most INT_MAX voxels in all
+     * \param voxelsize (in)  voxel size in mm, finite and above 0
      * \param opt       (in)  options; NULL: the defaults
      * \param lh        (out) left hemisphere map, values 1 to 3; NULL to skip
      * \param rh        (out) right hemisphere map; NULL to skip
      * \param parts     (out) CAT_PART_OUT_* per voxel; NULL to skip
      * \param res       (out) volumes and Euler numbers; NULL to skip
-     * \return 0 on success, 1 for invalid arguments, 2 if the atlas names no
-     *         hemisphere or nothing is left of the hemispheres
+     * \return 0 on success; 1 for invalid arguments (a NULL input, a dimension
+     *         below 1, more than INT_MAX voxels, a voxel size that is not
+     *         finite and above 0, a length of the options that is not finite
+     *         or is negative); 2 if there is no hemisphere to return: the
+     *         roles name no left or no right side, a side holds no tissue
+     *         (label >= 1.5) that is not removed or less of it than the atlas
+     *         has solid structures to fill there (CAT_PART_FILL without
+     *         CAT_PART_VENTRICLE; its map would be the atlas, not the brain),
+     *         or the mask keeps less than half of the tissue of a side (it is
+     *         the largest connected part of both hemispheres, so they are not
+     *         joined and the map of one would be a few stray voxels).  Both
+     *         maps are then 1 (CSF) everywhere, parts and res 0.  With a
+     *         return of 1 nothing is written.
      */
     int CAT_Partition(const float *label, const unsigned short *roles, const int dims[3],
                       const double voxelsize[3], const CAT_PartitionOptions *opt, float *lh,
@@ -210,29 +253,49 @@ extern "C"
      * voxels of vox mm whose outer edges coincide with those of the source
      * volume, so the maps of both hemispheres lie on one lattice; the output
      * is the part of it that holds the voxels above 1 (everything that is
-     * not CSF) and border mm around them.  26-connected islands of such
-     * voxels smaller than CAT_PART_CROP_ISLAND of all of them do not count
-     * for the box: the map of the side that is "not left" collects stray
-     * voxels of the other side, which no surface is made from.  They are
-     * not removed; those inside the box stay.
+     * not CSF) and border mm around them.  The border is counted from the
+     * centres of the outer ones: a voxel reaches half its size further, so
+     * a border below half a source voxel can cut it.  26-connected islands
+     * of such voxels smaller than CAT_PART_CROP_ISLAND of all of them do not
+     * count for the box: the map of the side that is "not left" collects
+     * stray voxels of the other side, which no surface is made from.  They
+     * are not removed; those inside the box stay.
      *
      * Interpolation is a quadratic B-spline (bspline_sample() with its
      * prefilter), limited to the range of the source, as T1Prep resamples
      * its hemisphere maps: a spline overshoots at the edge of a label, and a
-     * trilinear kernel shifts the GM/WM boundary more.
+     * trilinear kernel shifts the GM/WM boundary more.  bspline_sample()
+     * takes what lies outside the volume for 0, which damps every position
+     * within half a voxel of the outer voxel centres and beyond; the limit
+     * to the range of the source hides that where the border of the volume
+     * is CSF.  Where the box reaches a face of the volume whose outer layer
+     * holds content, the map is sampled from a copy continued by one voxel
+     * on every side (the value of the voxel beside it), and positions beyond
+     * the outer voxel centres are moved onto them, so tissue that touches
+     * the field of view keeps its value.  Without content on such a face the
+     * result is bit for bit what it is without this.
      *
-     * \param map       (in)  hemisphere map, x fastest
-     * \param dims      (in)  {nx, ny, nz}, each at least 2
-     * \param voxelsize (in)  voxel size in mm
-     * \param vox       (in)  voxel size of the output in mm (> 0)
-     * \param border    (in)  margin around the content in mm (>= 0)
+     * The size of the output is limited (CAT_PART_RESAMPLE_MAX_DIM,
+     * CAT_PART_RESAMPLE_MAX) and tested before anything is allocated for it.
+     *
+     * \param map       (in)  hemisphere map, x fastest; every voxel finite
+     * \param dims      (in)  {nx, ny, nz}, each at least 2, at most INT_MAX
+     *                        voxels in all
+     * \param voxelsize (in)  voxel size in mm (finite, > 0)
+     * \param vox       (in)  voxel size of the output in mm (finite, > 0)
+     * \param border    (in)  margin around the content in mm (finite, >= 0)
      * \param out       (out) the resampled map, allocated here; free() it
      * \param odims     (out) its dimensions
      * \param start     (out) position of its first voxel in voxels of the
      *                        source, counted from 0
      * \param step      (out) size of its voxels in voxels of the source
-     * \return 0 on success, 1 for invalid arguments, 2 if the map has no
-     *         content, 3 if memory ran out
+     * \return 0 on success; 1 for invalid arguments, a map with a voxel that
+     *         is not finite, or an output of more than
+     *         CAT_PART_RESAMPLE_MAX_DIM voxels along an axis or
+     *         CAT_PART_RESAMPLE_MAX voxels in all; 2 if the map has no
+     *         content; 3 if memory ran out (bspline_sample() and
+     *         keep_largest_cluster() end the process if theirs does).  The
+     *         outputs are written for a return of 0 only.
      */
     int CAT_PartitionResample(const float *map, const int dims[3], const double voxelsize[3],
                               double vox, double border, float **out, int odims[3],

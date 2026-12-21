@@ -14,6 +14,7 @@
  * roles, so the steps do not depend on how an atlas numbers its labels.
  */
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,16 +28,150 @@
 #define PART_WM_LOW 2.5f  /* ... up to this one, white matter from it */
 #define PART_LABEL_MAX 3.0f
 
-/* number of one-voxel steps of a length */
+/* A length that is half a step short of the next count is rounded up, also
+   when the voxel size carries the rounding of a float32 header: at 1 mm five
+   of the defaults are 1.5 or 2.5 steps, and a voxel size of 1.00000012 gave
+   one step less than 1.0 did.  In steps; 1e-4 covers a voxel size that is off
+   by 4e-5 of itself at 2.5 steps. */
+#define PART_STEP_TOL 1e-4
+
+/* Tolerance, as a share of the size, for the number of target voxels that
+   cover the source volume: 150 slices of 1.2f mm are 360.0000143 voxels of
+   0.5 mm and not 361. */
+#define PART_LATTICE_TOL 1e-6
+
+/* a length of the options: finite and not negative */
 static int
-part_steps(double mm, double vx)
+part_length_ok(double mm)
 {
-    int s;
+    return isfinite(mm) && mm >= 0.0;
+}
+
+/* Number of one-voxel steps of a length: mm / vx, rounded with half a step
+   going up; at least one step for any length above 0, none for 0, and never
+   more than nmax (the largest dimension: more steps change nothing). */
+static int
+part_steps(double mm, double vx, int nmax)
+{
+    double s;
 
     if (!(mm > 0.0))
         return 0;
-    s = (int)floor(mm / vx + 0.5);
-    return (s < 1) ? 1 : s;
+    s = floor(mm / vx + 0.5 + PART_STEP_TOL);
+    if (!(s >= 1.0))
+        return 1;
+    if (s > (double)nmax)
+        return nmax;
+    return (int)s;
+}
+
+/*
+ * Closing with a (2n+1)^3 cube as on an unbounded lattice.  morph_box() takes
+ * what lies outside the volume for background, also for the erosion that ends
+ * a closing, so its closing deletes every voxel within n of the border.  Here
+ * the volume is continued by n voxels of background where the mask comes that
+ * close to a face, which is all an exact closing needs: it never leaves the
+ * bounding box of the mask.  A mask that stays more than n voxels away from
+ * every face goes through morph_box() as it is, with the same result.
+ * src may be dst.
+ */
+static void
+part_close(const unsigned char *src, unsigned char *dst, const int d[3], int n)
+{
+    int lo[3], hi[3], off[3], pd[3], dd[3], x, y, z, a, pad = 0;
+    unsigned char *buf;
+    size_t i = 0;
+
+    for (a = 0; a < 3; a++)
+    {
+        dd[a] = d[a];
+        lo[a] = d[a];
+        hi[a] = -1;
+    }
+    if (n > 0)
+    {
+        for (z = 0; z < d[2]; z++)
+        {
+            for (y = 0; y < d[1]; y++)
+            {
+                for (x = 0; x < d[0]; x++, i++)
+                {
+                    if (src[i])
+                    {
+                        if (x < lo[0])
+                            lo[0] = x;
+                        if (x > hi[0])
+                            hi[0] = x;
+                        if (y < lo[1])
+                            lo[1] = y;
+                        if (y > hi[1])
+                            hi[1] = y;
+                        if (z < lo[2])
+                            lo[2] = z;
+                        if (z > hi[2])
+                            hi[2] = z;
+                    }
+                }
+            }
+        }
+    }
+    for (a = 0; a < 3; a++)
+    {
+        int above = 0;
+
+        off[a] = 0;
+        if (hi[a] >= 0)
+        {
+            if (lo[a] < n)
+                off[a] = n - lo[a];
+            if (hi[a] > d[a] - 1 - n)
+                above = hi[a] + n - (d[a] - 1);
+        }
+        pd[a] = d[a] + off[a] + above;
+        pad = pad || off[a] > 0 || above > 0;
+    }
+    if (!pad)
+    {
+        morph_box(src, dst, dd, n, MORPH_BOX_CLOSE);
+        return;
+    }
+
+    buf = SAFE_CALLOC(unsigned char, (size_t)pd[0] * pd[1] * pd[2]);
+    for (z = 0; z < d[2]; z++)
+    {
+        for (y = 0; y < d[1]; y++)
+            memcpy(buf + ((size_t)(z + off[2]) * pd[1] + (y + off[1])) * pd[0] + off[0],
+                   src + ((size_t)z * d[1] + y) * d[0], (size_t)d[0]);
+    }
+    morph_box(buf, buf, pd, n, MORPH_BOX_CLOSE);
+    for (z = 0; z < d[2]; z++)
+    {
+        for (y = 0; y < d[1]; y++)
+            memcpy(dst + ((size_t)z * d[1] + y) * d[0],
+                   buf + ((size_t)(z + off[2]) * pd[1] + (y + off[1])) * pd[0] + off[0],
+                   (size_t)d[0]);
+    }
+    free(buf);
+}
+
+/* The outputs of a run that found no hemisphere: CSF everywhere, no part,
+   no volume. */
+static void
+part_none(size_t n, float *lh, float *rh, unsigned char *parts, CAT_PartitionResult *res)
+{
+    size_t i;
+
+    for (i = 0; i < n; i++)
+    {
+        if (lh)
+            lh[i] = 1.0f;
+        if (rh)
+            rh[i] = 1.0f;
+    }
+    if (parts)
+        memset(parts, 0, n);
+    if (res)
+        memset(res, 0, sizeof(*res));
 }
 
 /* 6-connected erosion; outside the volume is background */
@@ -124,7 +259,7 @@ part_euler(const float *vol, const int d[3], float thresh)
 }
 
 /**
- * \brief Set the options of CAT_Partition() to their defaults.
+ * \brief Set the default options of CAT_Partition().
  *
  * The lengths are the step counts of get_partition of T1Prep times its
  * voxel size of 0.5 mm.
@@ -285,18 +420,35 @@ void CAT_PartitionAtlasToImage(const unsigned short *atlas, const int adims[3],
  * grown from the lateral ventricles through the subject's tissue that is not
  * white matter; (6) the two maps; (7) their common mask.
  *
+ * The closings are exact: the volume is continued by background, where
+ * T1Prep's (and morph_box()'s) delete what lies within their radius of the
+ * border of the volume.  A voxel there used to be on neither side and so
+ * stayed in both maps.  The result is T1Prep's unless a side of the atlas or
+ * the tissue comes that close to the border.
+ *
  * \param label     (in)  label map, x fastest: 0 background, 1 CSF, 2 GM,
- *                        3 WM
+ *                        3 WM; values above 3 count as 3, values that are not
+ *                        finite as 0
  * \param roles     (in)  CAT_PART_* per voxel
- * \param dims      (in)  {nx, ny, nz}
- * \param voxelsize (in)  voxel size in mm
+ * \param dims      (in)  {nx, ny, nz}; at most INT_MAX voxels in all
+ * \param voxelsize (in)  voxel size in mm, finite and above 0
  * \param options   (in)  options; NULL: the defaults
  * \param lh        (out) left hemisphere map, values 1 to 3; NULL to skip
  * \param rh        (out) right hemisphere map; NULL to skip
  * \param parts     (out) CAT_PART_OUT_* per voxel; NULL to skip
  * \param res       (out) volumes and Euler numbers; NULL to skip
- * \return 0 on success, 1 for invalid arguments, 2 if the atlas names no
- *         hemisphere or nothing is left of the hemispheres
+ * \return 0 on success; 1 for invalid arguments (a NULL input, a dimension
+ *         below 1, more than INT_MAX voxels, a voxel size that is not finite
+ *         and above 0, a length of the options that is not finite or is
+ *         negative); 2 if there is no hemisphere to return: the roles name no
+ *         left or no right side, a side holds no tissue (label >= 1.5) that
+ *         is not removed or less of it than the atlas has solid structures to
+ *         fill there (CAT_PART_FILL without CAT_PART_VENTRICLE; its map would
+ *         be the atlas, not the brain), or the mask keeps less than half of
+ *         the tissue of a side (it is the largest connected part of both
+ *         hemispheres, so they are not joined and the map of one would be a
+ *         few stray voxels).  Both maps are then 1 (CSF) everywhere, parts
+ *         and res 0.  With a return of 1 nothing is written.
  */
 int CAT_Partition(const float *label, const unsigned short *roles, const int dims[3],
                   const double voxelsize[3], const CAT_PartitionOptions *options, float *lh,
@@ -306,18 +458,31 @@ int CAT_Partition(const float *label, const unsigned short *roles, const int dim
     CAT_PartitionResult r;
     unsigned char *G, *A, *B, *T, *U, *E, *Q, *W, *V;
     float *L, *R;
-    size_t n, i, nleft = 0, nright = 0, nmask = 0;
+    size_t n, i, nleft = 0, nright = 0, nmask = 0, tissue[2] = {0, 0}, seeds[2] = {0, 0};
+    size_t kept[2] = {0, 0};
     double vx, voxml;
     int d[3], n_atlas, n_cortex, n_open, n_dil, n_close, n_excl, n_bs, n_fill, n_vent, n_keep;
-    int n_mclose, n_mopen, n_mdil;
+    int n_mclose, n_mopen, n_mdil, nmax, rc = 0;
 
     if (!label || !roles || !dims || !voxelsize || dims[0] < 1 || dims[1] < 1 || dims[2] < 1 ||
+        !isfinite(voxelsize[0]) || !isfinite(voxelsize[1]) || !isfinite(voxelsize[2]) ||
         !(voxelsize[0] > 0.0) || !(voxelsize[1] > 0.0) || !(voxelsize[2] > 0.0))
+        return 1;
+    /* the cluster labelling and the geodesic dilation index with int */
+    if ((double)dims[0] * (double)dims[1] * (double)dims[2] > (double)INT_MAX)
         return 1;
     if (options)
         opt = *options;
     else
         CAT_PartitionOptionsInit(&opt);
+    if (!part_length_ok(opt.atlas_margin) || !part_length_ok(opt.cortex_margin) ||
+        !part_length_ok(opt.side_open) || !part_length_ok(opt.side_dilate) ||
+        !part_length_ok(opt.side_close) || !part_length_ok(opt.exclude_margin) ||
+        !part_length_ok(opt.brainstem_reach) || !part_length_ok(opt.fill_reach) ||
+        !part_length_ok(opt.ventricle_reach) || !part_length_ok(opt.keepout_margin) ||
+        !part_length_ok(opt.mask_close) || !part_length_ok(opt.mask_open) ||
+        !part_length_ok(opt.mask_dilate))
+        return 1;
 
     d[0] = dims[0];
     d[1] = dims[1];
@@ -327,19 +492,33 @@ int CAT_Partition(const float *label, const unsigned short *roles, const int dim
     voxml = voxelsize[0] * voxelsize[1] * voxelsize[2] / 1000.0;
     memset(&r, 0, sizeof(r));
 
-    n_atlas = part_steps(opt.atlas_margin, vx);
-    n_cortex = part_steps(opt.cortex_margin, vx);
-    n_open = part_steps(opt.side_open, vx);
-    n_dil = part_steps(opt.side_dilate, vx);
-    n_close = part_steps(opt.side_close, vx);
-    n_excl = part_steps(opt.exclude_margin, vx);
-    n_bs = part_steps(opt.brainstem_reach, vx);
-    n_fill = part_steps(opt.fill_reach, vx);
-    n_vent = part_steps(opt.ventricle_reach, vx);
-    n_keep = part_steps(opt.keepout_margin, vx);
-    n_mclose = part_steps(opt.mask_close, vx);
-    n_mopen = part_steps(opt.mask_open, vx);
-    n_mdil = part_steps(opt.mask_dilate, vx);
+    nmax = d[0];
+    if (d[1] > nmax)
+        nmax = d[1];
+    if (d[2] > nmax)
+        nmax = d[2];
+    n_atlas = part_steps(opt.atlas_margin, vx, nmax);
+    n_cortex = part_steps(opt.cortex_margin, vx, nmax);
+    n_open = part_steps(opt.side_open, vx, nmax);
+    n_dil = part_steps(opt.side_dilate, vx, nmax);
+    n_close = part_steps(opt.side_close, vx, nmax);
+    n_excl = part_steps(opt.exclude_margin, vx, nmax);
+    n_bs = part_steps(opt.brainstem_reach, vx, nmax);
+    n_fill = part_steps(opt.fill_reach, vx, nmax);
+    n_vent = part_steps(opt.ventricle_reach, vx, nmax);
+    n_keep = part_steps(opt.keepout_margin, vx, nmax);
+    n_mclose = part_steps(opt.mask_close, vx, nmax);
+    n_mopen = part_steps(opt.mask_open, vx, nmax);
+    n_mdil = part_steps(opt.mask_dilate, vx, nmax);
+    if (opt.verbose)
+    {
+        printf("Partition: steps of %.3g mm: sides %d/%d/%d, cortex %d, fill %d, ventricle %d, "
+               "brainstem %d\n",
+               vx, n_open, n_dil, n_close, n_cortex, n_fill, n_vent, n_bs);
+        printf("Partition: further steps: atlas margin %d, exclude %d, keep-out %d, mask "
+               "%d/%d/%d\n",
+               n_atlas, n_excl, n_keep, n_mclose, n_mopen, n_mdil);
+    }
 
     for (i = 0; i < n; i++)
     {
@@ -347,7 +526,10 @@ int CAT_Partition(const float *label, const unsigned short *roles, const int dim
         nright += (roles[i] & CAT_PART_RIGHT) != 0;
     }
     if (nleft < 1 || nright < 1)
+    {
+        part_none(n, lh, rh, parts, res);
         return 2;
+    }
 
     G = SAFE_MALLOC(unsigned char, n);
     A = SAFE_MALLOC(unsigned char, n);
@@ -387,7 +569,7 @@ int CAT_Partition(const float *label, const unsigned short *roles, const int dim
         B[i] = (roles[i] & CAT_PART_RIGHT) != 0;
     }
     morph_box(A, A, d, n_open, MORPH_BOX_OPEN);
-    morph_box(A, A, d, n_open, MORPH_BOX_CLOSE);
+    part_close(A, A, d, n_open);
     morph_box(A, T, d, n_dil, MORPH_BOX_DILATE);
     morph_box(B, U, d, n_dil, MORPH_BOX_DILATE);
     for (i = 0; i < n; i++)
@@ -397,10 +579,10 @@ int CAT_Partition(const float *label, const unsigned short *roles, const int dim
         T[i] = l;
         U[i] = rr;
     }
-    morph_box(T, A, d, n_close, MORPH_BOX_CLOSE);
+    part_close(T, A, d, n_close);
     for (i = 0; i < n; i++)
         A[i] = A[i] && !U[i];
-    morph_box(U, B, d, n_close, MORPH_BOX_CLOSE);
+    part_close(U, B, d, n_close);
     for (i = 0; i < n; i++)
         B[i] = B[i] && !A[i];
 
@@ -421,6 +603,34 @@ int CAT_Partition(const float *label, const unsigned short *roles, const int dim
     morph_box(T, T, d, n_atlas, MORPH_BOX_DILATE);
     for (i = 0; i < n; i++)
         E[i] = E[i] || !T[i];
+
+    /* Tissue of each side that is not removed, and the solid structures the
+       atlas fills there (deep nuclei and ventral diencephalon, not the
+       lateral ventricles, which are large where the brain is small: a
+       hydrocephalus must pass).  The fill is made by the roles, without the
+       label map: a side without tissue, or with less of it than the atlas has
+       nuclei to fill, would come back as the deep nuclei of the atlas, the
+       "white matter" of a brain that is not there. */
+    for (i = 0; i < n; i++)
+    {
+        if (!E[i] && (A[i] || B[i]))
+        {
+            const int s = A[i] ? 0 : 1;
+
+            tissue[s] += L[i] >= PART_GM_LOW;
+            seeds[s] += (roles[i] & CAT_PART_FILL) && !(roles[i] & CAT_PART_VENTRICLE);
+        }
+    }
+    if (opt.verbose)
+        printf("Partition: tissue lh %.1f ml, rh %.1f ml; solid fill structures of the atlas "
+               "%.1f ml, %.1f ml\n",
+               tissue[0] * voxml, tissue[1] * voxml, seeds[0] * voxml, seeds[1] * voxml);
+    if (tissue[0] < 1 || tissue[1] < 1 || tissue[0] < seeds[0] || tissue[1] < seeds[1])
+    {
+        part_none(n, lh, rh, parts, res);
+        rc = 2;
+        goto done;
+    }
 
     /* 3. the guard: thick grey matter in cortical parcels and all grey matter
        of hippocampus and amygdala */
@@ -467,6 +677,9 @@ int CAT_Partition(const float *label, const unsigned short *roles, const int dim
         const float p = L[i];
         float v = (p < 1.0f) ? 1.0f : p;
 
+        /* tissue that is not removed, for the count of what the mask keeps
+           (the cortex margin in G is no longer needed) */
+        G[i] = (!E[i] && p >= PART_GM_LOW);
         if (!E[i])
         {
             if (W[i] && p < PART_WM_LOW)
@@ -488,7 +701,7 @@ int CAT_Partition(const float *label, const unsigned short *roles, const int dim
     /* 7. the common mask: closed, opened, its largest component, dilated */
     for (i = 0; i < n; i++)
         T[i] = (L[i] > 1.0f || R[i] > 1.0f);
-    morph_box(T, T, d, n_mclose, MORPH_BOX_CLOSE);
+    part_close(T, T, d, n_mclose);
     morph_box(T, T, d, n_mopen, MORPH_BOX_OPEN);
     keep_largest_cluster(T, 0.5, d, DT_UINT8, 0, 0, 6);
     morph_box(T, T, d, n_mdil, MORPH_BOX_DILATE);
@@ -501,7 +714,11 @@ int CAT_Partition(const float *label, const unsigned short *roles, const int dim
             R[i] = 1.0f;
         }
         else
+        {
             nmask++;
+            if (G[i] && (A[i] || B[i]))
+                kept[A[i] ? 0 : 1]++;
+        }
         r.wm_ml[0] += (L[i] >= PART_WM_LOW);
         r.wm_ml[1] += (R[i] >= PART_WM_LOW);
         r.gm_ml[0] += (L[i] >= PART_GM_LOW && L[i] < PART_WM_LOW);
@@ -513,8 +730,8 @@ int CAT_Partition(const float *label, const unsigned short *roles, const int dim
         for (i = 0; i < n; i++)
             parts[i] = (unsigned char)((A[i] ? CAT_PART_OUT_LEFT : 0) |
                                        (B[i] ? CAT_PART_OUT_RIGHT : 0) |
-                                       (W[i] ? CAT_PART_OUT_FILL : 0) |
-                                       (V[i] ? CAT_PART_OUT_VENTRICLE : 0) |
+                                       ((W[i] && !E[i]) ? CAT_PART_OUT_FILL : 0) |
+                                       ((V[i] && !E[i]) ? CAT_PART_OUT_VENTRICLE : 0) |
                                        (E[i] ? CAT_PART_OUT_EXCLUDE : 0) |
                                        (Q[i] ? CAT_PART_OUT_GUARD : 0) |
                                        (T[i] ? CAT_PART_OUT_MASK : 0));
@@ -535,21 +752,29 @@ int CAT_Partition(const float *label, const unsigned short *roles, const int dim
 
     if (opt.verbose)
     {
-        printf("Partition: steps of %.3g mm: sides %d/%d/%d, cortex %d, fill %d, ventricle %d, "
-               "brainstem %d\n",
-               vx, n_open, n_dil, n_close, n_cortex, n_fill, n_vent, n_bs);
         printf("Partition: filled %.1f ml (%.1f ml of it grey matter), ventricle fill %.1f ml, "
                "guard %.1f ml\n",
                r.fill_ml, r.fill_gm_ml, r.ventricle_ml, r.guard_ml);
         printf("Partition: removed %.1f ml of tissue, %.1f ml outside the mask\n", r.exclude_ml,
                r.island_ml);
+        printf("Partition: the mask keeps %.2f%% (lh) and %.2f%% (rh) of the tissue of a side\n",
+               100.0 * (double)kept[0] / (double)tissue[0],
+               100.0 * (double)kept[1] / (double)tissue[1]);
         printf("Partition: lh GM %.1f ml, WM %.1f ml, Euler %ld; rh GM %.1f ml, WM %.1f ml, "
                "Euler %ld\n",
                r.gm_ml[0], r.wm_ml[0], r.euler[0], r.gm_ml[1], r.wm_ml[1], r.euler[1]);
     }
     if (res)
         *res = r;
+    /* The mask is one connected part.  If the hemispheres are not joined it
+       holds one of them, and the map of the other is a few stray voxels. */
+    if (nmask < 1 || 2 * kept[0] < tissue[0] || 2 * kept[1] < tissue[1])
+    {
+        part_none(n, lh, rh, parts, res);
+        rc = 2;
+    }
 
+done:
     free(G);
     free(A);
     free(B);
@@ -563,7 +788,7 @@ int CAT_Partition(const float *label, const unsigned short *roles, const int dim
         free(L);
     if (!rh)
         free(R);
-    return (nmask < 1) ? 2 : 0;
+    return rc;
 }
 
 /*
@@ -571,10 +796,12 @@ int CAT_Partition(const float *label, const unsigned short *roles, const int dim
  * voxels above 1) to its 26-connected parts of at least CAT_PART_CROP_ISLAND
  * of that content.  The side that is "not left" collects stray voxels of the
  * other one -- 12 to 40 islands and 0.03 to 0.12 ml per map on real brains --
- * which lie outside the surface but widened the box by up to 23%.  A
- * hemisphere in two parts keeps both.  The parts are labelled inside the box
- * of the content, a fifth of a head volume.  Without memory for that, or
- * if no part is large enough, the box stays as it is.
+ * which lie outside the surface but widened the box of the right hemisphere
+ * by 19% and 8% on two native grids.  A hemisphere in two parts keeps both.
+ * The parts are labelled inside the box of the content, a fifth of a head
+ * volume.  If no part is large enough, or without memory for the mask of
+ * that box, the box stays as it is (keep_largest_cluster() ends the process
+ * if its own memory runs out).
  */
 static void
 box_without_islands(const float *map, const int d[3], size_t nall, int lo[3], int hi[3])
@@ -636,49 +863,110 @@ box_without_islands(const float *map, const int d[3], size_t nall, int lo[3], in
     }
 }
 
+/* 1 if the outer layer of the volume at one end of an axis holds content (a
+   voxel above 1) */
+static int
+part_face_content(const float *map, const int d[3], int axis, int high)
+{
+    const int a1 = (axis + 1) % 3, a2 = (axis + 2) % 3;
+    const size_t st[3] = {1, (size_t)d[0], (size_t)d[0] * d[1]};
+    const size_t base = high ? (size_t)(d[axis] - 1) * st[axis] : 0;
+    int u, v;
+
+    for (v = 0; v < d[a2]; v++)
+    {
+        for (u = 0; u < d[a1]; u++)
+        {
+            if (map[base + (size_t)u * st[a1] + (size_t)v * st[a2]] > 1.0f)
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/* Position p along an axis of d voxels (counted from 0) for bspline_sample():
+   -1 and 1 are the centres of the first and the last voxel.  With edge the
+   volume has one more voxel on either side and positions beyond the outer
+   voxel centres are moved onto them. */
+static float
+part_grid(double p, int d, int edge)
+{
+    if (edge)
+    {
+        if (p < 0.0)
+            p = 0.0;
+        else if (p > (double)(d - 1))
+            p = (double)(d - 1);
+        return (float)(2.0 * (p + 1.0) / (d + 1) - 1.0);
+    }
+    return (float)(2.0 * p / (d - 1) - 1.0);
+}
+
 /**
  * \brief Resample a hemisphere map onto isotropic voxels, cropped to its
  *        content.
  *
  * The target lattice has voxels of vox mm whose outer edges coincide with
  * those of the source volume; the output is the part of it around the voxels
- * above 1, with border mm to spare.  26-connected islands of such voxels
- * below CAT_PART_CROP_ISLAND of all of them do not count: they are no part
- * of the surface, and the box follows the hemisphere.
+ * above 1, with border mm to spare, counted from the centres of the outer
+ * ones.  26-connected islands of such voxels below CAT_PART_CROP_ISLAND of
+ * all of them do not count: they are no part of the surface, and the box
+ * follows the hemisphere.
  * Quadratic B-spline interpolation, limited to the range of the source.
  *
- * \param map       (in)  hemisphere map, x fastest
- * \param dims      (in)  {nx, ny, nz}, each at least 2
- * \param voxelsize (in)  voxel size in mm
- * \param vox       (in)  voxel size of the output in mm (> 0)
- * \param border    (in)  margin around the content in mm (>= 0)
+ * bspline_sample() takes what lies outside the volume for 0, which damps
+ * every position within half a voxel of the outer voxel centres and beyond
+ * (to 0.72 of the value a quarter of a voxel outside, to 0.875 on the centre
+ * itself).  Limiting the result to the range of the source hides that where
+ * the border of the volume is CSF.  Where the box reaches a face of the
+ * volume whose outer layer holds content, the map is therefore sampled from
+ * a copy with one more voxel on every side, each holding the value of the
+ * voxel beside it, and positions beyond the outer voxel centres are moved
+ * onto them.  Without content on such a face the positions and the result
+ * are what they were.
+ *
+ * \param map       (in)  hemisphere map, x fastest; every voxel finite
+ * \param dims      (in)  {nx, ny, nz}, each at least 2, at most INT_MAX
+ *                        voxels in all
+ * \param voxelsize (in)  voxel size in mm (finite, > 0)
+ * \param vox       (in)  voxel size of the output in mm (finite, > 0)
+ * \param border    (in)  margin around the content in mm (finite, >= 0)
  * \param out       (out) the resampled map, allocated here; free() it
  * \param odims     (out) its dimensions
  * \param start     (out) position of its first voxel in voxels of the source,
  *                        counted from 0
  * \param step      (out) size of its voxels in voxels of the source
- * \return 0 on success, 1 for invalid arguments, 2 if the map has no
- *         content, 3 if memory ran out
+ * \return 0 on success; 1 for invalid arguments, a map with a voxel that is
+ *         not finite, or an output of more than CAT_PART_RESAMPLE_MAX_DIM
+ *         voxels along an axis or CAT_PART_RESAMPLE_MAX voxels in all; 2 if
+ *         the map has no content; 3 if memory ran out (bspline_sample() and
+ *         keep_largest_cluster() end the process if theirs does).  The
+ *         outputs are written for a return of 0 only.
  */
 int CAT_PartitionResample(const float *map, const int dims[3], const double voxelsize[3],
                           double vox, double border, float **out, int odims[3],
                           double start[3], double step[3])
 {
-    int lo[3], hi[3], d[3], x, y, z, a;
+    int lo[3], hi[3], d[3], sd[3], od[3], x, y, z, a, edge = 0;
+    double st0[3], sp[3], total = 1.0;
     size_t np, i, nall = 0;
-    float *grid, *res, smin, smax;
+    float *grid, *res, *pad = NULL, smin, smax;
+    const float *src;
 
-    if (!map || !dims || !voxelsize || !out || !odims || !start || !step || !(vox > 0.0) ||
-        !(border >= 0.0))
+    if (!map || !dims || !voxelsize || !out || !odims || !start || !step || !isfinite(vox) ||
+        !(vox > 0.0) || !isfinite(border) || !(border >= 0.0))
         return 1;
     for (a = 0; a < 3; a++)
     {
-        if (dims[a] < 2 || !(voxelsize[a] > 0.0))
+        if (dims[a] < 2 || !isfinite(voxelsize[a]) || !(voxelsize[a] > 0.0))
             return 1;
         d[a] = dims[a];
         lo[a] = dims[a];
         hi[a] = -1;
     }
+    /* the cluster labelling of the islands indexes with int */
+    if ((double)d[0] * (double)d[1] * (double)d[2] > (double)INT_MAX)
+        return 1;
 
     /* the content and the range of the source */
     smin = smax = map[0];
@@ -691,6 +979,10 @@ int CAT_PartitionResample(const float *map, const int dims[3], const double voxe
             {
                 const float v = map[i];
 
+                /* one such voxel would spread over the volume in the
+                   prefilter of the spline */
+                if (!isfinite(v))
+                    return 1;
                 if (v < smin)
                     smin = v;
                 if (v > smax)
@@ -718,63 +1010,123 @@ int CAT_PartitionResample(const float *map, const int dims[3], const double voxe
         return 2;
     box_without_islands(map, d, nall, lo, hi);
 
-    /* the box on the target lattice: voxel j lies at origin + step * j */
-    np = 1;
+    /* The box on the target lattice: voxel j lies at origin + step * j.  It
+       is laid out in double, so that no voxel size can overflow an int, and
+       refused before anything is allocated for it. */
     for (a = 0; a < 3; a++)
     {
-        const double origin = (vox / voxelsize[a] - 1.0) / 2.0;
-        const int nfull = (int)ceil(d[a] * voxelsize[a] / vox - 1e-9);
-        int j0, j1;
+        const double s = vox / voxelsize[a];
+        const double origin = (s - 1.0) / 2.0;
+        const double full = d[a] * voxelsize[a] / vox;
+        double nfull, j0, j1;
 
-        step[a] = vox / voxelsize[a];
-        j0 = (int)floor((lo[a] - border / voxelsize[a] - origin) / step[a]);
-        j1 = (int)ceil((hi[a] + border / voxelsize[a] - origin) / step[a]);
-        if (j0 < 0)
-            j0 = 0;
-        if (j1 > nfull - 1)
-            j1 = nfull - 1;
+        if (!isfinite(s) || !(s > 0.0) || !isfinite(full))
+            return 1;
+        nfull = ceil(full - PART_LATTICE_TOL * full);
+        if (!(nfull >= 1.0))
+            nfull = 1.0;
+        j0 = floor((lo[a] - border / voxelsize[a] - origin) / s);
+        j1 = ceil((hi[a] + border / voxelsize[a] - origin) / s);
+        if (!(j0 >= 0.0))
+            j0 = 0.0;
+        if (j0 > nfull - 1.0)
+            j0 = nfull - 1.0;
+        if (!(j1 <= nfull - 1.0))
+            j1 = nfull - 1.0;
         if (j1 < j0)
             j1 = j0;
-        odims[a] = j1 - j0 + 1;
-        start[a] = origin + step[a] * j0;
-        np *= (size_t)odims[a];
+        if (j1 - j0 + 1.0 > (double)CAT_PART_RESAMPLE_MAX_DIM)
+            return 1;
+        od[a] = (int)(j1 - j0 + 1.0);
+        sp[a] = s;
+        st0[a] = origin + s * j0;
+        total *= (double)od[a];
+    }
+    if (total > (double)CAT_PART_RESAMPLE_MAX)
+        return 1;
+    np = (size_t)od[0] * od[1] * od[2];
+
+    /* content on a face of the volume that the box reaches */
+    for (a = 0; a < 3; a++)
+    {
+        const double last = st0[a] + sp[a] * (od[a] - 1);
+
+        if ((st0[a] < 0.5 && part_face_content(map, d, a, 0)) ||
+            (last > (double)d[a] - 1.5 && part_face_content(map, d, a, 1)))
+            edge = 1;
     }
 
     grid = (float *)malloc(sizeof(float) * 3 * np);
     res = (float *)malloc(sizeof(float) * np);
-    if (!grid || !res)
+    if (edge)
+        pad = (float *)malloc(sizeof(float) * (size_t)(d[0] + 2) * (size_t)(d[1] + 2) *
+                              (size_t)(d[2] + 2));
+    if (!grid || !res || (edge && !pad))
     {
         free(grid);
         free(res);
+        free(pad);
         return 3;
+    }
+    src = map;
+    for (a = 0; a < 3; a++)
+        sd[a] = d[a];
+    if (edge)
+    {
+        i = 0;
+        for (a = 0; a < 3; a++)
+            sd[a] = d[a] + 2;
+        for (z = 0; z < sd[2]; z++)
+        {
+            const int cz = (z < 1) ? 0 : ((z > d[2]) ? d[2] - 1 : z - 1);
+
+            for (y = 0; y < sd[1]; y++)
+            {
+                const int cy = (y < 1) ? 0 : ((y > d[1]) ? d[1] - 1 : y - 1);
+                const float *row = map + ((size_t)cz * d[1] + cy) * d[0];
+
+                pad[i++] = row[0];
+                memcpy(pad + i, row, sizeof(float) * (size_t)d[0]);
+                i += (size_t)d[0];
+                pad[i++] = row[d[0] - 1];
+            }
+        }
+        src = pad;
     }
     /* positions for bspline_sample(): -1 and 1 are the centres of the first
        and the last voxel */
     i = 0;
-    for (z = 0; z < odims[2]; z++)
+    for (z = 0; z < od[2]; z++)
     {
-        const float gz = (float)(2.0 * (start[2] + step[2] * z) / (d[2] - 1) - 1.0);
+        const float gz = part_grid(st0[2] + sp[2] * z, d[2], edge);
 
-        for (y = 0; y < odims[1]; y++)
+        for (y = 0; y < od[1]; y++)
         {
-            const float gy = (float)(2.0 * (start[1] + step[1] * y) / (d[1] - 1) - 1.0);
+            const float gy = part_grid(st0[1] + sp[1] * y, d[1], edge);
 
-            for (x = 0; x < odims[0]; x++, i++)
+            for (x = 0; x < od[0]; x++, i++)
             {
-                grid[3 * i] = (float)(2.0 * (start[0] + step[0] * x) / (d[0] - 1) - 1.0);
+                grid[3 * i] = part_grid(st0[0] + sp[0] * x, d[0], edge);
                 grid[3 * i + 1] = gy;
                 grid[3 * i + 2] = gz;
             }
         }
     }
-    bspline_sample(map, d, grid, np, res, 1, 1, 0, 0.0f);
+    bspline_sample(src, sd, grid, np, res, 1, 1, 0, 0.0f);
     free(grid);
+    free(pad);
     for (i = 0; i < np; i++)
     {
         if (!(res[i] >= smin))
             res[i] = smin;
         else if (res[i] > smax)
             res[i] = smax;
+    }
+    for (a = 0; a < 3; a++)
+    {
+        odims[a] = od[a];
+        start[a] = st0[a];
+        step[a] = sp[a];
     }
     *out = res;
     return 0;

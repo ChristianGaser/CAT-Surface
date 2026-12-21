@@ -57,7 +57,7 @@ static ArgvInfo argTable[] = {
     {NULL, ARGV_HELP, NULL, NULL, "Grid of -lh and -rh:"},
 
     {"-vox", ARGV_FLOAT, (char *)1, (char *)&out_vox,
-     "Write the hemisphere maps on isotropic voxels of this size in mm, cropped to the hemisphere, as the surface tools expect them (0.5). Quadratic B-spline interpolation, limited to the range 1 to 3. 0: on the grid of the label map."},
+     "Write the hemisphere maps on isotropic voxels of this size in mm, cropped to the hemisphere, as the surface tools expect them at 0.5. Quadratic B-spline interpolation, limited to the range 1 to 3. 0: on the grid of the label map."},
 
     {"-border", ARGV_FLOAT, (char *)1, (char *)&out_border,
      "With -vox: margin in mm kept around the hemisphere."},
@@ -70,7 +70,7 @@ static ArgvInfo argTable[] = {
     {NULL, ARGV_END, NULL, NULL, NULL}
 };
 
-static const char synopsis[] = "[options] -lh <lh.nii> -rh <rh.nii> <label> <atlas>";
+static const char synopsis[] = "[options] <label> <atlas>";
 
 static const char description[] = "\
 Split a label map (0 background, 1 CSF, 2 GM, 3 WM with partial volumes),\n\
@@ -109,24 +109,34 @@ read_volume(const char *file, int dims[3], int *nvol, nifti_image **hdr)
 /* An atlas as labels on the grid of the label map: read as it is, or sampled
    through the inverse deformation. */
 static unsigned short *
-read_atlas(const char *prog, const char *file, const float *iy, const int dims[3], size_t n)
+read_atlas(const char *prog, const char *file, const float *iy, const nifti_image *hdr, size_t n)
 {
     double w2v[16];
     int adims[3];
-    unsigned short *a16 = CAT_SegmentIOReadAtlas(file, adims, w2v), *out;
+    unsigned short *a16, *out;
 
+    if (!iy)
+    {
+        /* on the grid of the label map: the same lattice, not only as many
+           voxels */
+        nifti_image *ahdr = nifti_image_read(file, 0);
+        const int differ = ahdr ? CAT_SegmentIOSameGrid(hdr, ahdr) : 0;
+
+        if (ahdr)
+            nifti_image_free(ahdr);
+        if (differ)
+        {
+            fprintf(stderr, "%s: %s does not lie on the grid of the label map%s; give -iy for "
+                            "an atlas in template space.\n", prog, file,
+                    (differ == 2) ? " (same dimensions, other orientation or position)" : "");
+            exit(EXIT_FAILURE);
+        }
+    }
+    a16 = CAT_SegmentIOReadAtlas(file, adims, iy ? w2v : NULL);
     if (!a16)
         exit(EXIT_FAILURE);
     if (!iy)
-    {
-        if (adims[0] != dims[0] || adims[1] != dims[1] || adims[2] != dims[2])
-        {
-            fprintf(stderr, "%s: %s does not lie on the grid of the label map; give -iy for an "
-                            "atlas in template space.\n", prog, file);
-            exit(EXIT_FAILURE);
-        }
         return a16;
-    }
     out = (unsigned short *)malloc(sizeof(unsigned short) * n);
     if (!out)
     {
@@ -161,9 +171,16 @@ write_resampled(const char *prog, const char *file, const float *map, int dims[3
         fprintf(stderr, "%s: Nothing is left of the hemisphere for %s.\n", prog, file);
         exit(EXIT_FAILURE);
     }
+    if (rc == 3)
+    {
+        fprintf(stderr, "%s: Out of memory for %s at %g mm.\n", prog, file, out_vox);
+        exit(EXIT_FAILURE);
+    }
     if (rc)
     {
-        fprintf(stderr, "%s: Resampling to %g mm failed.\n", prog, out_vox);
+        fprintf(stderr, "%s: Resampling to %g mm failed: the voxel size is not valid, or the map "
+                        "would have more than %d voxels along an axis or %d in all.\n",
+                prog, out_vox, CAT_PART_RESAMPLE_MAX_DIM, CAT_PART_RESAMPLE_MAX);
         exit(EXIT_FAILURE);
     }
     ovox[0] = ovox[1] = ovox[2] = out_vox;
@@ -178,7 +195,7 @@ int main(int argc, char *argv[])
     float *label, *iy = NULL, *lh = NULL, *rh = NULL;
     unsigned short *roles, *atlas;
     unsigned char *parts = NULL;
-    int dims[3], d2[3], rc;
+    int dims[3], rc, k, nvol = 1;
     double vox[3];
     size_t n, i;
 
@@ -193,28 +210,27 @@ int main(int argc, char *argv[])
     if (!isfinite(out_vox) || out_vox < 0.0 || !isfinite(out_border) || out_border < 0.0)
         cat_usage_error(argv[0], &usage, "-vox and -border must be >= 0.");
 
-    label = read_volume(argv[1], dims, NULL, &hdr);
+    /* every output, before the work and not after it */
+    {
+        const char *const volumes[] = {lh_file, rh_file, parts_file};
+
+        for (k = 0; k < (int)(sizeof(volumes) / sizeof(volumes[0])); k++)
+            if (volumes[k] && CAT_SegmentIOCheckOutput(volumes[k], 1))
+                exit(EXIT_FAILURE);
+    }
+
+    label = read_volume(argv[1], dims, &nvol, &hdr);
+    if (nvol > 1)
+        fprintf(stderr, "Note: %s holds %d volumes; the first one is used.\n", argv[1], nvol);
     n = (size_t)dims[0] * dims[1] * dims[2];
-    vox[0] = fabs(hdr->dx);
-    vox[1] = fabs(hdr->dy);
-    vox[2] = fabs(hdr->dz);
+    (void)CAT_SegmentIOVoxelSize(hdr, vox);
+    CAT_SegmentIODerivedHeader(hdr); /* it is the header of the outputs from here on */
 
     if (iy_file)
     {
-        int nvol = 1;
-
-        iy = read_volume(iy_file, d2, &nvol, NULL);
-        if (d2[0] != dims[0] || d2[1] != dims[1] || d2[2] != dims[2] || nvol != 3)
-        {
-            fprintf(stderr, "%s: %s must hold three volumes on the grid of %s.\n", argv[0],
-                    iy_file, argv[1]);
+        iy = CAT_SegmentIOReadInverseDeformation(iy_file, hdr, argv[1]);
+        if (!iy)
             exit(EXIT_FAILURE);
-        }
-        /* the reader returns NaN as 0, so a voxel without a position, which
-           the file holds as NaN, reads as the origin of the template */
-        for (i = 0; i < n; i++)
-            if (iy[i] == 0.0f && iy[n + i] == 0.0f && iy[2 * n + i] == 0.0f)
-                iy[i] = iy[n + i] = iy[2 * n + i] = (float)NAN;
     }
 
     roles = (unsigned short *)calloc(n, sizeof(unsigned short));
@@ -223,12 +239,12 @@ int main(int argc, char *argv[])
         fprintf(stderr, "%s: Memory allocation error.\n", argv[0]);
         exit(EXIT_FAILURE);
     }
-    atlas = read_atlas(argv[0], argv[2], iy, dims, n);
+    atlas = read_atlas(argv[0], argv[2], iy, hdr, n);
     CAT_PartitionRolesAseg(atlas, n, roles);
     free(atlas);
     if (guard_file)
     {
-        atlas = read_atlas(argv[0], guard_file, iy, dims, n);
+        atlas = read_atlas(argv[0], guard_file, iy, hdr, n);
         CAT_PartitionRolesNmm(atlas, n, roles);
         free(atlas);
     }
@@ -247,14 +263,16 @@ int main(int argc, char *argv[])
     rc = CAT_Partition(label, roles, dims, vox, &opt, lh, rh, parts, NULL);
     if (rc == 2)
     {
-        fprintf(stderr, "%s: The atlas names no left or no right hemisphere on the grid of the "
-                        "label map (aseg numbering is required), or nothing is left of the "
-                        "hemispheres.\n", argv[0]);
+        fprintf(stderr, "%s: No two hemispheres: the atlas names no left or no right side on "
+                        "the grid of the label map (aseg numbering is required), a side holds "
+                        "no tissue or less than the atlas has deep nuclei there, or the two "
+                        "sides are not connected. -verbose prints the volumes.\n", argv[0]);
         exit(EXIT_FAILURE);
     }
     if (rc)
     {
-        fprintf(stderr, "%s: Invalid arguments.\n", argv[0]);
+        fprintf(stderr, "%s: Invalid arguments: a voxel size or a length is not finite or is "
+                        "negative, or the volume is too large.\n", argv[0]);
         exit(EXIT_FAILURE);
     }
 
