@@ -218,7 +218,6 @@ static void xaverage(unsigned char *label, float *bias, long *n1, double *bs, in
         {
             for (x = 0; x < dims[0]; x++)
             {
-                i++;
                 n1[i] = 0;
                 bs[i] = 0;
                 int l = x - a < 0 ? 0 : x - a;
@@ -232,6 +231,10 @@ static void xaverage(unsigned char *label, float *bias, long *n1, double *bs, in
                         bs[i] += (double)bias[j];
                     }
                 }
+                /* the index used to be raised before it was used: every
+                   average was stored one voxel on, the first voxel never
+                   set and one element written past the end */
+                i++;
             }
         }
     }
@@ -263,7 +266,6 @@ static void yaverage(long *n1, double *bs, long *n2, float *bias, int b, int *di
         {
             for (x = 0; x < dims[0]; x++)
             {
-                i++;
                 n2[i] = 0;
                 bias[i] = 0.0;
                 int l = y - b < 0 ? 0 : y - b;
@@ -274,6 +276,7 @@ static void yaverage(long *n1, double *bs, long *n2, float *bias, int b, int *di
                     n2[i] += n1[j];
                     bias[i] += (float)bs[j];
                 }
+                i++;
             }
         }
     }
@@ -306,7 +309,6 @@ static void zaverage(long *n2, float *bias, long *n1, double *bs, int bg, int c,
         {
             for (x = 0; x < dims[0]; x++)
             {
-                i++;
                 bs[i] = 0;
                 n1[i] = 0;
                 int l = z - c < 0 ? 0 : z - c;
@@ -317,6 +319,7 @@ static void zaverage(long *n2, float *bias, long *n1, double *bs, int bg, int c,
                     n1[i] += n2[j];
                     bs[i] += (double)bias[j];
                 }
+                i++;
             }
         }
     }
@@ -426,7 +429,7 @@ void Bmap(float *src, unsigned char *label, unsigned char *prob, double *mean,
     for (j = 0; j < n_classes; j++)
         mean[j] = s[j] > 0.0 ? ss[j] / s[j] : 0.0;
 
-    // intitialize standard deviations
+    // initialize standard deviations
     for (j = 0; j < n_classes; j++)
         ss[j] = 0.0;
     for (i = 0; i < vol; i++)

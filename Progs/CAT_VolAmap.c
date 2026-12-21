@@ -48,11 +48,11 @@ static ArgvInfo argTable[] = {
          "File containing segmentation labels for initialization."},
          
     {"-iters", ARGV_INT, (char *) 1, (char *) &iters_amap,
-         "Specifies the number of iterations for the Amap approach to terminate."},
+         "Upper limit of the iterations of the Amap approach (at least 1)."},
          
     {"-sub", ARGV_INT, (char *) 1, (char *) &subsample,
-         "Defines the subsampling factor for Amap approach, which will be scaled\n\
-         internally by voxel size."},
+         "Spacing in mm of the lattice on which the local means and variances of\n\
+         the tissues are estimated."},
          
     {"-iters-icm", ARGV_INT, (char *) 1, (char *) &iters_ICM,
          "Sets the number of iterations for the Iterative Conditional Mode (ICM)\n\
@@ -85,8 +85,9 @@ static ArgvInfo argTable[] = {
          "Option to use Partial Volume Estimation with 5 classes (1) or not (0)."},
          
     {"-cleanup", ARGV_INT, (char *) 1, (char *) &cleanup,
-         "Option to additionally clean-up segmentations by removing remaining non-brain parts\n\
-         such as meninges with medium (1) or strong clean-up (2)."},
+         "Clean up the tissue maps (those -write-seg writes) by removing remaining\n\
+         non-brain parts such as meninges, with a medium (1) or a strong clean-up (2);\n\
+         0 for none. The label image (_seg) is not changed by it."},
          
     {"-write-seg", ARGV_INT, (char *) 3, (char *) &write_seg,
          "Option to write segmentation results as separate images. Requires three integers\n\
@@ -126,9 +127,9 @@ into CSF, grey matter and white matter, with optional partial volume\n\
 estimation.  -label supplies the initial segmentation the classifier starts\n\
 from; <in.nii> is the intensity image.\n\
 \n\
-The pipeline is: optional ORNLM denoising, optional bias/LAS correction,\n\
-the AMAP EM loop with an optional MRF prior refined by ICM, then the 5-class\n\
-partial volume estimate and a final cleanup.\n\
+The pipeline is: optional bias/LAS correction, optional ORNLM denoising,\n\
+the AMAP EM loop, the 5-class partial volume estimate, an optional MRF prior\n\
+applied by ICM, and a final cleanup of the tissue maps.\n\
 \n\
 -mrf sets the strength of the MRF prior.  The prior is isotropic, which\n\
 means it penalizes boundary area and therefore removes thin structures\n\
@@ -181,10 +182,8 @@ main(int argc, char *argv[])
         strcpy(extension, ".nii");
     }
 
-    if (iters_amap == 0) {
-        fprintf(stderr,"To estimate segmentation you need at least one iteration.\n");
-        exit(EXIT_FAILURE);
-    }
+    if (iters_amap < 1)
+        cat_usage_error(argv[0], &usage, "-iters must be at least 1");
     
     if (pve) n_classes = 5;
     else     n_classes = 3;
@@ -198,9 +197,11 @@ main(int argc, char *argv[])
     }
 
     /* read label and check for same size */
+    /* Amap() writes prob for labelled voxels only and nothing fills the bias
+       field without -bias-fwhm: both are written to files, so they start at 0 */
     unsigned char *label = (unsigned char *)malloc(sizeof(unsigned char)*src_ptr->nvox);
-    unsigned char *prob  = (unsigned char *)malloc(sizeof(unsigned char)*src_ptr->nvox*n_classes);
-    float *biasfield = (float *)malloc(sizeof(float)*src_ptr->nvox);
+    unsigned char *prob  = (unsigned char *)calloc(src_ptr->nvox*n_classes, sizeof(unsigned char));
+    float *biasfield = (float *)calloc(src_ptr->nvox, sizeof(float));
     
     if (!label || !prob || !biasfield) {
         fprintf(stderr,"Memory allocation error\n");
@@ -300,7 +301,10 @@ main(int argc, char *argv[])
     /* PVE */
     if (pve) {
         if (verbose) fprintf(stdout,"Calculate Partial Volume Estimate.\n");
-        Pve5(src, prob, label, mean, dims);
+        if (Pve5(src, prob, label, mean, dims) != 0) {
+            fprintf(stderr,"The partial volume estimate failed (volume too large).\n");
+            exit(EXIT_FAILURE);
+        }
     }
         
     if (cleanup)

@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <limits.h>
 #include "CAT_Amap.h"
 #include "CAT_Vol.h"
 #include "CAT_Math.h"
@@ -122,6 +123,19 @@ gmv_reduce_worker(void *p)
                         a.r[ind].mean = pi->s / pi->n;
                     a.r[ind].var = (pi->ss - pi->n * SQR(pi->s / pi->n)) / (pi->n - 1);
                 }
+                /* A tissue with one intensity in a block (a simulated or a
+                   clipped image) has no spread, and rounding can even leave
+                   the difference of the sums negative.  Its energy would be
+                   0/0 for its own voxels.  The floor is far below the spread
+                   of any measured tissue, so it does not act on real data. */
+                {
+                    double vmin = AMAP_MIN_REL_VAR * SQR(a.r[ind].mean);
+
+                    if (vmin < 2.0 * TINY)
+                        vmin = 2.0 * TINY;
+                    if (!(a.r[ind].var > vmin))
+                        a.r[ind].var = vmin;
+                }
             }
             else
             {
@@ -132,6 +146,53 @@ gmv_reduce_worker(void *p)
     }
 
     return NULL;
+}
+
+/**
+ * \brief Run one worker per argument block, each in a thread of its own.
+ *
+ * The workers of GetMeansVariances() write to disjoint parts of their output,
+ * so they need no lock and their result does not depend on how they are
+ * scheduled.  A thread that cannot be created must not be dropped: its part
+ * of the class statistics would stay empty and the segmentation would go on
+ * with what the other threads found.  Its worker runs in the calling thread
+ * instead, as does every worker where there are no threads (Windows) or no
+ * memory for their handles.
+ *
+ * \param worker   (in) the worker
+ * \param args     (in) n argument blocks, one per worker
+ * \param arg_size (in) size of one block in bytes
+ * \param n        (in) number of workers
+ */
+static void
+gmv_run_workers(void *(*worker)(void *), void *args, size_t arg_size, int n)
+{
+    int t;
+
+#if defined(_WIN32) || defined(_WIN64)
+    for (t = 0; t < n; ++t)
+        worker((char *)args + (size_t)t * arg_size);
+#else
+    pthread_t *threads = (pthread_t *)calloc((size_t)n, sizeof(pthread_t));
+    unsigned char *started = (unsigned char *)calloc((size_t)n, 1);
+
+    for (t = 0; t < n; ++t)
+    {
+        void *arg = (char *)args + (size_t)t * arg_size;
+
+        if (threads && started && pthread_create(&threads[t], NULL, worker, arg) == 0)
+            started[t] = 1;
+        else
+            worker(arg);
+    }
+    for (t = 0; t < n; ++t)
+    {
+        if (threads && started && started[t])
+            pthread_join(threads[t], NULL);
+    }
+    free(threads);
+    free(started);
+#endif
 }
 
 /* calculate the mean and variance for every class on a grid size SUBxSUBxSUB */
@@ -196,12 +257,11 @@ static void GetMeansVariances(float *src, unsigned char *label, int n_classes,
     /* ---------------- Stage 1: parallel accumulation ---------------- */
     {
         int Nthreads = (niz < MAX_NTHREADS) ? niz : MAX_NTHREADS;
+        gmv_accum_args_t *Args;
+
         if (Nthreads < 1)
             Nthreads = 1;
-
-#if defined(_WIN32) || defined(_WIN64)
-        /* Sequential execution on Windows (no pthread dependency) */
-        gmv_accum_args_t *Args = (gmv_accum_args_t *)malloc((size_t)Nthreads * sizeof(gmv_accum_args_t));
+        Args = (gmv_accum_args_t *)calloc((size_t)Nthreads, sizeof(gmv_accum_args_t));
         if (!Args)
         {
             printf("Memory allocation error\n");
@@ -231,61 +291,19 @@ static void GetMeansVariances(float *src, unsigned char *label, int n_classes,
 
             Args[t].z_ini = ini;
             Args[t].z_fin = fin;
-
-            gmv_accum_worker(&Args[t]);
         }
+        gmv_run_workers(gmv_accum_worker, Args, sizeof(gmv_accum_args_t), Nthreads);
         free(Args);
-#else
-        pthread_t *ThreadList = (pthread_t *)calloc((size_t)Nthreads, sizeof(pthread_t));
-        gmv_accum_args_t *Args = (gmv_accum_args_t *)calloc((size_t)Nthreads, sizeof(gmv_accum_args_t));
-        if (!ThreadList || !Args)
-        {
-            printf("Memory allocation error\n");
-            exit(EXIT_FAILURE);
-        }
-
-        for (t = 0; t < Nthreads; ++t)
-        {
-            int ini = (t * niz) / Nthreads;
-            int fin = ((t + 1) * niz) / Nthreads;
-
-            Args[t].src = src;
-            Args[t].label = label;
-            Args[t].n_classes = n_classes;
-            Args[t].sub = sub;
-            Args[t].dims = dims;
-            Args[t].thresh = thresh;
-
-            Args[t].nix = nix;
-            Args[t].niy = niy;
-            Args[t].niz = niz;
-            Args[t].narea = narea;
-            Args[t].nvol = nvol;
-            Args[t].area = area;
-
-            Args[t].ir = ir;
-
-            Args[t].z_ini = ini;
-            Args[t].z_fin = fin;
-
-            pthread_create(&ThreadList[t], NULL, gmv_accum_worker, &Args[t]);
-        }
-        for (t = 0; t < Nthreads; ++t)
-            pthread_join(ThreadList[t], NULL);
-        free(ThreadList);
-        free(Args);
-#endif
     }
 
     /* ---------------- Stage 2: parallel reduction ------------------- */
     {
         int Nthreads = (nvol < 8) ? nvol : 8;
+        gmv_reduce_args_t *Args;
+
         if (Nthreads < 1)
             Nthreads = 1;
-
-#if defined(_WIN32) || defined(_WIN64)
-        /* Sequential execution on Windows (no pthread dependency) */
-        gmv_reduce_args_t *Args = (gmv_reduce_args_t *)malloc((size_t)Nthreads * sizeof(gmv_reduce_args_t));
+        Args = (gmv_reduce_args_t *)calloc((size_t)Nthreads, sizeof(gmv_reduce_args_t));
         if (!Args)
         {
             printf("Memory allocation error\n");
@@ -304,39 +322,9 @@ static void GetMeansVariances(float *src, unsigned char *label, int n_classes,
             Args[t].use_median = use_median;
             Args[t].j_ini = j_ini;
             Args[t].j_fin = j_fin;
-
-            gmv_reduce_worker(&Args[t]);
         }
+        gmv_run_workers(gmv_reduce_worker, Args, sizeof(gmv_reduce_args_t), Nthreads);
         free(Args);
-#else
-        pthread_t *ThreadList = (pthread_t *)calloc((size_t)Nthreads, sizeof(pthread_t));
-        gmv_reduce_args_t *Args = (gmv_reduce_args_t *)calloc((size_t)Nthreads, sizeof(gmv_reduce_args_t));
-        if (!ThreadList || !Args)
-        {
-            printf("Memory allocation error\n");
-            exit(EXIT_FAILURE);
-        }
-
-        for (t = 0; t < Nthreads; ++t)
-        {
-            int j_ini = (t * nvol) / Nthreads;
-            int j_fin = ((t + 1) * nvol) / Nthreads;
-
-            Args[t].r = r;
-            Args[t].ir = ir;
-            Args[t].n_classes = n_classes;
-            Args[t].nvol = nvol;
-            Args[t].use_median = use_median;
-            Args[t].j_ini = j_ini;
-            Args[t].j_fin = j_fin;
-
-            pthread_create(&ThreadList[t], NULL, gmv_reduce_worker, &Args[t]);
-        }
-        for (t = 0; t < Nthreads; ++t)
-            pthread_join(ThreadList[t], NULL);
-        free(ThreadList);
-        free(Args);
-#endif
     }
 
     /* correct freeing of arrays */
@@ -361,31 +349,47 @@ static void GetMeansVariances(float *src, unsigned char *label, int n_classes,
 /**
  * \brief Convert tissue classification to partial volume estimates (CSF/GM/WM).
  *
- * Converts hard tissue labels (pure classes: CSF, GM, WM) and mixed boundaries
- * (GM-CSF, WM-GM) into five-tissue probability maps. For mixed voxels, computes
- * tissue fractions from intensity values and class means via linear interpolation.
- * Updates label array with proportional intensity values and stores normalized
- * probability estimates (0-255) across three tissue probability channels.
+ * Converts the five-class labels of Amap() with pve (pure classes CSFLABEL 1,
+ * GMLABEL 3, WMLABEL 5; mixed ones GMCSFLABEL 2, WMGMLABEL 4) into tissue
+ * maps. For mixed voxels, computes tissue fractions from intensity values and
+ * class means via linear interpolation. Updates label array with the label
+ * on a scale of 0-255 (CSF 85, GM 170, WM 255) and stores the tissue
+ * fractions (0-255) in the first three volumes of prob.
  *
  * \param src     (in)  input intensity image
- * \param prob    (out) probability maps (3*nvol length: CSF, GM, WM stacked)
- * \param label   (in/out) tissue labels; updated with PVE intensity estimates
- * \param mean    (in)  tissue class means [CS, GM, WM]
+ * \param prob    (out) tissue maps: FIVE volumes (5*nvol bytes) as Amap()
+ *                      with pve fills them; the first three become CSF, GM
+ *                      and WM, the last two are set to 0
+ * \param label   (in/out) five-class labels 0..5; replaced by the label on a
+ *                      scale of 0-255.  Other values are read as background.
+ * \param mean    (in)  the five class means of Amap() with pve, indexed by
+ *                      label - 1: CSF in [0], GM in [2], WM in [4]
  * \param dims    (in)  array [nx, ny, nz] specifying volume dimensions
+ * \return 0 on success; -1 for invalid arguments or more voxels than the
+ *         int indices of the five volumes can address (INT_MAX / 5), with
+ *         nothing written
  */
-void Pve5(float *src, unsigned char *prob, unsigned char *label, double *mean, int *dims)
+int Pve5(float *src, unsigned char *prob, unsigned char *label, double *mean, int *dims)
 {
-    int i, mxi;
-    double w, mx;
+    int i;
+    double w;
     unsigned char new_val[MAX_NC];
+    int vol;
 
-    int vol = dims[0] * dims[1] * dims[2];
+    if (!src || !prob || !label || !mean || !dims || dims[0] < 1 || dims[1] < 1 ||
+        dims[2] < 1 ||
+        (double)dims[0] * (double)dims[1] * (double)dims[2] > (double)(INT_MAX / 5))
+        return -1;
+    vol = dims[0] * dims[1] * dims[2];
 
     for (i = 0; i < vol; i++)
     {
 
         switch (label[i])
         {
+        default: /* no label of Amap(): background */
+            label[i] = 0;
+            /* fall through */
         case 0: /* BG */
             new_val[CSFLABEL - 1] = 0;
             new_val[GMLABEL - 1] = 0;
@@ -411,9 +415,11 @@ void Pve5(float *src, unsigned char *prob, unsigned char *label, double *mean, i
             break;
         case GMCSFLABEL: /* GMCSF */
             w = ((double)src[i] - mean[CSFLABEL - 1]) / (mean[GMLABEL - 1] - mean[CSFLABEL - 1]);
-            if (w > 1.0)
+            /* written so that a NaN (equal means, or an intensity that is
+               not finite) ends as a fraction too */
+            if (!(w <= 1.0))
                 w = 1.0;
-            if (w < 0.0)
+            if (!(w >= 0.0))
                 w = 0.0;
             new_val[CSFLABEL - 1] = (unsigned char)ROUND(255.0 * (1 - w));
             new_val[GMLABEL - 1] = (unsigned char)ROUND(255.0 * w);
@@ -422,9 +428,9 @@ void Pve5(float *src, unsigned char *prob, unsigned char *label, double *mean, i
             break;
         case WMGMLABEL: /* WMGM */
             w = ((double)src[i] - mean[GMLABEL - 1]) / (mean[WMLABEL - 1] - mean[GMLABEL - 1]);
-            if (w > 1.0)
+            if (!(w <= 1.0))
                 w = 1.0;
-            if (w < 0.0)
+            if (!(w >= 0.0))
                 w = 0.0;
             new_val[CSFLABEL - 1] = 0;
             new_val[GMLABEL - 1] = (unsigned char)ROUND(255.0 * (1 - w));
@@ -441,6 +447,7 @@ void Pve5(float *src, unsigned char *prob, unsigned char *label, double *mean, i
         prob[(3 * vol) + i] = 0;
         prob[(4 * vol) + i] = 0;
     }
+    return 0;
 }
 
 /* This code is a substantially modified version of MrfPrior.C
@@ -511,19 +518,33 @@ void MrfPrior(unsigned char *label, int n_classes, double *alpha, double *beta, 
     int f[MAX_NC - 1], plab, zero, iBG;
     int n, z_area, y_dims;
     double XX, YY, L;
+    long vol;
 
     area = dims[0] * dims[1];
+    vol = area * dims[2];
 
     /* initialize configuration counts */
     if (beta != NULL)
         memset(color, 0, sizeof(color));
 
-    /* calculate configuration counts */
+    /* The class frequencies count every labelled voxel.  They used to be
+       counted in the loop below, which leaves out the outermost layer of the
+       volume because it has no full neighbourhood: a volume of one or two
+       slices then had no frequencies at all (0/0). */
     n = 0;
     for (i = 0; i < n_classes; i++)
         alpha[i] = 0.0;
+    for (k = 0; k < vol; k++)
+    {
+        zero = (int)label[k];
+        if (zero < 1 || zero > n_classes)
+            continue;
+        n++;
+        alpha[zero - 1] += 1.0;
+    }
 
-    for (z = 1; z < dims[2] - 1; z++)
+    /* calculate configuration counts (nothing to count without beta) */
+    for (z = 1; z < dims[2] - 1 && beta != NULL; z++)
     {
         z_area = z * area;
         for (y = 1; y < dims[1] - 1; y++)
@@ -537,8 +558,6 @@ void MrfPrior(unsigned char *label, int n_classes, double *alpha, double *beta, 
                 zero = plab;
                 if (zero < 1)
                     continue;
-                n++;
-                alpha[zero - 1] += 1.0;
 
                 if (beta != NULL)
                 {
@@ -577,7 +596,7 @@ void MrfPrior(unsigned char *label, int n_classes, double *alpha, double *beta, 
     for (i = 0; i < n_classes; i++)
     {
         if (init == 0)
-            alpha[i] /= n;
+            alpha[i] = (n > 0) ? alpha[i] / n : 0.0;
         else
             alpha[i] = 1.0;
         if (verbose)
@@ -618,8 +637,12 @@ void MrfPrior(unsigned char *label, int n_classes, double *alpha, double *beta, 
                                 YY += L * (fi - fj);
                             }
         /* weighting of beta was empirically estimated using brainweb data with different noise levels
-           because old beta estimation was not working */
-        beta[0] = XX / YY;
+           because old beta estimation was not working.
+           Without two classes that share a neighbour configuration (a volume
+           of one or two slices, or labels in smooth shells) YY is 0 and there
+           is nothing to estimate from: beta is 0 then, which Amap() takes as
+           "no MRF prior". */
+        beta[0] = (YY != 0.0) ? XX / YY : 0.0;
         if (verbose)
         {
             printf("\t beta %3.3f\n", beta[0]);
@@ -768,17 +791,55 @@ static void ComputeInitialPveLabelSub(float *src, unsigned char *label, unsigned
 {
     int x, y, z, z_area, y_dims, index, label_value;
     int i, ix, iy, iz, ind, ind2, nix, niy, niz, narea, nvol;
-    int area, vol;
+    int area, vol, any;
     double val, sub_1, mean[MAX_NC], var[MAX_NC], d_pve[MAX_NC];
+    double gs[MAX_NC], gss[MAX_NC];
+    long gn[MAX_NC];
 
     area = dims[0] * dims[1];
     vol = area * dims[2];
 
-    /* A grid point without a mean for a class leaves the values of the voxel
-       before in place; before the first valid one that used to be whatever
-       the stack held. */
+    /* A grid point without a level for a class leaves the values of the voxel
+       before in place.  Before the scan has met the first grid point with a
+       level, that is the level of the class over the whole volume.  It used
+       to be 0, which stood for "no level" and gave the class the likelihood
+       HUGE: copied from the energy in EstimateSegmentation(), where the
+       smallest value wins, to a place where the largest one does.  Every
+       voxel scanned before the first level of a class therefore became that
+       class or its mixture, e.g. CSF became a GM/WM mixture wherever the first
+       lattice windows in raster order held fewer than AMAP_MIN_VOXELS + 1
+       white matter voxels. */
     for (i = 0; i < MAX_NC; i++)
+    {
         mean[i] = var[i] = 0.0;
+        gs[i] = gss[i] = 0.0;
+        gn[i] = 0;
+    }
+    for (index = 0; index < vol; index++)
+    {
+        label_value = (int)label[index];
+        if (label_value < 1 || label_value > n_pure_classes)
+            continue;
+        val = (double)src[index];
+        gn[label_value - 1]++;
+        gs[label_value - 1] += val;
+        gss[label_value - 1] += val * val;
+    }
+    for (i = 0; i < n_pure_classes; i++)
+    {
+        double vmin;
+
+        if (gn[i] < 1)
+            continue;
+        mean[i * 2] = gs[i] / gn[i];
+        if (gn[i] > 1)
+            var[i * 2] = (gss[i] - gn[i] * SQR(mean[i * 2])) / (gn[i] - 1);
+        vmin = AMAP_MIN_REL_VAR * SQR(mean[i * 2]);
+        if (vmin < 2.0 * TINY)
+            vmin = 2.0 * TINY;
+        if (!(var[i * 2] > vmin))
+            var[i * 2] = vmin;
+    }
 
     /* find grid point conversion factor */
     sub_1 = 1.0 / ((double)sub);
@@ -791,14 +852,17 @@ static void ComputeInitialPveLabelSub(float *src, unsigned char *label, unsigned
     narea = nix * niy;
     nvol = nix * niy * niz;
 
-    /* loop over image points */
-    for (z = 1; z < dims[2] - 1; z++)
+    /* loop over image points.  No neighbour is read, so the outermost layer
+       of the volume is classified like every other voxel: it used to keep its
+       three-class code, which Pve5() then read as a five-class one (white
+       matter 3 as grey matter, grey matter 2 as a GM/CSF mixture). */
+    for (z = 0; z < dims[2]; z++)
     {
         z_area = z * area;
-        for (y = 1; y < dims[1] - 1; y++)
+        for (y = 0; y < dims[1]; y++)
         {
             y_dims = y * dims[0];
-            for (x = 1; x < dims[0] - 1; x++)
+            for (x = 0; x < dims[0]; x++)
             {
 
                 index = x + y_dims + z_area;
@@ -826,21 +890,21 @@ static void ComputeInitialPveLabelSub(float *src, unsigned char *label, unsigned
                     d_pve[CSFLABEL - 1] = ComputeGaussianLikelihood(val, mean[CSFLABEL - 1], var[CSFLABEL - 1]);
                 }
                 else
-                    d_pve[CSFLABEL - 1] = HUGE;
+                    d_pve[CSFLABEL - 1] = 0.0;
 
                 if (fabs(mean[GMLABEL - 1]) > TINY)
                 {
                     d_pve[GMLABEL - 1] = ComputeGaussianLikelihood(val, mean[GMLABEL - 1], var[GMLABEL - 1]);
                 }
                 else
-                    d_pve[GMLABEL - 1] = HUGE;
+                    d_pve[GMLABEL - 1] = 0.0;
 
                 if (fabs(mean[WMLABEL - 1]) > TINY)
                 {
                     d_pve[WMLABEL - 1] = ComputeGaussianLikelihood(val, mean[WMLABEL - 1], var[WMLABEL - 1]);
                 }
                 else
-                    d_pve[WMLABEL - 1] = HUGE;
+                    d_pve[WMLABEL - 1] = 0.0;
 
                 if ((fabs(mean[WMLABEL - 1]) > TINY) && (fabs(mean[GMLABEL - 1]) > TINY))
                 {
@@ -848,7 +912,7 @@ static void ComputeInitialPveLabelSub(float *src, unsigned char *label, unsigned
                                                                          var[WMLABEL - 1], var[GMLABEL - 1], 100);
                 }
                 else
-                    d_pve[WMGMLABEL - 1] = HUGE;
+                    d_pve[WMGMLABEL - 1] = 0.0;
 
                 if ((fabs(mean[CSFLABEL - 1]) > TINY) && (fabs(mean[GMLABEL - 1]) > TINY))
                 {
@@ -856,7 +920,40 @@ static void ComputeInitialPveLabelSub(float *src, unsigned char *label, unsigned
                                                                           var[GMLABEL - 1], var[CSFLABEL - 1], 100);
                 }
                 else
-                    d_pve[GMCSFLABEL - 1] = HUGE;
+                    d_pve[GMCSFLABEL - 1] = 0.0;
+
+                /* No class explains the value: far outside the tissues all
+                   five likelihoods underflow to 0, and the first class, CSF,
+                   used to win.  The voxel gets the pure tissue whose level is
+                   nearest.  The class the EM gave it is no help: out there
+                   the widest Gaussian has the lowest energy, which is CSF
+                   again for a voxel far brighter than white matter. */
+                any = 0;
+                for (i = 0; i < n_pure_classes + 2; i++)
+                {
+                    if (d_pve[i] > 0.0)
+                        any = 1;
+                    else
+                        d_pve[i] = 0.0;
+                }
+                if (!any)
+                {
+                    int nearest = label_value - 1;
+                    double dist, dist_min = HUGE;
+
+                    for (i = 0; i < n_pure_classes; i++)
+                    {
+                        if (!(fabs(mean[i * 2]) > TINY))
+                            continue;
+                        dist = fabs(val - mean[i * 2]);
+                        if (dist < dist_min)
+                        {
+                            dist_min = dist;
+                            nearest = i;
+                        }
+                    }
+                    d_pve[2 * nearest] = 1.0;
+                }
 
                 Normalize(d_pve, n_pure_classes + 2);
 
@@ -1064,6 +1161,10 @@ static void EstimateSegmentation(float *src, unsigned char *label, unsigned char
     for (i = 0; i < n_classes; i++)
         log_alpha[i] = log(alpha[i]);
 
+    /* a class without a level has neither of these set below */
+    for (i = 0; i < MAX_NC; i++)
+        log_var[i] = pvalue[i] = 0.0;
+
     /* normalize voxelsize to a sum of 3 and calculate its squared value */
     for (i = 0; i < 3; i++)
         sum_voxelsize += voxelsize[i];
@@ -1083,14 +1184,15 @@ static void EstimateSegmentation(float *src, unsigned char *label, unsigned char
         if (r_large && sub_large != sub)
             GetMeansVariances(src, label, n_classes, r_large, sub_large, dims, thresh, use_median);
 
-        /* loop over image points */
-        for (z = 1; z < dims[2] - 1; z++)
+        /* loop over image points; the outermost layer of the volume too,
+           since no neighbour is read here */
+        for (z = 0; z < dims[2]; z++)
         {
             z_area = z * area;
-            for (y = 1; y < dims[1] - 1; y++)
+            for (y = 0; y < dims[1]; y++)
             {
                 y_dims = y * dims[0];
-                for (x = 1; x < dims[0] - 1; x++)
+                for (x = 0; x < dims[0]; x++)
                 {
 
                     index = x + y_dims + z_area;
@@ -1147,7 +1249,10 @@ static void EstimateSegmentation(float *src, unsigned char *label, unsigned char
                             psum += pvalue[i];
                         }
                         else
+                        {
                             d[i] = HUGE;
+                            pvalue[i] = 0.0;
+                        }
 
                         if (d[i] < dmin)
                         {
@@ -1206,34 +1311,116 @@ static void EstimateSegmentation(float *src, unsigned char *label, unsigned char
 }
 
 /**
- * \brief Adaptive Segmentation atlas Mapping (Amap): tissue classification via EM.
+ * \brief Report a class that no voxel has.
  *
- * Core adaptive maximum-likelihood segmentation algorithm for brain tissue
- * classification (CSF/GM/WM) from multimodal MRI. Implements unified EM loop
- * with optional Markov Random Field smoothing via Iterated Conditional Modes
- * (ICM) and partial volume estimation (PVE). Supports multi-step refinement
- * schedules, edge-preserving MRF priors, and class-specific weighting. Adaptively
- * adjusts class parameters and labels while iterating to convergence. Widely used
- * as the foundational segmentation method in CAT12 preprocessing pipelines.
+ * \param label     (in) labels, 0 for background
+ * \param n_classes (in) number of classes
+ * \param vol       (in) number of voxels
+ * \return 1 (and a message on stderr) if a class 1..n_classes has no voxel,
+ *         0 otherwise
+ */
+static int
+amap_empty_class(const unsigned char *label, int n_classes, int vol)
+{
+    int n[MAX_NC + 1], i, j;
+
+    for (j = 0; j <= MAX_NC; j++)
+        n[j] = 0;
+    for (i = 0; i < vol; i++)
+    {
+        if (label[i] <= MAX_NC)
+            n[label[i]]++;
+    }
+    for (j = 1; j <= n_classes; j++)
+    {
+        if (n[j] == 0)
+        {
+            fprintf(stderr, "Amap: tissue class %d lost all its voxels during the estimation.\n",
+                    j);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * \brief Adaptive maximum a posteriori (AMAP) tissue classification.
  *
- * \param src              (in)  input MRI intensity image
- * \param label            (out) hard tissue classification labels (1=CSF, 3=GM, 5=WM)
- * \param prob             (out) soft tissue probability maps (n_classes*nvol)
- * \param mean             (in/out) class mean intensity estimates; updated in-place
- * \param n_classes        (in)  number of tissue classes (typically 3-5)
- * \param niters           (in)  maximum EM iterations
- * \param sub              (in)  subsampling factor for speed/accuracy trade-off
- * \param dims             (in)  array [nx, ny, nz] volume dimensions
- * \param pve              (in)  1 for partial volume estimation, 0 to skip
- * \param weight_MRF       (in)  MRF regularization strength (0=no smoothing, 1=strong)
- * \param voxelsize        (in)  array [dx, dy, dz] voxel dimensions in mm
- * \param niters_ICM       (in)  iterations of ICM mode refinement per EM step
+ * Starting from an initial segmentation, the means and variances of the
+ * classes are estimated on a lattice of sub mm (a class needs more than
+ * AMAP_MIN_VOXELS voxels around a lattice point to have a level there), and
+ * every labelled voxel gets the class with the lowest energy under the levels
+ * of its lattice point; both in turn, for at most niters iterations.  With
+ * pve the three classes are then split into five by the marginalised
+ * likelihood of the mixtures GM/CSF and WM/GM.  With an MRF weight a Potts
+ * prior is applied by ICM at the end.
+ *
+ * Background (label 0) stays background.  Every labelled voxel is classified,
+ * also in the outermost layer of the volume; only the MRF prior, which reads
+ * the neighbours, leaves that layer as the steps before it left it.
+ *
+ * Where a lattice point has no level for a class, the level of the voxel
+ * visited before is used, and before the first one that of the class over
+ * the whole volume.  A class of one intensity gets a variance of
+ * AMAP_MIN_REL_VAR times its squared mean.
+ *
+ * \param src              (in)  intensity image.  It must be finite in every
+ *                               labelled voxel and the tissues must have
+ *                               positive intensities: a local class mean
+ *                               that is not above 0 stands for "no level
+ *                               here".
+ * \param label            (in/out) on input the initial segmentation: 0 for
+ *                               background, 1..n_classes for the tissues
+ *                               (1 CSF, 2 GM, 3 WM), each with at least one
+ *                               voxel.  On output the classification: the
+ *                               same codes without pve; with pve the five
+ *                               codes CSFLABEL 1, GMCSFLABEL 2, GMLABEL 3,
+ *                               WMGMLABEL 4, WMLABEL 5, which Pve5() turns
+ *                               into fractions.
+ * \param prob             (out) class maps, 0..255: n_classes volumes without
+ *                               pve, FIVE volumes (5 * nvol bytes) with pve,
+ *                               whatever n_classes is.  Only voxels with a
+ *                               label are written.
+ * \param mean             (out) class means: n_classes values without pve,
+ *                               FIVE with pve, indexed by code - 1 (CSF, GM
+ *                               and WM in [0], [2] and [4]).  What it holds
+ *                               on entry is not used.
+ * \param n_classes        (in)  number of classes in label: 2 to 5, and 3
+ *                               with pve
+ * \param niters           (in)  upper limit of EM iterations, at least 1; the
+ *                               loop has a stop rule of its own
+ * \param sub              (in)  spacing in mm of the lattice on which the
+ *                               local means and variances of the classes are
+ *                               estimated; turned into voxels with the mean
+ *                               voxel size, at least one
+ * \param dims             (in)  array [nx, ny, nz] volume dimensions; the
+ *                               volume may hold INT_MAX / 5 voxels at most
+ * \param pve              (in)  1 for partial volume estimation (five codes),
+ *                               0 to skip
+ * \param weight_MRF       (in)  weight of the MRF prior: the beta of
+ *                               MrfPrior() times this; 0 for no prior.  The
+ *                               prior is also left out, with a message, if
+ *                               no beta can be estimated from the labels.
+ * \param voxelsize        (in)  array [dx, dy, dz] voxel dimensions in mm, > 0
+ * \param niters_ICM       (in)  upper limit of ICM sweeps for the MRF prior,
+ *                               which runs once, after the EM (with pve: on
+ *                               the five codes)
  * \param verbose          (in)  1 to print progress, 0 for silent
- * \param use_median       (in)  1 to use median in class statistics, 0 for mean only
- * \param mrf_class_weights (in) per-class MRF weights or NULL for uniform
- * \param use_multistep    (in)  1 for multi-resolution coarse-to-fine, 0 for single
- * \return 0 on success; -1 if the class count is not supported, a label exceeds
- *         it or a class has no voxels in the label image
+ * \param use_median       (in)  1 to use the median as the local level of a
+ *                               class, 0 for the mean
+ * \param mrf_class_weights (in) per-class MRF weights, n_classes values (five
+ *                               with pve), or NULL for uniform
+ * \param use_multistep    (in)  1: a first pass on a lattice of a quarter of
+ *                               the spacing, then the pass with sub; 0: the
+ *                               latter only
+ * \return 0 on success.  -1 for input it cannot work with: invalid arguments,
+ *         a class count that is not supported, a label above it, a class
+ *         without voxels, an intensity that is not finite in a labelled voxel,
+ *         a class whose mean intensity is not positive, too many voxels.  -2
+ *         if a class lost all its voxels during the estimation, or the
+ *         partial volume estimate left none of a pure tissue (label, prob and
+ *         mean are modified then and must not be used).  A message on stderr
+ *         says which.
  */
 int Amap(float *src, unsigned char *label, unsigned char *prob, double *mean,
          int n_classes, int niters, int sub, int *dims, int pve, double weight_MRF,
@@ -1245,12 +1432,39 @@ int Amap(float *src, unsigned char *label, unsigned char *prob, double *mean,
     int n[MAX_NC], j;
     double var[MAX_NC], mean_voxelsize;
     double thresh[2], beta[1];
+    double sum[MAX_NC];
     struct point *r = NULL;
     struct point *r_large = NULL;
     int sub_large;
     int sub_steps[2];
     int n_steps = 0;
     double class_weights[MAX_NC];
+
+    if (!src || !label || !prob || !mean || !dims || !voxelsize || dims[0] < 1 ||
+        dims[1] < 1 || dims[2] < 1)
+    {
+        fprintf(stderr, "Amap: invalid arguments.\n");
+        return -1;
+    }
+    /* voxels and class maps are indexed with int: five volumes of prob have
+       to fit */
+    if ((double)dims[0] * (double)dims[1] * (double)dims[2] > (double)(INT_MAX / 5))
+    {
+        fprintf(stderr, "Amap: %dx%dx%d voxels are more than the %d it can index.\n",
+                dims[0], dims[1], dims[2], INT_MAX / 5);
+        return -1;
+    }
+    if (niters < 1)
+    {
+        fprintf(stderr, "Amap: at least one iteration is needed.\n");
+        return -1;
+    }
+    if (!(voxelsize[0] > 0.0) || !(voxelsize[1] > 0.0) || !(voxelsize[2] > 0.0) ||
+        !isfinite(voxelsize[0] + voxelsize[1] + voxelsize[2]))
+    {
+        fprintf(stderr, "Amap: the voxel sizes must be positive.\n");
+        return -1;
+    }
 
     area = dims[0] * dims[1];
     vol = area * dims[2];
@@ -1271,7 +1485,11 @@ int Amap(float *src, unsigned char *label, unsigned char *prob, double *mean,
         return -1;
     }
     for (j = 0; j < MAX_NC; j++)
+    {
         n[j] = 0;
+        sum[j] = 0.0;
+        var[j] = 0.0;
+    }
     for (i = 0; i < vol; i++)
     {
         if (label[i] > n_classes)
@@ -1281,7 +1499,17 @@ int Amap(float *src, unsigned char *label, unsigned char *prob, double *mean,
             return -1;
         }
         if (label[i] > 0)
+        {
+            /* one such value makes the sums of its lattice windows, and with
+               them the levels of its class there, NaN or Inf */
+            if (!isfinite(src[i]))
+            {
+                fprintf(stderr, "Amap: the image is not finite in a labelled voxel.\n");
+                return -1;
+            }
             n[label[i] - 1]++;
+            sum[label[i] - 1] += (double)src[i];
+        }
     }
     for (j = 0; j < n_classes; j++)
     {
@@ -1291,7 +1519,18 @@ int Amap(float *src, unsigned char *label, unsigned char *prob, double *mean,
                     j + 1);
             return -1;
         }
+        /* a local mean that is not positive stands for "no level here" */
+        if (!(sum[j] > 0.0))
+        {
+            fprintf(stderr, "Amap: the mean intensity of tissue class %d is not positive.\n",
+                    j + 1);
+            return -1;
+        }
     }
+    /* the levels are estimated here; what the caller left in mean[] would
+       pass for a level of the first voxels */
+    for (j = 0; j < n_classes; j++)
+        mean[j] = 0.0;
 
     /* we have to make sub independent from voxel size */
     mean_voxelsize = (voxelsize[0] + voxelsize[1] + voxelsize[2]) / 3.0;
@@ -1369,6 +1608,16 @@ int Amap(float *src, unsigned char *label, unsigned char *prob, double *mean,
         EstimateSegmentation(src, label, prob, r, r_large, mean, var, n_classes, niters,
                              step_sub, sub_large, dims, voxelsize, thresh, beta, verbose, use_median);
 
+        /* A class that has lost all its voxels has no level any more, and what
+           follows would hand its voxels to the classes beside it without a
+           word. */
+        if (amap_empty_class(label, n_classes, vol))
+        {
+            free(r);
+            free(r_large);
+            return -2;
+        }
+
         if (i < n_steps - 1)
         {
             free(r);
@@ -1404,6 +1653,21 @@ int Amap(float *src, unsigned char *label, unsigned char *prob, double *mean,
         for (j = 0; j < n_classes; j++)
             if (n[j] > 0)
                 mean[j] /= n[j];
+        /* Pve5() computes the fractions of a mixed voxel from the means of
+           the pure tissues on either side: without one of them there is
+           nothing to compute them from */
+        for (j = 0; j < n_classes; j += 2)
+        {
+            if (n[j] == 0)
+            {
+                fprintf(stderr, "Amap: the partial volume estimate left no voxel of pure "
+                                "tissue class %d.\n", j / 2 + 1);
+                free(r);
+                if (r_large)
+                    free(r_large);
+                return -2;
+            }
+        }
         /* a mixed class nobody fell into lies between its pure neighbours */
         for (j = 1; j < n_classes - 1; j++)
             if (n[j] == 0)
@@ -1414,8 +1678,15 @@ int Amap(float *src, unsigned char *label, unsigned char *prob, double *mean,
     if (!pve)
         beta[0] /= 20.0;
 
-    /* Iterative Conditional Mode (run after PVE initialization) */
-    if ((niters_ICM > 0) && (weight_MRF > 0.0))
+    /* Iterative Conditional Mode (run after PVE initialization).  Without a
+       usable beta (see MrfPrior()) the prior would not smooth but wipe the
+       labels, so it is left out. */
+    if ((niters_ICM > 0) && (weight_MRF > 0.0) && (!isfinite(beta[0]) || !(beta[0] > 0.0)))
+    {
+        fprintf(stderr, "Amap: no MRF weight could be estimated from the labels (beta %g): "
+                        "the MRF prior is skipped.\n", beta[0]);
+    }
+    else if ((niters_ICM > 0) && (weight_MRF > 0.0))
     {
         for (i = 0; i < MAX_NC; i++)
             class_weights[i] = 1.0;

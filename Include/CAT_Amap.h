@@ -13,6 +13,9 @@
 #define SQRT2PI 2.506628
 /* fewest voxels in a subvolume for which a class mean and variance are estimated */
 #define AMAP_MIN_VOXELS 6
+/* smallest variance of a class, as a fraction of its squared mean (an SD of
+   1e-6 of the mean): a tissue of one intensity has none of its own */
+#define AMAP_MIN_REL_VAR 1e-12
 
 #define TH_COLOR 1
 #define TH_CHANGE 0.001
@@ -99,26 +102,69 @@ typedef struct {
 } gmv_reduce_args_t;
 
 /**
- * \brief Adaptive Segmentation atlas Mapping (Amap): tissue classification via EM.
+ * \brief Adaptive maximum a posteriori (AMAP) tissue classification.
  *
- * \param src              (in)  input MRI intensity image
- * \param label            (out) hard tissue classification labels (1=CSF, 3=GM, 5=WM)
- * \param prob             (out) soft tissue probability maps (n_classes*nvol)
- * \param mean             (in/out) class mean intensity estimates; updated in-place
- * \param n_classes        (in)  number of tissue classes (typically 3-5)
- * \param niters           (in)  maximum EM iterations
- * \param sub              (in)  subsampling factor for speed/accuracy trade-off
- * \param dims             (in)  array [nx, ny, nz] volume dimensions
- * \param pve              (in)  1 for partial volume estimation, 0 to skip
- * \param weight_MRF       (in)  MRF regularization strength (0=no smoothing, 1=strong)
- * \param voxelsize        (in)  array [dx, dy, dz] voxel dimensions in mm
- * \param niters_ICM       (in)  iterations of ICM mode refinement per EM step
+ * The local means and variances of the classes are estimated on a lattice
+ * and the labelled voxels reclassified, in turn; with pve the three classes
+ * are then split into five.  See the definition for the details.
+ *
+ * \param src              (in)  intensity image.  It must be finite in every
+ *                               labelled voxel and the tissues must have
+ *                               positive intensities: a local class mean
+ *                               that is not above 0 stands for "no level
+ *                               here".
+ * \param label            (in/out) on input the initial segmentation: 0 for
+ *                               background, 1..n_classes for the tissues
+ *                               (1 CSF, 2 GM, 3 WM), each with at least one
+ *                               voxel.  On output the classification: the
+ *                               same codes without pve; with pve the five
+ *                               codes CSFLABEL 1, GMCSFLABEL 2, GMLABEL 3,
+ *                               WMGMLABEL 4, WMLABEL 5, which Pve5() turns
+ *                               into fractions.
+ * \param prob             (out) class maps, 0..255: n_classes volumes without
+ *                               pve, FIVE volumes (5 * nvol bytes) with pve,
+ *                               whatever n_classes is.  Only voxels with a
+ *                               label are written.
+ * \param mean             (out) class means: n_classes values without pve,
+ *                               FIVE with pve, indexed by code - 1 (CSF, GM
+ *                               and WM in [0], [2] and [4]).  What it holds
+ *                               on entry is not used.
+ * \param n_classes        (in)  number of classes in label: 2 to 5, and 3
+ *                               with pve
+ * \param niters           (in)  upper limit of EM iterations, at least 1; the
+ *                               loop has a stop rule of its own
+ * \param sub              (in)  spacing in mm of the lattice on which the
+ *                               local means and variances of the classes are
+ *                               estimated; turned into voxels with the mean
+ *                               voxel size, at least one
+ * \param dims             (in)  array [nx, ny, nz] volume dimensions; the
+ *                               volume may hold INT_MAX / 5 voxels at most
+ * \param pve              (in)  1 for partial volume estimation (five codes),
+ *                               0 to skip
+ * \param weight_MRF       (in)  weight of the MRF prior: the beta of
+ *                               MrfPrior() times this; 0 for no prior.  The
+ *                               prior is also left out, with a message, if
+ *                               no beta can be estimated from the labels.
+ * \param voxelsize        (in)  array [dx, dy, dz] voxel dimensions in mm, > 0
+ * \param niters_ICM       (in)  upper limit of ICM sweeps for the MRF prior,
+ *                               which runs once, after the EM (with pve: on
+ *                               the five codes)
  * \param verbose          (in)  1 to print progress, 0 for silent
- * \param use_median       (in)  1 to use median in class statistics, 0 for mean only
- * \param mrf_class_weights (in) per-class MRF weights or NULL for uniform
- * \param use_multistep    (in)  1 for multi-resolution coarse-to-fine, 0 for single
- * \return 0 on success; -1 if the class count is not supported, a label exceeds
- *         it or a class has no voxels in the label image
+ * \param use_median       (in)  1 to use the median as the local level of a
+ *                               class, 0 for the mean
+ * \param mrf_class_weights (in) per-class MRF weights, n_classes values (five
+ *                               with pve), or NULL for uniform
+ * \param use_multistep    (in)  1: a first pass on a lattice of a quarter of
+ *                               the spacing, then the pass with sub; 0: the
+ *                               latter only
+ * \return 0 on success.  -1 for input it cannot work with: invalid arguments,
+ *         a class count that is not supported, a label above it, a class
+ *         without voxels, an intensity that is not finite in a labelled voxel,
+ *         a class whose mean intensity is not positive, too many voxels.  -2
+ *         if a class lost all its voxels during the estimation, or the
+ *         partial volume estimate left none of a pure tissue (label, prob and
+ *         mean are modified then and must not be used).  A message on stderr
+ *         says which.
  */
 int Amap(float *src, unsigned char *label, unsigned char *prob, double *mean,
          int n_classes, int niters, int sub, int *dims, int pve,
@@ -128,13 +174,20 @@ int Amap(float *src, unsigned char *label, unsigned char *prob, double *mean,
  * \brief Convert tissue classification to partial volume estimates (CSF/GM/WM).
  *
  * \param src     (in)  input intensity image
- * \param prob    (out) probability maps (3*nvol length: CSF, GM, WM stacked)
- * \param label   (in/out) tissue labels; updated with PVE intensity estimates
- * \param mean    (in)  tissue class means [CS, GM, WM]
+ * \param prob    (out) tissue maps: FIVE volumes (5*nvol bytes) as Amap()
+ *                      with pve fills them; the first three become CSF, GM
+ *                      and WM, the last two are set to 0
+ * \param label   (in/out) five-class labels 0..5; replaced by the label on a
+ *                      scale of 0-255.  Other values are read as background.
+ * \param mean    (in)  the five class means of Amap() with pve, indexed by
+ *                      label - 1: CSF in [0], GM in [2], WM in [4]
  * \param dims    (in)  array [nx, ny, nz] specifying volume dimensions
+ * \return 0 on success; -1 for invalid arguments or more voxels than the
+ *         int indices of the five volumes can address (INT_MAX / 5), with
+ *         nothing written
  */
-void Pve5(float *src, unsigned char *prob, unsigned char *label, double *mean,
-          int *dims);
+int Pve5(float *src, unsigned char *prob, unsigned char *label, double *mean,
+         int *dims);
 /**
  * \brief Compute Gaussian probability density at a given value.
  *
