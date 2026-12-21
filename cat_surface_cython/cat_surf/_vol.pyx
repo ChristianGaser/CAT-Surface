@@ -13,6 +13,7 @@ import os
 import numpy as np
 cimport numpy as cnp
 from libc.stdlib cimport malloc, free
+from libc.stdio cimport fflush, stdout
 from libc.string cimport memcpy, memset
 from libc.float cimport FLT_MAX
 from libc.math cimport fabs
@@ -24,7 +25,6 @@ from cat_surf._bic_types cimport (
 from cat_surf._nifti_types cimport (
     nifti_image, nifti_image_read, nifti_image_free,
     NIFTI_TYPE_FLOAT32, DT_FLOAT32, DT_UINT8,
-    mat44, nifti_copy_nim_info, nifti_mat44_inverse, nifti_mat44_to_quatern,
 )
 from cat_surf._convert cimport PolygonsMesh, _wrap_object
 from cat_surf._convert import polygons_to_arrays
@@ -1142,6 +1142,18 @@ def vol_amap(volume, labels, voxelsize=None,
         Estimated class means, in the class order of ``CAT_Amap.h``.  With
         ``pve`` that is ``[CSF, CSF/GM, GM, GM/WM, WM]``, so the pure-class
         means are at indices 0, 2 and 4; without it, ``[CSF, GM, WM]``.
+
+    Raises
+    ------
+    ValueError
+        Labels outside ``0..n_pure_classes`` or a class without voxels; an
+        unsupported class count; ``n_iters`` below 1; a voxel size that is
+        not finite and positive; an intensity that is not finite in a
+        labelled voxel, or a class whose mean intensity is not positive
+        (a local mean of 0 stands for "no level" in ``Amap()``).
+    RuntimeError
+        A class lost all its voxels during the estimation, or the partial
+        volume estimate left no voxel of a pure tissue.
     """
     vol = np.asfortranarray(volume, dtype=np.float32)
     if vol.ndim != 3:
@@ -1215,7 +1227,7 @@ def vol_amap(volume, labels, voxelsize=None,
                 f"output classes ({n_out})")
         mrf_w_ptr = <double *>mrf_w.data
 
-    if C.Amap(<float *>src.data,
+    cdef int rc = C.Amap(<float *>src.data,
               <unsigned char *>lab_out.data,
               <unsigned char *>prob.data,
               <double *>mean.data,
@@ -1224,9 +1236,15 @@ def vol_amap(volume, labels, voxelsize=None,
               1 if verbose else 0,
               1 if use_median else 0,
               mrf_w_ptr,
-              1 if use_multistep else 0) != 0:
-        # a class without voxels; Amap() printed which one
-        raise ValueError("Amap rejected the labels (see the message above)")
+              1 if use_multistep else 0)
+    if rc == -2:
+        raise RuntimeError("Amap: a tissue class lost all its voxels during "
+                           "the estimation (see the message on stderr)")
+    if rc != 0:
+        raise ValueError("Amap rejected its input: invalid arguments, a class "
+                         "without voxels, an intensity that is not finite in "
+                         "a labelled voxel or a class mean that is not "
+                         "positive (see the message on stderr)")
 
     return prob, lab_out, mean
 
@@ -2665,7 +2683,11 @@ def _voxel_size(voxelsize):
 
 
 def _finite(name, value):
-    """A keyword value as a finite float."""
+    """A keyword value as a finite float.  Text is no number here: float()
+    would read "0.5", and a string of digits given for three values would
+    be taken apart into its characters."""
+    if isinstance(value, (str, bytes, bytearray)):
+        raise ValueError(f"{name} must be a number, not text")
     try:
         v = float(value)
     except (TypeError, ValueError):
@@ -2802,6 +2824,8 @@ def _las_options(peaks=None, strength=None, fwhm_wm=None, fwhm_gm=None,
         if value is not None:
             o[name] = _finite(name, value)
     if peaks is not None:
+        if isinstance(peaks, (str, bytes, bytearray)):
+            raise ValueError("peaks must hold three numbers: CSF, GM, WM")
         try:
             p = [_finite("peaks", v) for v in peaks]
         except TypeError:
@@ -2864,11 +2888,14 @@ def vol_las(src, label, voxelsize, atlas=None, peaks=None, strength=None,
     Parameters
     ----------
     src : array_like, (X, Y, Z)
-        Bias-corrected T1-weighted image.  Voxels that are not finite are
-        no samples and map to 0.
+        Bias-corrected T1-weighted image.  Voxels that are not finite or
+        not above 0 are no samples and map to 0.
     label : array_like, (X, Y, Z)
         Label map on the grid of ``src``: 0 background, 1 CSF, 2 GM, 3 WM,
-        with partial volumes in between.
+        with partial volumes in between.  Values above ``3 + pure`` are no
+        samples (the code 4 of white matter hyperintensities in a label map
+        of CAT); a map that lies there with more than 10% of its voxels from
+        0.5 on is refused (``ValueError``).
     voxelsize : sequence of 3 floats
         Voxel size in mm, along the axes of the arrays.
     atlas : array_like, (X, Y, Z), optional
@@ -2919,6 +2946,8 @@ def vol_las(src, label, voxelsize, atlas=None, peaks=None, strength=None,
         sample map.
     verbose : bool
         Print the peaks, the sample volumes and the range of the levels.
+        The library prints to the C ``stdout``, which
+        ``contextlib.redirect_stdout`` does not capture.
 
     Returns
     -------
@@ -3004,8 +3033,14 @@ def vol_las(src, label, voxelsize, atlas=None, peaks=None, strength=None,
     rc = C.CAT_Las(<const float *>cnp.PyArray_DATA(img),
                    <const float *>cnp.PyArray_DATA(lab), atlas_ptr, dims, vx,
                    &opt, las_ptr, global_ptr, fields_ptr, samples_ptr, &est)
+    if opt.verbose:
+        # C stdout is block-buffered in a pipe: without this the lines of
+        # the library appear after everything Python has printed
+        fflush(stdout)
     if rc == 1:
-        raise ValueError("vol_las: CAT_Las() refused its arguments")
+        raise ValueError("vol_las: CAT_Las() refused its arguments (an option "
+                         "or the voxel size is out of range, or most of the "
+                         "label map lies above 3)")
     if rc:
         raise RuntimeError("vol_las: a tissue has no samples, or the "
                            "intensities do not increase from CSF to GM to WM "
@@ -3129,7 +3164,10 @@ def vol_las_simple(src, cls_gm, cls_wm, cls_csf, peaks=None, lasstr=None,
         raise ValueError("vol_las_simple: CAT_LasSimple() refused its arguments")
     if rc:
         raise RuntimeError("vol_las_simple: a class has no voxels above 128 "
-                           "of 255, or no field could be made from it")
+                           "of 255 or no level above 0, no field could be "
+                           "made from it, or the darkest tissue is not above "
+                           "min(src) + 1 (an image as SPM writes it is "
+                           "expected)")
     return out
 
 
@@ -3147,13 +3185,21 @@ def vol_las_atlas_to_image(atlas, iy, world2vox):
     atlas : array_like, (X', Y', Z')
         Atlas labels 0..255 in template space.
     iy : array_like, (X, Y, Z, 3)
-        For every voxel of the image its position in template space in mm:
-        the inverse deformation of :func:`vol_unified_seg`
-        (``inverse=True``).  NaN: no position.  A NIfTI vector image as
-        nibabel returns it, (X, Y, Z, 1, 3), is taken too.
+        For every voxel of the image its position in template space, in
+        the units ``world2vox`` starts from.  NaN: no position.  A NIfTI
+        vector image as nibabel returns it, (X, Y, Z, 1, 3), is taken too.
+        There are two sources, and they differ in their units:
+
+        - the ``-iy`` file of ``CAT_VolUnifiedSeg`` (``iy_file`` of
+          :func:`cat_surf.cli.vol_unified_seg`) holds positions in **mm**;
+        - ``iy`` as :func:`vol_unified_seg` returns it (``inverse=True``)
+          holds **voxels of the template**, counted from 0.
     world2vox : array_like, (4, 4)
         From the positions in ``iy`` to the voxels of the atlas, counted
-        from 0: the inverse of the atlas' nibabel affine.
+        from 0.  For positions in mm that is the inverse of the atlas'
+        nibabel affine; for voxels of the template it is
+        ``inv(atlas_affine) @ template_affine``.  With the wrong one of
+        the two nearly every label comes out wrong, without an error.
 
     Returns
     -------
@@ -3293,13 +3339,6 @@ cdef void _partition_struct_fill(C.CAT_PartitionOptions *opt, dict o):
     opt.guard = 1 if o["guard"] else 0
 
 
-_PARTITION_LENGTHS = ("atlas_margin", "cortex_margin", "side_open",
-                      "side_dilate", "side_close", "exclude_margin",
-                      "brainstem_reach", "fill_reach", "ventricle_reach",
-                      "keepout_margin", "mask_close", "mask_open",
-                      "mask_dilate")
-
-
 def _partition_options(voxelsize=None, guard=None, **lengths):
     """
     The options of the partition with the library defaults for those left at
@@ -3414,13 +3453,21 @@ def vol_partition_atlas_to_image(atlas, iy, world2vox):
     atlas : array_like, (X', Y', Z')
         Atlas labels 0..65535 in template space.
     iy : array_like, (X, Y, Z, 3)
-        For every voxel of the image its position in template space in mm:
-        the inverse deformation of :func:`vol_unified_seg`
-        (``inverse=True``).  NaN: no position.  A NIfTI vector image as
-        nibabel returns it, (X, Y, Z, 1, 3), is taken too.
+        For every voxel of the image its position in template space, in
+        the units ``world2vox`` starts from.  NaN: no position.  A NIfTI
+        vector image as nibabel returns it, (X, Y, Z, 1, 3), is taken too.
+        There are two sources, and they differ in their units:
+
+        - the ``-iy`` file of ``CAT_VolUnifiedSeg`` (``iy_file`` of
+          :func:`cat_surf.cli.vol_unified_seg`) holds positions in **mm**;
+        - ``iy`` as :func:`vol_unified_seg` returns it (``inverse=True``)
+          holds **voxels of the template**, counted from 0.
     world2vox : array_like, (4, 4)
         From the positions in ``iy`` to the voxels of the atlas, counted
-        from 0: the inverse of the atlas' nibabel affine.
+        from 0.  For positions in mm that is the inverse of the atlas'
+        nibabel affine; for voxels of the template it is
+        ``inv(atlas_affine) @ template_affine``.  With the wrong one of
+        the two nearly every label comes out wrong, without an error.
 
     Returns
     -------
@@ -3497,7 +3544,8 @@ def vol_partition(label, roles, voxelsize, atlas_margin=None,
         The outputs to compute and return.
     verbose : bool
         Print the step counts, the filled and removed volumes and the Euler
-        numbers.
+        numbers.  The library prints to the C ``stdout``, which
+        ``contextlib.redirect_stdout`` does not capture.
 
     Returns
     -------
@@ -3518,7 +3566,11 @@ def vol_partition(label, roles, voxelsize, atlas_margin=None,
         Arrays that do not share a grid, roles that name no left or no right
         hemisphere, a voxel size or a length that is not finite or negative.
     RuntimeError
-        Nothing is left of the hemispheres.
+        No two hemispheres: a side holds no tissue (label from 1.5 on) that
+        is not removed, or less of it than the atlas has deep nuclei to fill
+        there, or the two sides are not connected, so that the mask keeps
+        less than half of one.  A brain with one hemisphere missing is
+        refused for that reason.
     """
     cdef C.CAT_PartitionOptions opt
     cdef C.CAT_PartitionResult est
@@ -3567,11 +3619,14 @@ def vol_partition(label, roles, voxelsize, atlas_margin=None,
     rc = C.CAT_Partition(<const float *>cnp.PyArray_DATA(lab),
                          <const unsigned short *>cnp.PyArray_DATA(rol), dims,
                          vx, &opt, lh_ptr, rh_ptr, parts_ptr, &est)
+    if opt.verbose:
+        fflush(stdout)
     if rc == 1:
         raise ValueError("vol_partition: CAT_Partition() refused its arguments")
     if rc:
-        raise RuntimeError("vol_partition: nothing is left of the hemispheres "
-                           "(no voxel inside the final mask)")
+        raise RuntimeError("vol_partition: no two hemispheres (a side holds "
+                           "no tissue or less than the atlas has deep nuclei "
+                           "there, or the two sides are not connected)")
     out["info"] = {
         "fill_ml": est.fill_ml,
         "fill_gm_ml": est.fill_gm_ml,
@@ -3628,9 +3683,13 @@ def vol_partition_resample(hemisphere, voxelsize, vox, border=None):
     ------
     ValueError
         A map that is too small, not finite or without a voxel above 1; a
-        voxel size, ``vox`` or ``border`` that is not finite or out of range.
+        voxel size, ``vox`` or ``border`` that is not finite or out of range;
+        an output of more than 32767 voxels along an axis or 2**28 in all
+        (``vox`` too small for the map: the library refuses it before it
+        allocates anything).
     MemoryError
-        The output does not fit into memory.
+        The buffers of the output could not be allocated.  Memory the spline
+        itself fails to get still ends the process.
     """
     cdef int dims[3]
     cdef int odims[3]
@@ -3657,8 +3716,6 @@ def vol_partition_resample(hemisphere, voxelsize, vox, border=None):
         raise ValueError("border must be >= 0 (mm)")
     _steps_fit("border", b, [v])
     for k in range(3):
-        if m.shape[k] * vs[k] / v > 1e9:
-            raise ValueError(f"vox of {v:g} mm is too small for this volume")
         dims[k] = m.shape[k]
         vx[k] = vs[k]
 
@@ -3670,8 +3727,11 @@ def vol_partition_resample(hemisphere, voxelsize, vox, border=None):
     if rc == 3:
         raise MemoryError("vol_partition_resample: out of memory")
     if rc or buf == NULL:
-        raise ValueError("vol_partition_resample: CAT_PartitionResample() "
-                         "refused its arguments")
+        raise ValueError(
+            "vol_partition_resample: CAT_PartitionResample() refused its "
+            f"arguments; at vox = {v:g} mm the output may exceed "
+            f"{int(C.CAT_PART_RESAMPLE_MAX_DIM)} voxels along an axis or "
+            f"{int(C.CAT_PART_RESAMPLE_MAX)} in all")
     try:
         out = np.empty((odims[0], odims[1], odims[2]), dtype=np.float32,
                        order="F")
@@ -3693,25 +3753,32 @@ def vol_partition_resample(hemisphere, voxelsize, vox, border=None):
 # write through libCAT's own reader and writer, so that an output has the
 # voxels and the header the binary writes: the reader's scaling in single
 # precision and its zeros for non-finite values, the writer's header, and
-# for -vox the product of the single-precision matrices.  Private; the
-# array API above does not use it.
+# for -vox the lattice header of CAT_SegmentIOWriteLattice().  Checks the
+# binaries share (grid, voxel size, output names, derived header) are the
+# functions of CAT_SegmentIO.h themselves.  Private; the array API above
+# does not use it.
 # ===================================================================
-cdef mat44 _mat44_product(mat44 a, mat44 b):
-    """a * b as CAT_VolPartition computes it: summed in double."""
-    cdef mat44 c
-    cdef int i, j, k
-    cdef double s
-    for i in range(4):
-        for j in range(4):
-            s = 0.0
-            for k in range(4):
-                s += <double>a.m[i][k] * <double>b.m[k][j]
-            c.m[i][j] = <float>s
-    return c
+def _nifti_check_output(path):
+    """
+    Whether libCAT can write a NIfTI file at ``path``, asked before the work
+    as the binaries ask it (``CAT_SegmentIOCheckOutput()``): the folder
+    exists, the name has a NIfTI extension and the file can be opened.  No
+    existing file is changed.  Returns the path as a string.
+    """
+    spath = os.fspath(path)
+    folder = os.path.dirname(os.path.abspath(spath))
+    if not os.path.isdir(folder):
+        raise FileNotFoundError(f"no such directory: {folder}")
+    bpath = os.fsencode(spath)
+    if C.CAT_SegmentIOCheckOutput(bpath, 1):
+        raise OSError(f"cannot write {spath} (libCAT writes .nii, .nii.gz "
+                      "and .hdr/.img)")
+    return spath
 
 
 cdef class _NiftiHeader:
-    """Header of a NIfTI file read by libCAT's ``read_nifti_float()``."""
+    """Header of a NIfTI file read by libCAT's ``read_nifti_float()``; made
+    by :func:`_nifti_read_float` only."""
     cdef nifti_image *nii
 
     def __cinit__(self):
@@ -3722,28 +3789,42 @@ cdef class _NiftiHeader:
             nifti_image_free(self.nii)
             self.nii = NULL
 
+    cdef int _check(self) except -1:
+        if self.nii == NULL:
+            raise ValueError("an empty header: _NiftiHeader comes from "
+                             "_nifti_read_float()")
+        return 0
+
     @property
     def shape(self):
+        self._check()
         return (self.nii.nx, self.nii.ny, self.nii.nz)
 
     @property
     def voxelsize(self):
-        """Voxel size as the binaries take it: fabs(dx), fabs(dy), fabs(dz)."""
-        return (fabs(<double>self.nii.dx), fabs(<double>self.nii.dy),
-                fabs(<double>self.nii.dz))
+        """Voxel size as the binaries take it (``CAT_SegmentIOVoxelSize()``):
+        fabs(dx), fabs(dy), fabs(dz), with a warning on stderr if the
+        orientation matrix says another size."""
+        cdef double vox[3]
+        self._check()
+        C.CAT_SegmentIOVoxelSize(self.nii, vox)
+        return (vox[0], vox[1], vox[2])
 
     @property
     def qform_code(self):
+        self._check()
         return self.nii.qform_code
 
     @property
     def sform_code(self):
+        self._check()
         return self.nii.sform_code
 
     @property
     def world2vox(self):
         """World to voxel (sto_ijk): what libCAT samples an atlas with."""
         cdef int r, c
+        self._check()
         m = np.empty((4, 4), dtype=np.float64)
         for r in range(4):
             for c in range(4):
@@ -3754,49 +3835,55 @@ cdef class _NiftiHeader:
     def vox2world(self):
         """Voxel to world (sto_xyz): the sform, or the qform without one."""
         cdef int r, c
+        self._check()
         m = np.empty((4, 4), dtype=np.float64)
         for r in range(4):
             for c in range(4):
                 m[r, c] = self.nii.sto_xyz.m[r][c]
         return m
 
+    def same_grid(self, _NiftiHeader other not None):
+        """
+        Whether the volume of ``other`` lies on the grid of this one
+        (``CAT_SegmentIOSameGrid()``): 0 yes, 1 other dimensions, 2 the same
+        dimensions with another orientation or position.
+        """
+        self._check()
+        other._check()
+        return C.CAT_SegmentIOSameGrid(self.nii, other.nii)
+
+    def derived(self):
+        """
+        Make this the header of data derived from the image, as the binaries
+        do before they write (``CAT_SegmentIODerivedHeader()``): the display
+        range and the slice timing of the image are cleared.
+        """
+        self._check()
+        C.CAT_SegmentIODerivedHeader(self.nii)
+
     cdef _write(self, path, data, int datatype, nifti_image *hdr,
                 double *vox):
         cdef cnp.ndarray arr = np.asfortranarray(data, dtype=np.float32)
         cdef int dims[3]
         cdef int k, ok, nt = 1
-        cdef char *cpath
         if arr.ndim == 4:
             nt = arr.shape[3]
         elif arr.ndim != 3:
             raise ValueError("a 3-D volume or a 4-D series is written")
         for k in range(3):
             dims[k] = arr.shape[k]
-        spath = os.fspath(path)
-        folder = os.path.dirname(os.path.abspath(spath))
-        if not os.path.isdir(folder):
-            raise FileNotFoundError(f"no such directory: {folder}")
-        if os.path.exists(spath):
-            os.remove(spath)
+        # Asked first, and nothing is removed first: a name the writer
+        # refuses must not cost the file that has it.  The writer opens
+        # the file itself, as the binaries do.
+        spath = _nifti_check_output(path)
         bpath = os.fsencode(spath)
-        # the writer changes ".hdr" into ".img" in place, so it gets a copy
-        cpath = <char *>malloc(len(bpath) + 1)
-        if cpath == NULL:
-            raise MemoryError()
-        memcpy(cpath, <const char *>bpath, len(bpath) + 1)
-        try:
-            if nt > 1:
-                ok = C.write_nifti_float_4d(cpath, <float *>cnp.PyArray_DATA(arr),
-                                            datatype, 1.0, dims, nt, vox, hdr)
-            else:
-                ok = C.write_nifti_float(cpath, <float *>cnp.PyArray_DATA(arr),
-                                         datatype, 1.0, dims, vox, hdr)
-        finally:
-            free(cpath)
-        # the NIfTI library reports a file it could not open on stderr only;
-        # libCAT's writers return 0 for it now, and the file is looked for too
-        if not ok or not (os.path.exists(spath) or
-                          os.path.exists(os.path.splitext(spath)[0] + ".img")):
+        if nt > 1:
+            ok = C.write_nifti_float_4d(bpath, <float *>cnp.PyArray_DATA(arr),
+                                        datatype, 1.0, dims, nt, vox, hdr)
+        else:
+            ok = C.write_nifti_float(bpath, <float *>cnp.PyArray_DATA(arr),
+                                     datatype, 1.0, dims, vox, hdr)
+        if not ok:
             raise OSError(f"cannot write {spath} (libCAT writes .nii, "
                           ".nii.gz and .hdr/.img)")
 
@@ -3807,6 +3894,7 @@ cdef class _NiftiHeader:
         1.  Like the binaries, successive calls write through one header.
         """
         cdef double vox[3]
+        self._check()
         if tuple(np.shape(data)[:3]) != self.shape:
             raise ValueError("the volume is not on the grid of the header")
         if datatype not in ("float32", "uint8"):
@@ -3820,46 +3908,35 @@ cdef class _NiftiHeader:
     def write_lattice(self, path, data, lattice, double vox):
         """
         Write a float32 volume on a lattice of this header's grid, as
-        ``CAT_VolPartition -vox`` does (``write_resampled()`` in
-        Progs/CAT_VolPartition.c): the sform is this header's times the
-        lattice in single precision, the qform likewise if the header has
-        one, and the voxel size is ``vox``.  A header with neither gets an
-        sform.
+        ``CAT_VolPartition -vox`` does, through the function the binary
+        calls (``CAT_SegmentIOWriteLattice()``): the sform is this header's
+        times the lattice in single precision, the qform likewise if the
+        header has one, and the voxel size is ``vox``.  A header with
+        neither gets an sform, unless the lattice is that of the volume.
         """
-        cdef nifti_image *out
-        cdef mat44 A
+        cdef cnp.ndarray arr = np.asfortranarray(data, dtype=np.float32)
+        cdef int od[3]
+        cdef double start[3]
+        cdef double step[3]
         cdef double ovox[3]
-        cdef float dx, dy, dz
         cdef int k
+        self._check()
         lat = np.asarray(lattice, dtype=np.float64)
         if lat.shape != (4, 4):
             raise ValueError("lattice must be a 4x4 matrix")
-        memset(&A, 0, sizeof(A))
-        A.m[3][3] = 1.0
+        if arr.ndim != 3:
+            raise ValueError("a 3-D volume is written on a lattice")
         for k in range(3):
-            A.m[k][k] = <float><double>lat[k, k]
-            A.m[k][3] = <float><double>lat[k, 3]
+            od[k] = arr.shape[k]
+            step[k] = lat[k, k]
+            start[k] = lat[k, 3]
             ovox[k] = vox
-        out = nifti_copy_nim_info(self.nii)
-        if out == NULL:
-            raise MemoryError()
-        try:
-            out.sto_xyz = _mat44_product(self.nii.sto_xyz, A)
-            out.sto_ijk = nifti_mat44_inverse(out.sto_xyz)
-            if self.nii.qform_code > 0:
-                out.qto_xyz = _mat44_product(self.nii.qto_xyz, A)
-                out.qto_ijk = nifti_mat44_inverse(out.qto_xyz)
-                nifti_mat44_to_quatern(out.qto_xyz, &out.quatern_b,
-                                       &out.quatern_c, &out.quatern_d,
-                                       &out.qoffset_x, &out.qoffset_y,
-                                       &out.qoffset_z, &dx, &dy, &dz,
-                                       &out.qfac)
-            # voxel sizes alone cannot say where the lattice starts
-            if self.nii.sform_code <= 0 and self.nii.qform_code <= 0:
-                out.sform_code = 1  # NIFTI_XFORM_SCANNER_ANAT
-            self._write(path, data, DT_FLOAT32, out, ovox)
-        finally:
-            nifti_image_free(out)
+        spath = _nifti_check_output(path)
+        bpath = os.fsencode(spath)
+        if C.CAT_SegmentIOWriteLattice(bpath, <float *>cnp.PyArray_DATA(arr),
+                                       od, start, step, ovox, self.nii):
+            raise OSError(f"cannot write {spath} (libCAT writes .nii, "
+                          ".nii.gz and .hdr/.img)")
 
 
 def _nifti_read_float(path):

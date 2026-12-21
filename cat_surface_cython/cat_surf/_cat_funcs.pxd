@@ -469,8 +469,8 @@ cdef extern from "CAT_Amap.h":
               int pve, double weight_MRF, double *voxelsize,
               int niters_ICM, int verbose, int use_median,
               const double *mrf_class_weights, int use_multistep)
-    void Pve5(float *src, unsigned char *prob, unsigned char *label,
-              double *mean, int *dims)
+    int Pve5(float *src, unsigned char *prob, unsigned char *label,
+             double *mean, int *dims)
 
 cdef extern from "CAT_Bmap.h":
     void Bmap(float *src, unsigned char *label, unsigned char *prob,
@@ -588,6 +588,20 @@ cdef extern from "CAT_NiftiLib.h":
     int write_nifti_float_4d(const char *output_filename, float *image,
                              int data_type, double slope, int *dim, int nt,
                              double *vox, nifti_image *in_ptr)
+
+
+# ---------------------------------------------------------------------------
+# CAT_SegmentIO.h — what the segmentation tools share for their files
+# ---------------------------------------------------------------------------
+cdef extern from "CAT_SegmentIO.h":
+    int CAT_SegmentIOSameGrid(const nifti_image *a, const nifti_image *b)
+    int CAT_SegmentIOVoxelSize(const nifti_image *hdr, double vox[3])
+    void CAT_SegmentIODerivedHeader(nifti_image *hdr)
+    int CAT_SegmentIOCheckOutput(const char *file, int nifti)
+    int CAT_SegmentIOWriteLattice(const char *file, float *map,
+                                  const int odims[3], const double start[3],
+                                  const double step[3], const double vox[3],
+                                  const nifti_image *hdr)
 
 
 # ---------------------------------------------------------------------------
@@ -1088,6 +1102,8 @@ cdef extern from "CAT_Partition.h":
         CAT_PART_BRAINSTEM
         CAT_PART_GUARD_CORTEX
         CAT_PART_GUARD_MTL
+        CAT_PART_RESAMPLE_MAX_DIM
+        CAT_PART_RESAMPLE_MAX
         CAT_PART_OUT_LEFT
         CAT_PART_OUT_RIGHT
         CAT_PART_OUT_FILL

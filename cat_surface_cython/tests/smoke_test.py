@@ -1675,6 +1675,20 @@ def test_amap_rejects_bad_labels():
             check(f"{name} is a ValueError", False)
         except ValueError:
             check(f"{name} is a ValueError", True)
+    # Amap() checks its input itself now: a NaN in a labelled voxel used to
+    # make the levels of its lattice windows NaN, no iteration ran the class
+    # statistics of an empty lattice, and a voxel size of 0 divided by it
+    t1_nan = t1.copy()
+    t1_nan[16, 16, 16] = np.nan
+    for name, call in (
+            ("an intensity that is not finite in a labelled voxel",
+             lambda: cat_surf.vol_amap(t1_nan, labels)),
+            ("n_iters 0", lambda: cat_surf.vol_amap(t1, labels, n_iters=0)),
+            ("a voxel size of 0",
+             lambda: cat_surf.vol_amap(t1, labels, voxelsize=(1.0, 0.0, 1.0))),
+            ("tissues of negative intensity",
+             lambda: cat_surf.vol_amap(t1 - 5.0, labels))):
+        check(f"{name} is a ValueError", _raises(call, ValueError))
 
 
 def _write_annot(path, codes, table):
@@ -2468,6 +2482,11 @@ def test_vol_partition():
     check("cerebellum and brainstem are removed from both",
           lh[57, 50, 22] == 1 and rh[57, 50, 22] == 1 and lh[63, 50, 15] == 1 and
           rh[63, 50, 15] == 1 and lh[60, 50, 36] == 1 and rh[60, 50, 36] == 1)
+    one_side = label.copy()
+    one_side[61:] = 1.0
+    check("a label map with one hemisphere only is a RuntimeError, not the "
+          "atlas of the other side",
+          _raises(lambda: cat_surf.vol_partition(one_side, roles, vx), RuntimeError))
     check("info: the white matter of each map is a ball (Euler number 2), "
           "both hold the same amount, and the fills are reported",
           info["euler"] == [2, 2] and info["wm_ml"][0] > 1.0 and
@@ -2636,6 +2655,14 @@ def test_vol_partition_resample():
             ("a single slice",
              lambda: cat_surf.vol_partition_resample(lh[:, :, :1], vx, 0.5))):
         check(f"{name} raises ValueError", _raises(call, ValueError, TypeError))
+    # The size of the output is bounded in the library (32767 voxels along an
+    # axis, 2**28 in all), before it allocates.  Checked with a map that is
+    # small in either case -- 2 x 2 x 40000 voxels -- and never with a tiny
+    # vox: without the bound that call takes all the memory there is.
+    thin = np.full((2, 2, 40), 2.0, np.float32)
+    check("an output of more than 32767 voxels along an axis raises ValueError",
+          _raises(lambda: cat_surf.vol_partition_resample(thin, (0.5, 0.5, 500.0),
+                                                          0.5, 0.0), ValueError))
 
 
 def test_cli_vol_las():
@@ -2771,6 +2798,76 @@ def test_cli_vol_las():
                  (OSError,))):
             check(f"{name} raises {errors[0].__name__}",
                   _raises(call, *errors) and not os.path.exists(path("x.nii")))
+
+        # what the audit of 2026-12 found in the file handling
+        import struct
+        import warnings
+        from cat_surf import _vol
+
+        plain = cat_surf.vol_las(img, label, vx)["las"]
+        with open(path("notes.txt"), "w") as f:
+            f.write("keep me")
+        check("an output libCAT cannot write raises OSError, before the work "
+              "and without removing the file of that name",
+              _raises(lambda: cli.vol_las(t1, lab, las_file=path("notes.txt"),
+                                          global_file=path("x.nii")), OSError) and
+              open(path("notes.txt")).read() == "keep me" and
+              not os.path.exists(path("x.nii")))
+        with open(t1, "rb") as f:
+            raw = f.read()
+        with open(path("cut.nii"), "wb") as f:
+            f.write(raw[:352 + (len(raw) - 352) * 3 // 5])
+        check("a truncated image raises OSError instead of being read as zeros",
+              _raises(lambda: cli.vol_las(path("cut.nii"), lab, las_file=path("x.nii")),
+                      OSError) and not os.path.exists(path("x.nii")))
+        moved = affine.copy()
+        moved[0, 3] += 30.0
+        _write_nifti(path("label_moved.nii"), label, moved)
+        check("a label map of the same size somewhere else raises ValueError",
+              _raises(lambda: cli.vol_las(t1, path("label_moved.nii"),
+                                          las_file=path("x.nii")), ValueError) and
+              not os.path.exists(path("x.nii")))
+        _write_nifti_nd(path("iy_moved.nii"), world[:, :, :, None, :], moved)
+        check("... and so does an inverse deformation",
+              _raises(lambda: cli.vol_las(path("t1b.nii"), path("labelb.nii"),
+                                          las_file=path("x.nii"), subcortical=1,
+                                          atlas_file=path("atlas.nii"),
+                                          iy_file=path("iy_moved.nii")), ValueError) and
+              not os.path.exists(path("x.nii")))
+        # the display range and slice timing of the image say nothing about
+        # the normalised image: cal_max, cal_min at 124, slice_end at 120
+        ranged = bytearray(raw)
+        struct.pack_into("<ff", ranged, 124, 4095.0, 10.0)
+        struct.pack_into("<h", ranged, 120, 40)
+        with open(path("t1cal.nii"), "wb") as f:
+            f.write(bytes(ranged))
+        cli.vol_las(path("t1cal.nii"), lab, las_file=path("cal.nii"))
+        with open(path("cal.nii"), "rb") as f:
+            out = f.read()
+        check("the display range and slice timing of the image are not written "
+              "into its normalised image",
+              struct.unpack_from("<ff", out, 124) == (0.0, 0.0) and
+              struct.unpack_from("<h", out, 120)[0] == 0 and
+              np.array_equal(_read_nifti(path("cal.nii"))["data"], plain))
+        _write_nifti_nd(path("t4.nii"), np.stack([img, 0.5 * img], axis=-1)
+                        .astype(np.float32), affine)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cli.vol_las(path("t4.nii"), lab, las_file=path("t4las.nii"))
+        check("of an image with several volumes the first one is used, with a "
+              "warning",
+              len(caught) == 1 and "volumes" in str(caught[0].message) and
+              np.array_equal(_read_nifti(path("t4las.nii"))["data"], plain))
+        check("text is no number: peaks=\"123\" and pure=\"0.2\" raise ValueError",
+              _raises(lambda: cli.vol_las(t1, lab, las_file=path("x.nii"), peaks="123"),
+                      ValueError) and
+              _raises(lambda: cli.vol_las(t1, lab, las_file=path("x.nii"), pure="0.2"),
+                      ValueError) and not os.path.exists(path("x.nii")))
+        check("a header that was not read from a file raises instead of "
+              "crashing",
+              _raises(lambda: _vol._NiftiHeader().shape, ValueError) and
+              _raises(lambda: _vol._NiftiHeader().write(path("x.nii"), img),
+                      ValueError))
 
 
 def test_cli_vol_partition():
@@ -2908,6 +3005,24 @@ def test_cli_vol_partition():
                  (OSError,))):
             check(f"{name} raises {errors[0].__name__}",
                   _raises(call, *errors) and not os.path.exists(path("x.nii")))
+
+        # the same number of voxels is not the same grid
+        moved = affine.copy()
+        moved[1, 3] += 20.0
+        _write_nifti_nd(path("aseg_moved.nii"), aseg, moved)
+        check("an atlas of the same size somewhere else, without iy_file, "
+              "raises ValueError",
+              _raises(lambda: cli.vol_partition(lab, path("aseg_moved.nii"),
+                                                lh_file=path("x.nii")), ValueError) and
+              not os.path.exists(path("x.nii")))
+        with open(path("notes.txt"), "w") as f:
+            f.write("keep me")
+        check("an output libCAT cannot write raises OSError and leaves the "
+              "file of that name alone",
+              _raises(lambda: cli.vol_partition(lab, atl, lh_file=path("x.nii"),
+                                                rh_file=path("notes.txt")), OSError) and
+              open(path("notes.txt")).read() == "keep me" and
+              not os.path.exists(path("x.nii")))
 
 
 def main():

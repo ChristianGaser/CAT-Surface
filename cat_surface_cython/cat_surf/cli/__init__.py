@@ -117,6 +117,7 @@ from cat_surf import (
 )
 from cat_surf._vol import (
     _nifti_read_float,
+    _nifti_check_output,
     _las_options,
 )
 
@@ -520,7 +521,9 @@ def vol_amap(input_file, label_file, output_file=None, **kwargs):
     img = nib.load(input_file)
     label_img = nib.load(label_file)
     vol = img.get_fdata().astype(np.float32)
-    lab = label_img.get_fdata().astype(np.uint8)
+    # the labels are rounded by vol_amap, halves away from zero as
+    # CAT_VolAmap rounds them; a cast to uint8 would truncate 2.9 to 2
+    lab = label_img.get_fdata()
     vx = img.header.get_zooms()[:3]
     prob, lab_out, mean = _vol_amap(vol, lab, voxelsize=vx, **kwargs)
     if output_file is None:
@@ -1272,12 +1275,45 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
 # leaves it.  They need no nibabel.
 # ---------------------------------------------------------------------------
 
-def _read_positions(iy_file, shape, image_file):
-    """An inverse deformation as the binaries read it: (X, Y, Z, 3)."""
-    iy, _ = _nifti_read_float(iy_file)
-    if iy.shape[:3] != tuple(shape) or iy.shape[3] != 3:
+def _check_outputs(*paths):
+    """Every output of a mirror before the work, as the binaries check
+    theirs: a missing folder or a name libCAT cannot write stops it here."""
+    for path in paths:
+        if path is not None:
+            _nifti_check_output(path)
+
+
+def _first_volume(data, path):
+    """The first volume of a file, with a warning if it holds more."""
+    if data.shape[3] > 1:
+        warnings.warn(f"{path} holds {data.shape[3]} volumes; the first one "
+                      "is used.", stacklevel=3)
+    return data[..., 0]
+
+
+def _require_grid(hdr, other, image_file, path):
+    """Raise unless ``other`` lies on the grid of the image: the same
+    voxels, not only as many (``CAT_SegmentIOSameGrid()``)."""
+    differ = hdr.same_grid(other)
+    if differ == 1:
+        raise ValueError(f"{image_file} and {path} differ in their "
+                         "dimensions.")
+    if differ:
+        raise ValueError(f"{image_file} and {path} have the same dimensions "
+                         "but lie on different grids (orientation or "
+                         "position).")
+
+
+def _read_positions(iy_file, hdr, image_file):
+    """An inverse deformation as the binaries read it: (X, Y, Z, 3), on the
+    grid of the image with header ``hdr``."""
+    iy, ihdr = _nifti_read_float(iy_file)
+    differ = hdr.same_grid(ihdr)
+    if differ or iy.shape[3] != 3:
+        detail = (": the dimensions agree, orientation or position do not"
+                  if differ == 2 and iy.shape[3] == 3 else "")
         raise ValueError(f"{iy_file} must hold three volumes on the grid of "
-                         f"{image_file}.")
+                         f"{image_file}{detail}.")
     # the reader returns NaN as 0, so a voxel without a position, which the
     # file holds as NaN, reads as the origin of the template
     lost = (iy[..., 0] == 0) & (iy[..., 1] == 0) & (iy[..., 2] == 0)
@@ -1373,18 +1409,20 @@ def vol_las(t1_file, label_file, las_file=None, global_file=None,
     if (atlas_file is None) != (iy_file is None):
         raise ValueError("atlas_file and iy_file belong together.")
 
+    _check_outputs(las_file, global_file, fields_file, samples_file)
+
     src, hdr = _nifti_read_float(t1_file)
-    src = src[..., 0]
-    label = _nifti_read_float(label_file)[0][..., 0]
-    if label.shape != src.shape:
-        raise ValueError(f"{t1_file} and {label_file} differ in their "
-                         "dimensions.")
+    src = _first_volume(src, t1_file)
+    label, lhdr = _nifti_read_float(label_file)
+    _require_grid(hdr, lhdr, t1_file, label_file)
+    label = label[..., 0]
     vx = hdr.voxelsize
+    hdr.derived()   # it is the header of the outputs from here on
 
     atlas = None
     if atlas_file is not None:
         a8, ahdr = _read_labels(atlas_file, np.uint8)
-        iy = _read_positions(iy_file, src.shape, t1_file)
+        iy = _read_positions(iy_file, hdr, t1_file)
         atlas = _vol_las_atlas_to_image(a8, iy, ahdr.world2vox)
         del iy
 
@@ -1392,10 +1430,10 @@ def vol_las(t1_file, label_file, las_file=None, global_file=None,
     if simple:
         cls = []
         if prob_file is not None:
-            p, _ = _nifti_read_float(prob_file)
-            if p.shape[:3] != src.shape or p.shape[3] < 3:
-                raise ValueError(f"{prob_file} must hold at least three "
-                                 f"volumes on the grid of {t1_file}.")
+            p, phdr = _nifti_read_float(prob_file)
+            _require_grid(hdr, phdr, t1_file, prob_file)
+            if p.shape[3] < 3:
+                raise ValueError(f"{prob_file} must hold at least 3 volumes.")
             # probabilities of 0..1 or classes of 0..255
             scale = 1.0 if p[..., :3].max() > 1.5 else 255.0
             for k in range(3):
@@ -1496,21 +1534,28 @@ def vol_partition(label_file, atlas_file, lh_file=None, rh_file=None,
             and border >= 0.0):
         raise ValueError("vox and border must be >= 0.")
 
+    _check_outputs(lh_file, rh_file, parts_file)
+
     label, hdr = _nifti_read_float(label_file)
-    label = label[..., 0]
+    label = _first_volume(label, label_file)
     vx = hdr.voxelsize
+    hdr.derived()   # it is the header of the outputs from here on
     iy = None
     if iy_file is not None:
-        iy = _read_positions(iy_file, label.shape, label_file)
+        iy = _read_positions(iy_file, hdr, label_file)
 
     def on_label_grid(path):
         a16, ahdr = _read_labels(path, np.uint16)
         if iy is not None:
             return _vol_partition_atlas_to_image(a16, iy, ahdr.world2vox)
-        if a16.shape != label.shape:
+        # the same lattice, not only as many voxels
+        differ = hdr.same_grid(ahdr)
+        if differ:
+            detail = (" (same dimensions, other orientation or position)"
+                      if differ == 2 else "")
             raise ValueError(f"{path} does not lie on the grid of the label "
-                             "map; give iy_file for an atlas in template "
-                             "space.")
+                             f"map{detail}; give iy_file for an atlas in "
+                             "template space.")
         return a16
 
     roles = _vol_partition_roles_aseg(on_label_grid(atlas_file))
