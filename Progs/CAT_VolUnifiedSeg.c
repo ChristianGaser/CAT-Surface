@@ -73,7 +73,7 @@ static ArgvInfo argTable[] = {
     {"-las", ARGV_STRING, (char *)1, (char *)&las_file,
      "Write the locally normalised image (background 0, CSF 1/3, GM 2/3, WM 1):\n\t\t\tthe local adaptive segmentation of CAT_VolLas with its defaults, from\n\t\t\tthe bias-corrected image and the label map."},
     {"-las-simple", ARGV_CONSTANT, (char *)1, (char *)&las_simple,
-     "With -las: the simplified LAS of CAT12 (cat_main_LASsimple.m) from the\n\t\t\tclass maps instead, as CAT_VolLas -simple."},
+     "With -las: the simplified LAS of CAT12 (cat_main_LASsimple.m) from the\n\t\t\tclass maps instead.  Its peaks are the intensities of the pure tissues\n\t\t\tof the partial volume model, as CAT hands it SPM's Gaussians;\n\t\t\tCAT_VolLas -simple estimates them from the classes unless it is given\n\t\t\t-peaks."},
     {NULL, ARGV_HELP, NULL, NULL, "Options:"},
     {"-sanlm", ARGV_CONSTANT, (char *)1, (char *)&opts.sanlm,
      "Segment the image denoised with the SANLM filter; the parameters are still\n\t\t\testimated from the image as it came."},
@@ -248,7 +248,7 @@ main(int argc, char *argv[])
     unsigned char *prob = NULL, *pve = NULL, *mask = NULL;
     nifti_image *hdr_in = NULL, *hdr_tpl = NULL;
     double mat[16], tmat[16], Aff[16], vox[3], tvox[3];
-    int dims[3], d2[3], tdims[3], k, nvol, ret;
+    int dims[3], d2[3], tdims[3], k, nvol = 1, ret;
     CAT_UnifiedSegResult res;
     size_t n, nt, i;
 
@@ -289,51 +289,34 @@ main(int argc, char *argv[])
     opts.affine_mode = affine_fixed ? CAT_USEG_AFFINE_FIXED
                                     : (affine_refine ? CAT_USEG_AFFINE_REFINE : CAT_USEG_AFFINE_ESTIMATE);
 
+    /* every output, before minutes of work and not after them */
+    {
+        const char *const volumes[] = {prob_file, label_file, pve_file, corrected_file, bias_file,
+                                       y_file,    iy_file,    jac_file, las_file};
+
+        for (k = 0; k < (int)(sizeof(volumes) / sizeof(volumes[0])); k++)
+            if (volumes[k] && CAT_SegmentIOCheckOutput(volumes[k], 1))
+                exit(EXIT_FAILURE);
+        if (params_file && CAT_SegmentIOCheckOutput(params_file, 0))
+            exit(EXIT_FAILURE);
+    }
+
     /* the image */
-    src = read_map(argv[1], dims, NULL, &hdr_in);
+    src = read_map(argv[1], dims, &nvol, &hdr_in);
+    if (nvol > 1)
+        fprintf(stderr, "Note: %s holds %d volumes; the first one is segmented.\n", argv[1],
+                nvol);
     CAT_SegmentIOMatrix(hdr_in, mat);
-    vox[0] = hdr_in->dx;
-    vox[1] = hdr_in->dy;
-    vox[2] = hdr_in->dz;
+    (void)CAT_SegmentIOVoxelSize(hdr_in, vox);
+    CAT_SegmentIODerivedHeader(hdr_in); /* it is the header of the outputs from here on */
     n = (size_t)dims[0] * dims[1] * dims[2];
 
-    /* the templates */
-    for (k = 0; k < CAT_SHOOT_NTEMPLATES; k++)
-    {
-        nifti_image *h;
-        char *tn = (argc == 3) ? CAT_SegmentIOTemplateName(argv[2], k) : NULL;
-        const char *name = (argc == 3) ? tn : argv[2 + k];
-        if (!name)
-        {
-            fprintf(stderr, "Error: %s does not name a series (no _0_); give all %d templates.\n",
-                    argv[2], CAT_SHOOT_NTEMPLATES);
-            exit(EXIT_FAILURE);
-        }
-        tpl[k] = read_map(name, d2, &nvol, &h);
-        if (nvol != CAT_USEG_NCLASSES)
-        {
-            fprintf(stderr, "Error: %s holds %d volumes, not the %d classes.\n", name, nvol,
-                    CAT_USEG_NCLASSES);
-            exit(EXIT_FAILURE);
-        }
-        if (k == 0)
-        {
-            memcpy(tdims, d2, sizeof(tdims));
-            CAT_SegmentIOMatrix(h, tmat);
-            hdr_tpl = h;
-        }
-        else
-        {
-            if (d2[0] != tdims[0] || d2[1] != tdims[1] || d2[2] != tdims[2])
-            {
-                fprintf(stderr, "Error: the templates differ in size.\n");
-                exit(EXIT_FAILURE);
-            }
-            nifti_image_free(h);
-        }
-        if (opts.verbose) printf("level %d: template %s\n", k, name);
-        free(tn);
-    }
+    /* the templates: all on one grid, each with the six classes */
+    if (CAT_SegmentIOReadSeries((const char *const *)(argv + 2), argc - 2, CAT_SHOOT_NTEMPLATES,
+                                CAT_USEG_NCLASSES, CAT_USEG_NCLASSES, tpl, tdims, tmat, &hdr_tpl,
+                                0, opts.verbose ? "template" : NULL))
+        exit(EXIT_FAILURE);
+    CAT_SegmentIODerivedHeader(hdr_tpl); /* the header of -y and -jac */
     nt = (size_t)tdims[0] * tdims[1] * tdims[2];
 
     /* the templates of the second registration */
@@ -345,42 +328,18 @@ main(int argc, char *argv[])
             fprintf(stderr, "Note: no Template_*_GS beside the templates: the deformation uses "
                             "the GM and WM of the six-class series, which deform less like "
                             "CAT's (-deform-template).\n");
-        for (k = 0; dfirst && k < CAT_SHOOT_NTEMPLATES; k++)
+        else
         {
-            nifti_image *h;
-            double dm[16];
-            char *name = CAT_SegmentIOSeriesName(dfirst, k);
-            int j;
-            if (!name)
-            {
-                fprintf(stderr, "Error: %s does not name %d templates (no _0_ and no commas).\n",
-                        dfirst, CAT_SHOOT_NTEMPLATES);
+            const char *const series[1] = {dfirst};
+
+            if (CAT_SegmentIOReadSeries(series, 1, CAT_SHOOT_NTEMPLATES, 2, 0, dtpl, tdims, tmat,
+                                        NULL, 1, opts.verbose ? "deformation template" : NULL))
                 exit(EXIT_FAILURE);
-            }
-            dtpl[k] = read_map(name, d2, &nvol, &h);
-            CAT_SegmentIOMatrix(h, dm);
-            nifti_image_free(h);
-            if (d2[0] != tdims[0] || d2[1] != tdims[1] || d2[2] != tdims[2] || nvol < 2)
-            {
-                fprintf(stderr, "Error: %s is not on the grid of the templates or has no GM and "
-                                "WM.\n", name);
-                exit(EXIT_FAILURE);
-            }
-            for (j = 0; j < 12; j++)
-                if (fabs(dm[j] - tmat[j]) > 1e-3)
-                {
-                    fprintf(stderr, "Error: %s is not on the grid of the templates.\n", name);
-                    exit(EXIT_FAILURE);
-                }
-            if (opts.verbose) printf("deformation level %d: template %s\n", k, name);
-            free(name);
         }
         have_dtpl = (dfirst != NULL);
         if (dfirst != deform_tpl_file) free(dfirst);
     }
-    tvox[0] = hdr_tpl->dx;
-    tvox[1] = hdr_tpl->dy;
-    tvox[2] = hdr_tpl->dz;
+    (void)CAT_SegmentIOVoxelSize(hdr_tpl, tvox);
 
     if (affine_file && read_matrix(affine_file, Aff))
     {
@@ -389,10 +348,16 @@ main(int argc, char *argv[])
     }
     if (mask_file)
     {
-        float *m = read_map(mask_file, d2, NULL, NULL);
-        if (d2[0] != dims[0] || d2[1] != dims[1] || d2[2] != dims[2])
+        nifti_image *hdr_mask = NULL;
+        float *m = read_map(mask_file, d2, NULL, &hdr_mask);
+        const int differ = CAT_SegmentIOSameGrid(hdr_in, hdr_mask);
+
+        nifti_image_free(hdr_mask);
+        if (differ)
         {
-            fprintf(stderr, "Error: %s is not on the image grid.\n", mask_file);
+            fprintf(stderr, "Error: %s is not on the image grid%s.\n", mask_file,
+                    (differ == 2) ? ": the dimensions agree, orientation or position do not"
+                                  : "");
             exit(EXIT_FAILURE);
         }
         mask = (unsigned char *)malloc(n);
@@ -451,6 +416,12 @@ main(int argc, char *argv[])
         exit(EXIT_FAILURE);
     if (jac_file && !write_nifti_float(jac_file, jac, DT_FLOAT32, 1.0, tdims, tvox, hdr_tpl))
         exit(EXIT_FAILURE);
+    /* the parameters before the local normalisation, which can still fail */
+    if (params_file && CAT_UnifiedSegWriteJson(params_file, &res, &opts, argv[1], argv[2]))
+    {
+        fprintf(stderr, "Error writing %s.\n", params_file);
+        exit(EXIT_FAILURE);
+    }
     if (las_file)
     {
         float *las = (float *)malloc(sizeof(float) * n);
@@ -461,6 +432,22 @@ main(int argc, char *argv[])
         {
             fprintf(stderr, "Error: out of memory.\n");
             exit(EXIT_FAILURE);
+        }
+        /* What the mask takes out carries no data here either, as in
+           CAT_Segment(): it is no sample of a tissue level.  -corrected and
+           -prob are written, so their buffers can lose those voxels: the
+           image for CAT_Las(), which maps a voxel that is not finite to 0,
+           the classes for the simplified LAS, which samples by class. */
+        if (mask)
+        {
+            for (i = 0; i < n; i++)
+                if (!mask[i])
+                {
+                    if (las_simple)
+                        prob[i] = prob[n + i] = prob[2 * n + i] = 0;
+                    else
+                        corrected[i] = (float)NAN;
+                }
         }
         if (las_simple)
         {
@@ -492,11 +479,6 @@ main(int argc, char *argv[])
         if (!write_nifti_float(las_file, las, DT_FLOAT32, 1.0, dims, vox, hdr_in))
             exit(EXIT_FAILURE);
         free(las);
-    }
-    if (params_file && CAT_UnifiedSegWriteJson(params_file, &res, &opts, argv[1], argv[2]))
-    {
-        fprintf(stderr, "Error writing %s.\n", params_file);
-        exit(EXIT_FAILURE);
     }
     CAT_UnifiedSegResultFree(&res);
     free(src);

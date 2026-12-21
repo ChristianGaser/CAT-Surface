@@ -29,27 +29,35 @@ extern "C"
     give the same result within 0.0005 of Dice. */
 #define CAT_SEGMENT_NO_TISSUE 1.05
 
+/** Smallest voxel size in mm that CAT_SegmentOpts::vox takes, apart from 0
+    for the grid of the image.  A hemisphere at 0.1 mm is already 2 * 10^9
+    voxels; anything below is a typing error (0.05 for 0.5 asks for 46 GB),
+    and it is refused before the unified segmentation runs instead of after
+    it. */
+#define CAT_SEGMENT_VOX_MIN 0.1
+
     /**
      * \brief Options of CAT_SegmentAmap().  Initialise with
      *        CAT_SegmentAmapOptionsInit().
      */
     typedef struct
     {
-        int n_iters;     /**< largest number of iterations of the estimation,
-                              which stops when the likelihood no longer
-                              changes (after 10 to 20 on real images) */
+        int n_iters;     /**< largest number of iterations of the estimation.
+                              Its stop rule (that of CAT12) counts every
+                              iteration in which the likelihood did not
+                              improve by 1e-4 and ends at the third, so it
+                              usually stops before the labels have settled:
+                              after 7 on IXI199 */
         int sub;         /**< distance in mm of the points the local means and
                               variances of the tissues are estimated at (64,
                               as in CAT12).  A distance beyond the size of
                               the brain is one estimate for all of it.  The
                               tissue volumes depend on it: grey matter by up
-                              to 47 ml between 32 mm and one estimate.  Keep
-                              it at 16 voxels or more: a lattice point with
-                              fewer than AMAP_MIN_VOXELS + 1 voxels of a
-                              tissue has no level for it, and the first
-                              labelling then takes that of the voxel before
-                              (8 voxels on the test phantom: 2600 CSF voxels
-                              become grey matter) */
+                              to 47 ml between 32 mm and one estimate.  A
+                              lattice point with fewer than AMAP_MIN_VOXELS
+                              + 1 voxels of a tissue has no level for it and
+                              takes that of the voxel before, or of the
+                              tissue over the whole brain */
         double mrf;      /**< weight of the Markov random field (0: none) */
         int n_iters_icm; /**< iterations of the iterated conditional modes,
                               with mrf > 0 */
@@ -77,16 +85,18 @@ extern "C"
                                         the global mapping through the tissue
                                         peaks alone */
         int amap;                  /**< 1: AMAP on the locally normalised image
-                                        gives the final label map; 0: the
-                                        label map of the unified segmentation
-                                        is the final one */
+                                        gives the final label map; 0 (the
+                                        default): the label map of the
+                                        unified segmentation is the final
+                                        one */
         CAT_SegmentAmapOpts amap_opts; /**< its settings */
         CAT_PartitionOptions part; /**< the partition into hemispheres */
         double vox;                /**< voxel size in mm of the hemisphere
                                         maps, which are cropped to the
                                         hemisphere (0.5, what the surface
                                         tools work on); 0: the grid of the
-                                        image */
+                                        image; otherwise at least
+                                        CAT_SEGMENT_VOX_MIN */
         double border;             /**< with vox > 0: margin in mm around the
                                         hemisphere */
         int verbose;               /**< 1: the stages and their summaries; it
@@ -210,8 +220,9 @@ extern "C"
      *  - voxels of the brain without data (not finite or not above 0) take
      *    no part and keep their initial label, where CAT12 fills them with
      *    noise;
-     *  - the label map is computed in single precision from the fractions,
-     *    not in 255 steps;
+     *  - the label of a mixed voxel follows from its intensity between the
+     *    two tissue means, computed in double and stored in single
+     *    precision, not in the 255 steps of Pve5();
      *  - with opt->limit the result only replaces the initial label where
      *    that holds grey or white matter.
      *
@@ -254,7 +265,8 @@ extern "C"
      *    deformation to template space.
      * 2. CAT_Las() on the bias-corrected image and that label map: tissue
      *    levels that vary over the image (opts->las; strength 0 is the
-     *    global mapping).
+     *    global mapping).  It runs only if AMAP runs or the las output is
+     *    asked for.
      * 3. CAT_SegmentAmap() on the locally normalised image (opts->amap): the
      *    final label map.  Without it the label map of stage 1 is final.
      * 4. With an atlas: the atlases are brought onto the image through the
@@ -305,13 +317,20 @@ extern "C"
      *                        holds nothing that has to be freed
      * \return 0 on success, 1 for invalid arguments (those of the local
      *         normalisation and the partition are only found by their
-     *         stages, after the unified segmentation has run), 2 if memory
-     *         ran out (for the buffers of this function and of the unified
-     *         segmentation; the other stages end the process), 3 if the
-     *         unified segmentation failed, 4 if the local normalisation
-     *         failed (a tissue has no samples), 5 if AMAP failed, 6 if the
-     *         partition failed (the atlas names no hemisphere on the image,
-     *         or nothing is left of one)
+     *         stages, after the unified segmentation has run, as is a
+     *         hemisphere map of more than CAT_PART_RESAMPLE_MAX voxels at
+     *         opts->vox), 2 if memory
+     *         ran out (for the buffers of this function, of the unified
+     *         segmentation, of CAT_SegmentAmap() and of the resampling;
+     *         CAT_Las(), CAT_Partition() and Amap() end the process
+     *         instead), 3 if the unified segmentation failed, 4 if the
+     *         local normalisation failed (a tissue has no samples), 5 if
+     *         AMAP failed, 6 if the partition found no two hemispheres
+     *         (the atlas names no left or no right side in aseg numbering,
+     *         which is found before the unified segmentation runs, or none
+     *         on the image; a side holds no tissue, or less than the atlas
+     *         has deep nuclei there; the two sides are not connected; or
+     *         nothing above CSF is left of a hemisphere map)
      */
     int CAT_Segment(const float *src, const int dims[3], const double mat[16],
                     const double voxelsize[3], const CAT_SegmentPriors *priors,

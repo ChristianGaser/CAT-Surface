@@ -36,7 +36,7 @@ wall_time(void)
  */
 void CAT_SegmentAmapOptionsInit(CAT_SegmentAmapOpts *opt)
 {
-    opt->n_iters = 50; /* a limit: Amap() stops when it has converged, after 10 to 20 */
+    opt->n_iters = 50; /* a limit: Amap()'s own stop rule ends earlier (7 on IXI199) */
     opt->sub = 64;     /* as CAT12 (cat_main_amap1639.m) */
     opt->mrf = 0.0;
     opt->n_iters_icm = 50;
@@ -104,11 +104,10 @@ label_fractions(double l, double f[3])
  *        as CAT12 runs it after LAS (cat_main_amap1639.m).
  *
  * The brain is where the initial label is at least 0.5.  Amap() runs on its
- * bounding box with a margin of one voxel (it does not classify the outermost
- * layer of a volume), from the rounded labels, with partial volumes.  The
- * label of a mixed voxel is computed here, in single precision, the way
- * Pve5() computes it in 255 steps: by the position of its intensity between
- * the means of the two tissues.  With opt->limit the initial label stays
+ * bounding box with a margin of one voxel, from the rounded labels, with
+ * partial volumes.  The label of a mixed voxel is computed here, in double
+ * and stored in single precision, the way Pve5() computes it in 255 steps:
+ * by the position of its intensity between the means of the two tissues.  With opt->limit the initial label stays
  * wherever it holds no grey or white matter.  A brain voxel without data
  * (not finite, or not above 0) takes no part and keeps its initial label.
  *
@@ -364,8 +363,34 @@ add_roles(const unsigned short *atlas, const int adims[3], const double world2vo
     return 0;
 }
 
+/* Whether an atlas, in its own space, holds labels of both hemispheres in
+   FreeSurfer's aseg numbering.  An atlas with another numbering fails the
+   partition, and this says so before the unified segmentation has run. */
+static int
+atlas_names_sides(const unsigned short *atlas, const int adims[3])
+{
+    const size_t an = (size_t)adims[0] * adims[1] * adims[2];
+    unsigned short roles[1024];
+    size_t i, j, m;
+    int left = 0, right = 0;
+
+    for (i = 0; i < an && !(left && right); i += m)
+    {
+        m = (an - i < 1024) ? an - i : 1024;
+        memset(roles, 0, sizeof(unsigned short) * m);
+        CAT_PartitionRolesAseg(atlas + i, m, roles);
+        for (j = 0; j < m; j++)
+        {
+            left |= (roles[j] & CAT_PART_LEFT) != 0;
+            right |= (roles[j] & CAT_PART_RIGHT) != 0;
+        }
+    }
+    return left && right;
+}
+
 /* A hemisphere map on voxels of vox mm, or as it is (vox 0); map is taken
-   over or freed.  Returns 0, 2 if memory ran out, 6 if the map is empty. */
+   over or freed.  Returns 0, 1 if the lattice is refused, 2 if memory ran
+   out, 6 if the map is empty. */
 static int
 finish_hemi(float *map, const int dims[3], const double voxelsize[3], double vox,
             double border, CAT_SegmentHemi *h)
@@ -388,6 +413,8 @@ finish_hemi(float *map, const int dims[3], const double voxelsize[3], double vox
     free(map);
     if (rc == 3)
         return 2;
+    if (rc == 1)
+        return 1;
     return rc ? 6 : 0;
 }
 
@@ -423,13 +450,21 @@ finish_hemi(float *map, const int dims[3], const double voxelsize[3], double vox
  * \param res       (out) summary and hemisphere maps; release with
  *                        CAT_SegmentResultFree().  After a failure it holds
  *                        nothing that has to be freed
- * \return 0 on success, 1 invalid arguments (those of the local
+ * \return 0 on success, 1 for invalid arguments (those of the local
  *         normalisation and the partition are only found by their stages,
- *         after the unified segmentation has run), 2 out of memory (for the
- *         buffers of this function and of the unified segmentation; the
- *         other stages end the process), 3 the unified segmentation failed,
- *         4 the local normalisation failed, 5 AMAP failed, 6 the partition
- *         failed
+ *         after the unified segmentation has run, as is a hemisphere map of
+ *         more than CAT_PART_RESAMPLE_MAX voxels at opts->vox), 2 if memory
+ *         ran out (for
+ *         the buffers of this function, of the unified segmentation, of
+ *         CAT_SegmentAmap() and of the resampling; CAT_Las(),
+ *         CAT_Partition() and Amap() end the process instead), 3 if the
+ *         unified segmentation failed, 4 if the local normalisation failed
+ *         (a tissue has no samples), 5 if AMAP failed, 6 if the partition
+ *         found no two hemispheres (the atlas names no left or no right side
+ *         in aseg numbering, which is found before the unified segmentation
+ *         runs, or none on the image; a side holds no tissue, or less than
+ *         the atlas has deep nuclei there; the two sides are not connected;
+ *         or nothing above CSF is left of a hemisphere map)
  */
 int CAT_Segment(const float *src, const int dims[3], const double mat[16],
                 const double voxelsize[3], const CAT_SegmentPriors *priors,
@@ -458,8 +493,16 @@ int CAT_Segment(const float *src, const int dims[3], const double mat[16],
     else
         CAT_SegmentOptionsInit(&o);
     if (dims[0] < 2 || dims[1] < 2 || dims[2] < 2 || !isfinite(o.vox) || o.vox < 0.0 ||
-        !isfinite(o.border) || o.border < 0.0)
+        (o.vox > 0.0 && o.vox < CAT_SEGMENT_VOX_MIN) || !isfinite(o.border) || o.border < 0.0)
         return 1;
+    /* an atlas that cannot give two hemispheres: now, not after a minute */
+    if (priors->atlas)
+    {
+        if (priors->adims[0] < 1 || priors->adims[1] < 1 || priors->adims[2] < 1)
+            return 1;
+        if (!atlas_names_sides(priors->atlas, priors->adims))
+            return 6;
+    }
     /* before the unified segmentation runs, not after it */
     if (o.amap && (o.amap_opts.n_iters < 1 || o.amap_opts.sub < 1 || !(o.amap_opts.mrf >= 0.0) ||
                    o.amap_opts.n_iters_icm < 0))
@@ -616,7 +659,10 @@ int CAT_Segment(const float *src, const int dims[3], const double mat[16],
     }
     if (o.amap)
     {
-        /* AMAP's label holds two tissues at most, so it says the fractions */
+        /* AMAP's label holds two tissues at most, so it says the fractions.
+           Where the limit kept the label of the unified segmentation that
+           is a posterior mean, read here as two tissues as well: about
+           1.7 ml of tissue counted as CSF on a 1 mm brain. */
         for (i = 0; i < n; i++)
         {
             double f[3];
@@ -774,7 +820,7 @@ int CAT_SegmentWriteJson(const char *file, const CAT_SegmentResult *res,
     fprintf(fp, "},\n  \"amap\": {\"done\": %d", res->amap_done);
     if (res->amap_done)
     {
-        fprintf(fp, ", \"iterations\": %d, \"sub_mm\": %d, \"mrf\": %g, \"limit\": %d, ",
+        fprintf(fp, ", \"max_iterations\": %d, \"sub_mm\": %d, \"mrf\": %g, \"limit\": %d, ",
                 o.amap_opts.n_iters, o.amap_opts.sub, o.amap_opts.mrf, o.amap_opts.limit);
         json_triple(fp, "mean", res->amap_mean, ", ");
         fprintf(fp, "\"changed_ml\": %.3f, \"limited_ml\": %.3f", res->amap_changed_ml,
