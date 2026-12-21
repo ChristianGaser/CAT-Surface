@@ -14,6 +14,7 @@
 #include "ParseArgv.h"
 #include "CAT_NiftiLib.h"
 #include "CAT_Las.h"
+#include "CAT_SegmentIO.h"
 #include "CAT_ArgvCheck.h"
 
 static char *las_file = NULL;
@@ -115,7 +116,7 @@ static ArgvInfo argTable[] = {
     {NULL, ARGV_END, NULL, NULL, NULL}
 };
 
-static const char synopsis[] = "[options] -las <las.nii> <t1.nii> <label.nii>";
+static const char synopsis[] = "[options] <t1.nii> <label.nii>";
 
 static const char description[] = "\
 Local adaptive segmentation (LAS): local intensity normalisation of a\n\
@@ -140,36 +141,48 @@ Examples:\n\
 
 static const CAT_Usage usage = {synopsis, description, argTable};
 
+/* Read a volume or exit; the message comes from the reader. */
 static float *
 read_volume(const char *file, int dims[3], int *nvol, nifti_image **hdr)
 {
-    float *data = NULL;
-    nifti_image *nii = read_nifti_float(file, &data, 0);
+    float *data = CAT_SegmentIORead(file, dims, nvol, hdr);
 
-    if (!nii)
+    if (!data)
+        exit(EXIT_FAILURE);
+    return data;
+}
+
+/* Read a volume that has to lie on the grid of the image, or exit. */
+static float *
+read_on_grid(const char *prog, const char *file, const nifti_image *hdr, const char *image,
+             int nmin, int *nvol)
+{
+    nifti_image *h = NULL;
+    int d[3], differ;
+    float *data = read_volume(file, d, nvol, &h);
+
+    differ = CAT_SegmentIOSameGrid(hdr, h);
+    nifti_image_free(h);
+    if (differ || (nvol && *nvol < nmin))
     {
-        fprintf(stderr, "Error reading %s.\n", file);
+        if (differ == 1)
+            fprintf(stderr, "%s: %s and %s differ in their dimensions.\n", prog, image, file);
+        else if (differ)
+            fprintf(stderr, "%s: %s and %s have the same dimensions but lie on different grids "
+                            "(orientation or position).\n", prog, image, file);
+        else
+            fprintf(stderr, "%s: %s must hold at least %d volumes.\n", prog, file, nmin);
         exit(EXIT_FAILURE);
     }
-    dims[0] = nii->nx;
-    dims[1] = nii->ny;
-    dims[2] = nii->nz;
-    if (nvol)
-        *nvol = (nii->nt > 1 ? nii->nt : 1) * (nii->nu > 1 ? nii->nu : 1) *
-                (nii->nv > 1 ? nii->nv : 1) * (nii->nw > 1 ? nii->nw : 1);
-    if (hdr)
-        *hdr = nii;
-    else
-        nifti_image_free(nii);
     return data;
 }
 
 int main(int argc, char *argv[])
 {
-    nifti_image *hdr = NULL, *ahdr = NULL;
+    nifti_image *hdr = NULL;
     float *src, *label, *las = NULL, *global = NULL, *fields = NULL;
     unsigned char *samples = NULL, *atlas = NULL;
-    int dims[3], d2[3], rc, k;
+    int dims[3], rc, k, nvol = 1;
     double vox[3];
     size_t n, i;
     CAT_LasResult res;
@@ -209,34 +222,34 @@ int main(int argc, char *argv[])
         if (!isfinite(opt.peaks[k]) || opt.peaks[k] < 0.0)
             cat_usage_error(argv[0], &usage, "-peaks must be three numbers >= 0.");
 
-    src = read_volume(argv[1], dims, NULL, &hdr);
-    label = read_volume(argv[2], d2, NULL, NULL);
-    if (d2[0] != dims[0] || d2[1] != dims[1] || d2[2] != dims[2])
+    /* every output, before the work and not after it */
     {
-        fprintf(stderr, "%s: %s and %s differ in their dimensions.\n", argv[0], argv[1], argv[2]);
-        exit(EXIT_FAILURE);
+        const char *const volumes[] = {las_file, global_file, fields_file, samples_file};
+
+        for (k = 0; k < (int)(sizeof(volumes) / sizeof(volumes[0])); k++)
+            if (volumes[k] && CAT_SegmentIOCheckOutput(volumes[k], 1))
+                exit(EXIT_FAILURE);
     }
+
+    src = read_volume(argv[1], dims, &nvol, &hdr);
+    if (nvol > 1)
+        fprintf(stderr, "Note: %s holds %d volumes; the first one is used.\n", argv[1], nvol);
+    label = read_on_grid(argv[0], argv[2], hdr, argv[1], 1, NULL);
     n = (size_t)dims[0] * dims[1] * dims[2];
-    vox[0] = fabs(hdr->dx);
-    vox[1] = fabs(hdr->dy);
-    vox[2] = fabs(hdr->dz);
+    (void)CAT_SegmentIOVoxelSize(hdr, vox);
+    CAT_SegmentIODerivedHeader(hdr); /* it is the header of the outputs from here on */
 
     if (atlas_file)
     {
-        int adims[3], nvol = 1;
-        float *a = read_volume(atlas_file, adims, NULL, &ahdr);
-        float *iy = read_volume(iy_file, d2, &nvol, NULL);
-        const size_t an = (size_t)adims[0] * adims[1] * adims[2];
-        unsigned char *a8;
+        int adims[3];
         double w2v[16];
-        int r, c;
+        unsigned short *a16 = CAT_SegmentIOReadAtlas(atlas_file, adims, w2v);
+        float *iy = a16 ? CAT_SegmentIOReadInverseDeformation(iy_file, hdr, argv[1]) : NULL;
+        const size_t an = a16 ? (size_t)adims[0] * adims[1] * adims[2] : 0;
+        unsigned char *a8;
 
-        if (d2[0] != dims[0] || d2[1] != dims[1] || d2[2] != dims[2] || nvol != 3)
-        {
-            fprintf(stderr, "%s: %s must hold three volumes on the grid of %s.\n", argv[0],
-                    iy_file, argv[1]);
+        if (!a16 || !iy)
             exit(EXIT_FAILURE);
-        }
         a8 = (unsigned char *)malloc(an);
         atlas = (unsigned char *)malloc(n);
         if (!a8 || !atlas)
@@ -244,21 +257,13 @@ int main(int argc, char *argv[])
             fprintf(stderr, "%s: Memory allocation error.\n", argv[0]);
             exit(EXIT_FAILURE);
         }
+        /* CAT's atlas of major structures has labels below 256 */
         for (i = 0; i < an; i++)
-            a8[i] = (a[i] > 0.0f && a[i] < 255.5f) ? (unsigned char)floor(a[i] + 0.5f) : 0;
-        for (r = 0; r < 4; r++)
-            for (c = 0; c < 4; c++)
-                w2v[4 * r + c] = (double)ahdr->sto_ijk.m[r][c];
-        /* the reader returns NaN as 0, so a voxel without a position, which
-           the file holds as NaN, reads as the origin of the template */
-        for (i = 0; i < n; i++)
-            if (iy[i] == 0.0f && iy[n + i] == 0.0f && iy[2 * n + i] == 0.0f)
-                iy[i] = iy[n + i] = iy[2 * n + i] = (float)NAN;
+            a8[i] = (a16[i] < 256) ? (unsigned char)a16[i] : 0;
         CAT_LasAtlasToImage(a8, adims, w2v, iy, n, atlas);
-        free(a);
+        free(a16);
         free(a8);
         free(iy);
-        nifti_image_free(ahdr);
     }
 
     if (las_file)
@@ -287,16 +292,10 @@ int main(int argc, char *argv[])
         }
         if (prob_file)
         {
-            int nvol = 1;
-            float *p = read_volume(prob_file, d2, &nvol, NULL);
+            int pvol = 1;
+            float *p = read_on_grid(argv[0], prob_file, hdr, argv[1], 3, &pvol);
             float pmax = 0.0f;
 
-            if (d2[0] != dims[0] || d2[1] != dims[1] || d2[2] != dims[2] || nvol < 3)
-            {
-                fprintf(stderr, "%s: %s must hold at least three volumes on the grid of %s.\n",
-                        argv[0], prob_file, argv[1]);
-                exit(EXIT_FAILURE);
-            }
             /* probabilities of 0..1 or classes of 0..255 */
             for (i = 0; i < 3 * n; i++)
                 if (p[i] > pmax)
@@ -329,13 +328,19 @@ int main(int argc, char *argv[])
         rc = CAT_Las(src, label, atlas, dims, vox, &opt, las, global, fields, samples, &res);
     if (rc == 2)
     {
-        fprintf(stderr, "%s: A tissue has no samples, or the intensities do not increase from "
-                        "CSF to GM to WM (T1 contrast is required).\n", argv[0]);
+        if (simple)
+            fprintf(stderr, "%s: A class has no voxels or no level above 0, or the darkest tissue "
+                            "is not above the minimum of the image + 1 (-simple expects an image "
+                            "as SPM writes it).\n", argv[0]);
+        else
+            fprintf(stderr, "%s: A tissue has no samples, or the intensities do not increase "
+                            "from CSF to GM to WM (T1 contrast is required).\n", argv[0]);
         exit(EXIT_FAILURE);
     }
     if (rc)
     {
-        fprintf(stderr, "%s: Invalid arguments.\n", argv[0]);
+        fprintf(stderr, "%s: Invalid arguments: an option or the voxel size is out of range, or "
+                        "the second file is no label map (most of it lies above 3).\n", argv[0]);
         exit(EXIT_FAILURE);
     }
 

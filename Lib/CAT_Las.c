@@ -43,6 +43,10 @@
 #define LAS_FWHM2SD 2.3548200450309493
 #define LAS_GM_MAX 0.9      /* the local grey matter level stays below this share of
                                the way from the global grey to the white matter level */
+#define LAS_CSF_MAX 0.45f   /* a CSF sample is darker than this on the global scale
+                               (CSF 1/3, GM 2/3) */
+#define LAS_LABEL_OVER 0.10 /* no label map: more than this share of its voxels from
+                               0.5 on lies above 3 + pure */
 
 /* coarse grid the levels are estimated on: cells of s voxels */
 typedef struct
@@ -200,6 +204,9 @@ las_features(const float *ym, const int d[3], const double vx[3], float *grel, f
     free(uz);
 }
 
+/* A cell is at least one voxel and at most the volume along that axis: the
+   count is limited before it becomes an int, so no res and no voxel size
+   leaves the range.  Cells wider than the volume are one cell either way. */
 static void
 las_grid_init(las_grid *g, const int dims[3], const double vx[3], double res)
 {
@@ -207,12 +214,16 @@ las_grid_init(las_grid *g, const int dims[3], const double vx[3], double res)
 
     for (a = 0; a < 3; a++)
     {
-        int s = (int)floor(res / vx[a] + 0.5);
+        double sd = floor(res / vx[a] + 0.5);
+        int s;
 
-        if (s < 1)
-            s = 1;
+        if (!(sd >= 1.0))
+            sd = 1.0;
+        if (sd > (double)dims[a])
+            sd = (double)dims[a];
+        s = (int)sd;
         g->s[a] = s;
-        g->d[a] = (dims[a] + s - 1) / s;
+        g->d[a] = (dims[a] - 1) / s + 1;
         g->vx[a] = vx[a] * (double)s;
     }
     g->n = (size_t)g->d[0] * g->d[1] * g->d[2];
@@ -304,10 +315,16 @@ las_smooth(float *vol, const las_grid *g, double fwhm)
 
     for (a = 0; a < 3; a++)
     {
+        double rr;
+
         sd[a] = fwhm / LAS_FWHM2SD / g->vx[a];
-        r[a] = (int)ceil(LAS_KERNEL_SD * sd[a]);
-        if (r[a] > g->d[a] - 1)
-            r[a] = g->d[a] - 1;
+        /* the reach, limited to the grid before it becomes an int */
+        rr = ceil(LAS_KERNEL_SD * sd[a]);
+        if (!(rr < (double)(g->d[a] - 1)))
+            rr = (double)(g->d[a] - 1);
+        if (!(rr > 0.0))
+            rr = 0.0;
+        r[a] = (int)rr;
         if (r[a] > maxr)
             maxr = r[a];
         if (g->d[a] > maxn)
@@ -509,7 +526,7 @@ las_level(const las_pass *p, int tissue, double target, const CAT_LasOptions *op
 }
 
 /**
- * \brief Set the options of CAT_Las() to their defaults.
+ * \brief Set the default options of CAT_Las().
  *
  * The kernel widths are those that predicted left-out parts of the image
  * best (see the header); no peaks, so the global levels are estimated from
@@ -536,7 +553,10 @@ void CAT_LasOptionsInit(CAT_LasOptions *opt)
     opt->verbose = 0;
 }
 
-/* label window of a voxel: the tissue and its weight, 0 for none */
+/* label window of a voxel: the tissue and its weight, 0 for none.  The
+   weight falls to 0 on both sides of 1, 2 and 3, so a label above 3 + pure
+   (the WMH code 4 of a CAT label map, an image passed as label map) is no
+   white matter sample. */
 static int
 las_window(double l, double pure, float *w)
 {
@@ -546,9 +566,7 @@ las_window(double l, double pure, float *w)
     if (l >= 3.0 - pure)
     {
         t = CAT_LAS_SAMPLE_WM;
-        d = 3.0 - l;
-        if (d < 0.0)
-            d = 0.0;
+        d = fabs(3.0 - l);
     }
     else if (fabs(l - 2.0) <= pure)
     {
@@ -566,36 +584,64 @@ las_window(double l, double pure, float *w)
         return 0;
     }
     *w = (float)(1.0 - d / pure);
-    return (*w > 0.0f) ? t : 0;
+    if (!(*w > 0.0f))
+    {
+        *w = 0.0f;
+        return 0;
+    }
+    return t;
 }
 
 /**
- * \brief Local adaptive segmentation: map an image through local tissue levels.
+ * \brief Local intensity normalisation of a T1-weighted image.
  *
- * Steps: (1) global levels as the medians of the label windows, unless given;
- * (2) samples of each tissue, voxels of its label window that lie neither on
- * an edge nor on a thin structure; (3) the white matter level by normalised
- * convolution on a coarse grid, with wider kernels and finally the global
- * level where a kernel holds too few samples; (4) the levels of grey matter
- * and CSF the same way as ratios to it; (5) the piecewise linear mapping onto
- * background 0, CSF 1/3, GM 2/3, WM 1.  The local levels are not scaled to
- * the global ones.
+ * The header describes the model.  Steps: (1) crude global levels, the
+ * medians of the label windows; they set the scale of the gradient limits
+ * and the CSF limit, whatever peaks are given; (2) samples of each tissue,
+ * voxels of its label window that lie neither on an edge nor on a thin
+ * structure -- limits that are dropped for a tissue they leave less than 5%
+ * or 500 mm^3 of; (3) the global levels in use, the medians of the samples
+ * or the peaks given; (4) the white matter level by normalised convolution
+ * on a coarse grid, with wider kernels and finally the global level where a
+ * kernel holds too few samples; (5) the level of grey matter the same way as
+ * a ratio to it, and that of CSF as the global ratio unless fwhm_csf > 0;
+ * (6) the piecewise linear mapping onto background 0, CSF 1/3, GM 2/3, WM 1.
+ * The local levels are not scaled to the global ones.
  *
- * \param src       (in)  image, x fastest; NaN and Inf are no data
- * \param label     (in)  label map: 0 background, 1 CSF, 2 GM, 3 WM
- * \param atlas     (in)  CAT's atlas on the image grid; only read with
- *                        options->subcortical 1, otherwise NULL
+ * \param src       (in)  image, x fastest; NaN, Inf and values that are not
+ *                        > 0 are no data: no samples, and mapped to 0
+ * \param label     (in)  label map on its grid: 0 background, 1 CSF, 2 GM,
+ *                        3 WM, partial volumes in between; NaN and Inf are
+ *                        background.  Values above 3 + options->pure are no
+ *                        samples (the code 4 of white matter hyperintensities
+ *                        in a label map of CAT); a map with more than 10% of
+ *                        its voxels from 0.5 on above that is an image or has
+ *                        another scale, and is refused
+ * \param atlas     (in)  CAT's atlas of major structures on the image grid
+ *                        (CAT_LAS_ATLAS_*, see CAT_LasAtlasToImage()); only
+ *                        read with options->subcortical 1, otherwise NULL
  * \param dims      (in)  {nx, ny, nz}
  * \param voxelsize (in)  voxel size in mm
  * \param options   (in)  options; NULL: the defaults
  * \param las       (out) locally normalised image; NULL to skip
  * \param global    (out) globally normalised image after division by the
- *                        relative white matter level; NULL to skip
- * \param fields    (out) 3 volumes: levels of CSF, GM and WM; NULL to skip
+ *                        relative white matter level (CAT's Ym after LAS);
+ *                        NULL to skip
+ * \param fields    (out) 3 volumes: the levels of CSF, GM and WM in use, in
+ *                        the units of the image; NULL to skip
  * \param samples   (out) sample map (CAT_LAS_SAMPLE_*); NULL to skip
  * \param res       (out) what was estimated; NULL to skip
- * \return 0 on success, 1 for invalid arguments, 2 if a tissue has no
- *         samples or the peaks do not increase from CSF to GM to WM
+ * \return 0 on success; 1 for invalid arguments: a missing pointer, a
+ *         dimension below 1, a voxel size, res, fwhm_wm, fwhm_gm or support
+ *         that is not finite and > 0, a voxel volume that is, as a double, 0
+ *         or infinite, a fwhm_csf that is not finite, NaN in grad_wm,
+ *         grad_gm, div_pct or grad_hom, pure outside (0, 0.5], strength
+ *         outside [0, 1], subcortical outside 0 to 2, sub_max outside
+ *         (0, 1), an atlas that is needed and missing, a label map that is
+ *         none (see label); 2 if a tissue has no samples -- no voxel with
+ *         data in its label window, whatever peaks are given -- or the peaks
+ *         do not increase from CSF to GM to WM.  With 1 and 2 no output is
+ *         written
  */
 int CAT_Las(const float *src, const float *label, const unsigned char *atlas, const int dims[3],
             const double voxelsize[3], const CAT_LasOptions *options, float *las, float *global,
@@ -607,7 +653,7 @@ int CAT_Las(const float *src, const float *label, const unsigned char *atlas, co
     las_interp ip;
     las_pass pass;
     size_t n, i;
-    long cnt[3] = {0, 0, 0}, nb = 0, c;
+    long cnt[3] = {0, 0, 0}, nb = 0, nover = 0, c;
     double T[3], bg = 0.0, voxvol, divlim = 0.0, subcap, sumw[3][2];
     double gcap, glow, ccap, lsum[3] = {0, 0, 0}, lsq[3] = {0, 0, 0};
     float *ym, *grel, *div, *wgt, *buf, *Fw, *Fg, *Fc = NULL;
@@ -627,9 +673,18 @@ int CAT_Las(const float *src, const float *label, const unsigned char *atlas, co
         opt.subcortical < 0 || opt.subcortical > 2 || (opt.subcortical == 1 && !atlas) ||
         !(opt.sub_max > 0.0) || !(opt.sub_max < 1.0))
         return 1;
+    /* a length or a limit that is not finite is no value: "no limit" is a
+       limit <= 0, and a kernel or a cell without end is a large finite one */
+    if (!isfinite(voxelsize[0]) || !isfinite(voxelsize[1]) || !isfinite(voxelsize[2]) ||
+        !isfinite(opt.res) || !isfinite(opt.fwhm_wm) || !isfinite(opt.fwhm_gm) ||
+        !isfinite(opt.fwhm_csf) || !isfinite(opt.support) || isnan(opt.grad_wm) ||
+        isnan(opt.grad_gm) || isnan(opt.div_pct) || isnan(opt.grad_hom))
+        return 1;
 
     n = (size_t)dims[0] * dims[1] * dims[2];
     voxvol = voxelsize[0] * voxelsize[1] * voxelsize[2];
+    if (!(voxvol > 0.0) || !isfinite(voxvol))
+        return 1;
     memset(&r, 0, sizeof(r));
 
     /* 1. crude peaks: the median of each label window */
@@ -641,8 +696,16 @@ int CAT_Las(const float *src, const float *label, const unsigned char *atlas, co
             (t = las_window((double)label[i], opt.pure, &w)) > 0)
             cnt[t - 1]++;
         if (isfinite(label[i]) && label[i] >= 0.5f)
+        {
             nb++;
+            nover += ((double)label[i] > 3.0 + opt.pure);
+        }
     }
+    /* values above white matter are tolerated as what they are in a CAT
+       label map, a few lesion voxels; a map that mostly lies there is an
+       image or has another scale */
+    if ((double)nover > LAS_LABEL_OVER * (double)nb)
+        return 1;
     if (cnt[0] < 1 || cnt[1] < 1 || cnt[2] < 1)
         return 2;
     for (t = 1; t <= 3; t++)
@@ -711,7 +774,7 @@ int CAT_Las(const float *src, const float *label, const unsigned char *atlas, co
 
                     if ((a == CAT_LAS_ATLAS_BG || a == CAT_LAS_ATLAS_BG + 1 ||
                          a == CAT_LAS_ATLAS_TH || a == CAT_LAS_ATLAS_TH + 1) &&
-                        l >= 2.0 - opt.pure && (double)ym[i] < subcap)
+                        l >= 2.0 - opt.pure && l <= 3.0 + opt.pure && (double)ym[i] < subcap)
                         region = 1;
                 }
                 else if (opt.subcortical == 2)
@@ -741,7 +804,7 @@ int CAT_Las(const float *src, const float *label, const unsigned char *atlas, co
                 }
                 /* vessels and meninges have the label of CSF and the
                    intensity of grey matter */
-                if (t == CAT_LAS_SAMPLE_CSF && !(ym[i] < 0.45f))
+                if (t == CAT_LAS_SAMPLE_CSF && !(ym[i] < LAS_CSF_MAX))
                     ok = 0;
                 if (!ok)
                     continue;
@@ -922,7 +985,7 @@ int CAT_Las(const float *src, const float *label, const unsigned char *atlas, co
         r.peaks[t] = T[t];
     r.background = bg;
 
-    if (samples)
+    if (samples && !ret)
         memcpy(samples, tis, n);
     if (opt.verbose && !ret)
     {
@@ -936,7 +999,7 @@ int CAT_Las(const float *src, const float *label, const unsigned char *atlas, co
         if (opt.subcortical)
             printf("LAS: grey matter samples by region %.1f ml\n", r.region_ml);
     }
-    if (res)
+    if (res && !ret)
         *res = r;
 
     las_interp_free(&ip);
@@ -952,17 +1015,21 @@ int CAT_Las(const float *src, const float *label, const unsigned char *atlas, co
  * \brief Bring an atlas from template space onto the grid of an image.
  *
  * Nearest neighbour sampling: every voxel of the image takes the label at
- * its position in the template, world2vox times (iy_x, iy_y, iy_z, 1).
+ * its position in the template, world2vox times (iy_x, iy_y, iy_z, 1).  The
+ * range is tested before the position becomes an index, so a position far
+ * outside the atlas is 0 like any other.
  *
  * \param atlas     (in)  atlas labels, x fastest
  * \param adims     (in)  its dimensions
  * \param world2vox (in)  row-major 4x4 matrix from the positions in iy to
  *                        the voxels of the atlas (0-based)
- * \param iy        (in)  3 volumes on the image grid: the position in the
- *                        template
+ * \param iy        (in)  3 volumes on the image grid: x, y and z of the
+ *                        position in the template
  * \param n         (in)  number of voxels of the image
- * \param out       (out) atlas on the image grid; 0 where the position lies
- *                        outside the atlas or is not finite
+ * \param out       (out) atlas on the image grid; 0 where the position is
+ *                        not finite or lies outside the atlas, which ends
+ *                        half a voxel beyond the centres of its outer voxels
+ *                        (as CAT_PartitionAtlasToImage())
  */
 void CAT_LasAtlasToImage(const unsigned char *atlas, const int adims[3], const double world2vox[16],
                          const float *iy, size_t n, unsigned char *out)
@@ -982,9 +1049,15 @@ void CAT_LasAtlasToImage(const unsigned char *atlas, const int adims[3], const d
         {
             v[k] = world2vox[4 * k] * x + world2vox[4 * k + 1] * y + world2vox[4 * k + 2] * z +
                    world2vox[4 * k + 3];
-            idx[k] = (int)floor(v[k] + 0.5);
-            if (idx[k] < 0 || idx[k] >= adims[k])
+            /* the range first, in double: a position far outside has no int */
+            if (!(v[k] > -0.5) || !(v[k] < (double)adims[k] - 0.5))
+            {
                 inside = 0;
+                break;
+            }
+            idx[k] = (int)floor(v[k] + 0.5);
+            if (idx[k] >= adims[k])
+                idx[k] = adims[k] - 1;
         }
         if (inside)
             out[i] = atlas[((size_t)idx[2] * adims[1] + idx[1]) * adims[0] + idx[0]];
@@ -1083,20 +1156,33 @@ las_simple_class_median(const float *vol, const unsigned char *cls, size_t n)
  * result is MATLAB's to rounding: per class the field of its intensities by
  * cat12_vol_approx(), outliers against the field dropped, the field made
  * again, smoothed by 4 * (1 - lasstr) voxels and scaled to the peak; then
- * the piecewise linear mapping.  Everything is counted in voxels.
+ * the piecewise linear mapping.  Everything is counted in voxels.  The
+ * header says what the function expects of the image and where it departs
+ * from MATLAB (a peak that is not given).
  *
- * \param src     (in)  bias-corrected image, x fastest
- * \param cls_gm  (in)  grey matter class, 0..255
+ * \param src     (in)  bias-corrected image, x fastest, as SPM writes it:
+ *                      not negative, a minimum near 0, white matter large
+ *                      against 1.  NaN and +Inf are no data and mapped to 0;
+ *                      with -Inf the minimum is not finite and the function
+ *                      returns 2
+ * \param cls_gm  (in)  grey matter class, 0..255 as SPM writes it
  * \param cls_wm  (in)  white matter class
  * \param cls_csf (in)  CSF class
  * \param dims    (in)  {nx, ny, nz}
- * \param peaks   (in)  intensity of CSF, GM and WM; a value that is not > 0,
- *                      or NULL: the median of the class
+ * \param peaks   (in)  intensity of CSF, GM and WM in the image; a value
+ *                      that is not > 0 or not finite, or NULL: the median of
+ *                      the class
  * \param lasstr  (in)  LASstr of the MATLAB function
  * \param las     (out) locally normalised image; NULL to skip
- * \param fields  (out) 3 volumes: the fields of the darkest, the middle and
- *                      the brightest tissue; NULL to skip
- * \return 0 on success, 1 for invalid arguments, 2 if a class has no voxels
+ * \param fields  (out) 3 volumes: the fields of the darkest, the middle
+ *                      and the brightest tissue (CSF, GM, WM in a T1
+ *                      image) in the units of the image; NULL to skip
+ * \return 0 on success, 1 for invalid arguments, 2 if a class has no
+ *         voxels, loses all of them as outliers (cat12_vol_approx() finds
+ *         no value), has a median or a field median that is not above 0, as
+ *         a class at the minimum of the image has (the zeros of a masked
+ *         image), or if the darkest peak is not above min + 1.  With 1 and
+ *         2 no output is written
  */
 int CAT_LasSimple(const float *src, const unsigned char *cls_gm, const unsigned char *cls_wm,
                   const unsigned char *cls_csf, const int dims[3], const double peaks[3],
@@ -1139,7 +1225,7 @@ int CAT_LasSimple(const float *src, const unsigned char *cls_gm, const unsigned 
     for (ci = 0; ci < 3 && !ret; ci++)
     {
         float *yi = SAFE_MALLOC(float, n), med, thr;
-        int pass;
+        int pass, est = 0;
 
         lab[ci] = yi;
         for (i = 0; i < n; i++)
@@ -1151,17 +1237,25 @@ int CAT_LasSimple(const float *src, const unsigned char *cls_gm, const unsigned 
            and wrong for an image scaled to 1 -- so it is taken from the
            image itself here. */
         if (!(T[ci] > 0.0) || !isfinite(T[ci]))
+        {
             T[ci] = (double)las_simple_class_median(src, cls[ci], n);
-        if (!isfinite(T[ci]))
+            est = 1;
+        }
+        /* a class whose median is not above 0 has no level to scale to */
+        if (!isfinite(T[ci]) || !(T[ci] > 0.0))
         {
             ret = 2;
             break;
         }
 
-        /* remove outliers: more than 4 SD above the peak, twice */
+        /* remove outliers: more than 4 SD above the peak, twice.  yi is the
+           shifted image.  A given peak is compared as MATLAB compares it,
+           without the shift; a peak estimated here is that of the image
+           itself and takes the shift, or the limit would lie `shift` too
+           low (below every voxel of the class at intensities near 1). */
         for (pass = 0; pass < 2; pass++)
         {
-            thr = (float)(T[ci] + 4.0 * las_simple_std(yi, n));
+            thr = (float)(T[ci] + (est ? (double)shift : 0.0) + 4.0 * las_simple_std(yi, n));
             for (i = 0; i < n; i++)
             {
                 if (yi[i] > thr)
@@ -1195,16 +1289,21 @@ int CAT_LasSimple(const float *src, const unsigned char *cls_gm, const unsigned 
         for (i = 0; i < n; i++)
             yi[i] = yi[i] - shift;
 
-        /* scaled so that its median over the class is the peak */
+        /* scaled so that its median over the class is the peak.  A class
+           whose field has no positive median -- it lies at the minimum of
+           the image, zeros in a masked image -- cannot be scaled. */
         med = las_simple_class_median(yi, cls[ci], n);
+        if (!isfinite(med) || !(med > 0.0f))
+        {
+            ret = 2;
+            break;
+        }
         for (i = 0; i < n; i++)
             yi[i] = yi[i] / med * (float)T[ci];
     }
 
     if (!ret)
     {
-        const float *lo, *mid, *hi;
-
         /* the fields in the order of their peaks, so that the mapping also
            holds for another contrast */
         for (a = 0; a < 2; a++)
@@ -1220,9 +1319,17 @@ int CAT_LasSimple(const float *src, const unsigned char *cls_gm, const unsigned 
                 }
             }
         }
-        lo = lab[si[0]];
-        mid = lab[si[1]];
-        hi = lab[si[2]];
+
+        /* What is darker than the darkest field is mapped through
+           (v - shift) / (field - shift), MATLAB's background at min + 1.  A
+           darkest tissue that is not above it has no such range: the image
+           is not on the scale the function expects (white matter near 1). */
+        if (!(T[si[0]] > (double)shift))
+            ret = 2;
+    }
+    if (!ret)
+    {
+        const float *lo = lab[si[0]], *mid = lab[si[1]], *hi = lab[si[2]];
 
         for (i = 0; i < n; i++)
         {
