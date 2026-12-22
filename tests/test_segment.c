@@ -1332,9 +1332,161 @@ test_io_series(void)
     nifti_image_free(hdr);
 }
 
+/* ------------------------------------------------------------------ */
+/* Tissue maps on the template grid                                    */
+/* ------------------------------------------------------------------ */
+
+/* c = a * b, row-major 4x4 */
+static void
+mul44(const double a[16], const double b[16], double c[16])
+{
+    int r, k, j;
+
+    for (r = 0; r < 4; r++)
+        for (j = 0; j < 4; j++)
+        {
+            c[4 * r + j] = 0.0;
+            for (k = 0; k < 4; k++)
+                c[4 * r + j] += a[4 * r + k] * b[4 * k + j];
+        }
+}
+
+/*
+ * An image of 2 x 2 x 2.5 mm stored with x mirrored, a template of 1.5 mm
+ * and an affine registration that rotates, zooms by 1.1 and shifts.  The
+ * mapping from template voxels to image voxels is known in closed form, so
+ * the affine map of a linear function is known exactly, a deformation that
+ * is this affine must give the same map, and modulation must preserve the
+ * volume of a ball.
+ */
+static void
+test_template_maps(void)
+{
+    const int d[3] = {24, 28, 26}, td[3] = {64, 72, 68};
+    const double mat[16] = {-2.0, 0, 0, 23.0, 0, 2.0, 0, -27.0, 0, 0, 2.5, -31.0, 0, 0, 0, 1};
+    const double tmat[16] = {1.5, 0, 0, -47.0, 0, 1.5, 0, -53.0, 0, 0, 1.5, -50.0, 0, 0, 0, 1};
+    const double ca = cos(0.2), sa = sin(0.2), zoom = 1.1;
+    /* image mm -> template mm: rotation about z, zoom, shift */
+    const double aff[16] = {zoom * ca, -zoom * sa, 0, 3.0, zoom * sa, zoom * ca, 0, -2.0,
+                            0,         0,          zoom, 1.5, 0, 0, 0, 1};
+    const double iaff[16] = {ca / zoom, sa / zoom, 0, 0, -sa / zoom, ca / zoom, 0, 0,
+                             0,         0,         1.0 / zoom, 0, 0, 0, 0, 1};
+    const size_t n = (size_t)d[0] * d[1] * d[2], nt = (size_t)td[0] * td[1] * td[2];
+    float *lin = (float *)malloc(sizeof(float) * n), *ball = (float *)malloc(sizeof(float) * n);
+    float *y = (float *)malloc(sizeof(float) * 3 * nt), *jac = (float *)malloc(sizeof(float) * nt);
+    float *ra = (float *)malloc(sizeof(float) * nt), *wa = (float *)malloc(sizeof(float) * nt);
+    float *mw = (float *)malloc(sizeof(float) * nt);
+    double imat[16], ia[16], tm[16], m[16], err = 0.0, werr = 0.0, merr = 0.0, outside = 0.0;
+    double vin = 0.0, vout = 0.0, jdet;
+    const double singular[16] = {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    int x, yy, z, k, inside_n = 0;
+    size_t i = 0, t = 0;
+
+    /* the inverse affine, translation included: shift back, then iaff */
+    memcpy(ia, iaff, sizeof(ia));
+    for (k = 0; k < 3; k++)
+        ia[4 * k + 3] = -(iaff[4 * k] * aff[3] + iaff[4 * k + 1] * aff[7] + iaff[4 * k + 2] * aff[11]);
+    /* image voxel -> mm is mat; its inverse */
+    memset(imat, 0, sizeof(imat));
+    imat[0] = -0.5;
+    imat[3] = 11.5;
+    imat[5] = 0.5;
+    imat[7] = 13.5;
+    imat[10] = 0.4;
+    imat[11] = 12.4;
+    imat[15] = 1.0;
+    mul44(ia, tmat, tm);
+    mul44(imat, tm, m); /* template voxel -> image voxel */
+    jdet = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) +
+           m[2] * (m[4] * m[9] - m[5] * m[8]);
+
+    /* a linear function of the image's mm, and a smooth ball */
+    for (z = 0; z < d[2]; z++)
+        for (yy = 0; yy < d[1]; yy++)
+            for (x = 0; x < d[0]; x++, i++)
+            {
+                const double wx = -2.0 * x + 23.0, wy = 2.0 * yy - 27.0, wz = 2.5 * z - 31.0;
+                const double r = sqrt(wx * wx + wy * wy + wz * wz);
+
+                lin[i] = (float)(0.5 + 0.01 * wx + 0.02 * wy - 0.005 * wz);
+                ball[i] = (float)(0.5 * (1.0 - tanh((r - 16.0) / 2.0)));
+                vin += ball[i] * 2.0 * 2.0 * 2.5;
+            }
+    for (z = 0; z < td[2]; z++)
+        for (yy = 0; yy < td[1]; yy++)
+            for (x = 0; x < td[0]; x++, t++)
+            {
+                for (k = 0; k < 3; k++)
+                    y[k * nt + t] =
+                        (float)(m[4 * k] * x + m[4 * k + 1] * yy + m[4 * k + 2] * z + m[4 * k + 3]);
+                jac[t] = (float)jdet;
+            }
+
+    MU_ASSERT("the affine map runs", CAT_SegmentAffine(lin, d, mat, aff, td, tmat, ra) == 0);
+    MU_ASSERT("the warped map runs", CAT_SegmentWarp(lin, d, mat, y, NULL, td, tmat, wa) == 0);
+    for (t = 0; t < nt; t++)
+    {
+        const double p[3] = {y[t], y[nt + t], y[2 * nt + t]};
+
+        if (p[0] >= 0 && p[0] <= d[0] - 1 && p[1] >= 0 && p[1] <= d[1] - 1 && p[2] >= 0 &&
+            p[2] <= d[2] - 1)
+        {
+            /* the function at the image mm of that position */
+            const double wx = -2.0 * p[0] + 23.0, wy = 2.0 * p[1] - 27.0, wz = 2.5 * p[2] - 31.0;
+            const double e = fabs(ra[t] - (0.5 + 0.01 * wx + 0.02 * wy - 0.005 * wz));
+
+            if (e > err) err = e;
+            inside_n++;
+        }
+        else if (p[0] < -0.1 || p[0] > d[0] - 0.9 || p[1] < -0.1 || p[1] > d[1] - 0.9 ||
+                 p[2] < -0.1 || p[2] > d[2] - 0.9)
+            outside += fabs(ra[t]);
+        if (fabs(wa[t] - ra[t]) > werr) werr = fabs(wa[t] - ra[t]);
+    }
+    MU_ASSERT("the image lies in the template's field of view", inside_n > 1000);
+    MU_ASSERT("the affine map is the function at the registered position", err < 1e-5);
+    MU_ASSERT("it is 0 outside the image", outside == 0.0);
+    MU_ASSERT("a deformation that is the affine gives the affine map", werr < 1e-5);
+
+    /* modulated: times |det of the registration| = image volume per template volume */
+    MU_ASSERT("the modulated map runs", CAT_SegmentWarp(lin, d, mat, y, jac, td, tmat, mw) == 0);
+    for (t = 0; t < nt; t++)
+    {
+        const double e = fabs(mw[t] - wa[t] / (zoom * zoom * zoom));
+
+        if (e > merr) merr = e;
+    }
+    MU_ASSERT("modulation divides by the zoom of the registration", merr < 1e-5);
+    t = (size_t)(td[0] / 2) + (size_t)td[0] * ((size_t)(td[1] / 2) + (size_t)td[1] * (td[2] / 2));
+    MU_ASSERT("the mirrored axes do not flip its sign", mw[t] > 0.0f && jdet < 0.0);
+    MU_ASSERT("the modulated ball runs", CAT_SegmentWarp(ball, d, mat, y, jac, td, tmat, mw) == 0);
+    for (t = 0; t < nt; t++)
+        vout += mw[t] * 1.5 * 1.5 * 1.5;
+    printf("  modulated ball: %.1f of %.1f mm^3\n", vout, vin);
+    MU_ASSERT("modulation keeps the volume", fabs(vout - vin) < 0.01 * vin);
+
+    MU_ASSERT("no map is rejected", CAT_SegmentWarp(NULL, d, mat, y, jac, td, tmat, mw) == 1);
+    MU_ASSERT("no deformation is rejected",
+              CAT_SegmentWarp(lin, d, mat, NULL, jac, td, tmat, mw) == 1);
+    MU_ASSERT("a singular template matrix is rejected with modulation",
+              CAT_SegmentWarp(lin, d, mat, y, jac, td, singular, mw) == 1);
+    MU_ASSERT("a singular affine is rejected",
+              CAT_SegmentAffine(lin, d, mat, singular, td, tmat, ra) == 1);
+    MU_ASSERT("no affine is rejected", CAT_SegmentAffine(lin, d, mat, NULL, td, tmat, ra) == 1);
+
+    free(lin);
+    free(ball);
+    free(y);
+    free(jac);
+    free(ra);
+    free(wa);
+    free(mw);
+}
+
 int
 main(void)
 {
+    MU_RUN_TEST(test_template_maps);
     MU_RUN_TEST(test_amap_arguments);
     MU_RUN_TEST(test_amap_recovers);
     MU_RUN_TEST(test_amap_limit);
