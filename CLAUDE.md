@@ -3296,17 +3296,18 @@ fails inside `Amap()`, `CAT_Las()`, `CAT_Partition()` or the B-spline still ends
 also the Python one. To report in CAT12: the stop rule and the count of `MrfPrior()` are its
 code too.
 
-## The surface chain (`CAT_VolSurfEstimate`, `Include/CAT_SurfEstimate.h`)
+## The surface chain (`CAT_SurfEstimate`, `Include/CAT_SurfaceChain.h`)
 
-`CAT_VolSurfEstimate` runs, from one hemisphere label map, the steps of T1Prep's
+`CAT_SurfEstimate` runs, from one hemisphere label map, the steps of T1Prep's
 `surface_estimation.py` with thickness method 3 (pure PBT, T1Prep's default): PBT with the
 sulcal barrier, marching cubes, reduction, `surf_deform`, the intersection repair, the
 thickness sampled along the normal, pial and white surfaces and their average as the central
 surface, the folding correction, the vertex area, the sphere (`stop_at` 6, `-relax`, fold
 removal), Spherical Demons (`-unfold`) and the atlases resampled through it. It is a thin
-wrapper around `CAT_SurfEstimate()`; its options are what T1Prep varies (`-pre-fwhm`,
-`-median-filter`, `-amap`, `-no-vessel`, `-no-pial-white`, `-no-correct-folding`), every
-other setting is T1Prep's and fixed -- whoever needs another chains the single tools.
+wrapper around `CAT_SurfEstimate()` of `Lib/CAT_SurfaceChain.c` (the library is not named
+after the tool, see *Architecture rules*, rule 5); its options are what T1Prep varies
+(`-pre-fwhm`, `-median-filter`, `-amap`, `-no-vessel`, `-no-pial-white`,
+`-no-correct-folding`), every other setting is T1Prep's and fixed -- whoever needs another chains the single tools.
 `-contra` takes the other hemisphere's label map and gates both by the mean of their barrier
 references, as T1Prep does by default (`CAT_SurfEstimateBarrierReference()`).
 
