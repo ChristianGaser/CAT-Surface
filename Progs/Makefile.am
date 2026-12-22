@@ -99,5 +99,6 @@ bin_PROGRAMS = \
     CAT_VolUnifiedSeg \
     CAT_VolLas \
     CAT_VolPartition \
-    CAT_VolSegment
+    CAT_VolSegment \
+    CAT_VolSurfEstimate
 
