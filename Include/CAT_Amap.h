@@ -214,10 +214,15 @@ double ComputeMarginalizedLikelihood(double value, double mean1, double mean2,
 /**
  * \brief Estimate Markov Random Field (MRF) prior parameters from label configuration.
  *
+ * beta is the reciprocal of the least-squares slope of log(n_i / n_j) on the
+ * difference of the neighbour counts of two classes i and j in the same
+ * 6-neighbour configuration (see the definition).
+ *
  * \param label      (in)  tissue classification labels (hard assignments)
- * \param n_classes  (in)  total number of classes
+ * \param n_classes  (in)  total number of classes; beta needs 2 to 5
  * \param alpha      (out) class prevalence/frequency array (length n_classes)
- * \param beta       (out) strength parameter [1] for MRF smoothing; NULL to skip
+ * \param beta       (out) strength parameter [1] for MRF smoothing, 0 if it
+ *                         cannot be estimated; NULL to skip
  * \param init       (in)  if 1, initialize alphas to 1.0; if 0, compute from data
  * \param dims       (in)  array [nx, ny, nz] specifying volume dimensions
  * \param verbose    (in)  1 to print parameters to stdout, 0 for silent

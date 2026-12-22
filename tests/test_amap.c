@@ -553,8 +553,25 @@ test_mrf(void)
     if (getenv("TEST_AMAP_VERBOSE"))
         printf("two slices: gm %.3f wm %.3f\n", m2, m3);
 
-    /* the ordinary case: the prior acts and the tissues stay where they are */
+    /* From smooth shells no weight can be estimated either: where two classes
+       share a neighbour configuration, they have as many neighbours of the one
+       class as of the other, so the regression of MrfPrior() has nothing to
+       fit and the prior is left out. */
     make_ball(d, centre, 0, 0, noise3, img, truth, init);
+    rc0 = run_pve(img, init, d, 32, 50, 0.0, 0, 0, lab0, prob, mean);
+    rc = run_pve(img, init, d, 32, 50, 0.3, 0, 0, lab, prob, mean);
+    MU_ASSERT("Amap runs on smooth shells with an MRF weight", rc0 == 0 && rc == 0);
+    MU_ASSERT("smooth shells give no MRF weight", memcmp(lab, lab0, NBVOX) == 0);
+
+    /* the ordinary case, an initial segmentation by intensity, whose borders
+       are ragged where the noise decides: the prior acts and the tissues stay
+       where they are */
+    for (i = 0; i < NBVOX; i++)
+        if (init[i] > 0)
+        {
+            const int k = (int)floor(3.0 * img[i] + 0.5);
+            init[i] = (unsigned char)(k < 1 ? 1 : (k > 3 ? 3 : k));
+        }
     rc0 = run_pve(img, init, d, 32, 50, 0.0, 0, 0, lab0, prob, mean);
     rc = run_pve(img, init, d, 32, 50, 0.3, 0, 0, lab, prob, mean);
     MU_ASSERT("Amap runs with an MRF weight", rc0 == 0 && rc == 0);
@@ -571,6 +588,71 @@ test_mrf(void)
     if (getenv("TEST_AMAP_VERBOSE"))
         printf("mrf: changed %zu  gm %.3f wm %.3f\n", n_diff, m2, m3);
     free(prob);
+}
+
+/*
+ * The weight beta of the MRF prior is estimated from how often two classes
+ * occur in the same neighbour configuration.  Where every neighbour carries a
+ * class, the class counted as "the rest" is an ordinary class, so the estimate
+ * must not depend on which tissue has which number: relabelling the classes
+ * only reorders the pairs.  Nor may a class that does not occur change it.
+ * Both failed while the unused neighbour counts pointed one past the end of
+ * the count table (beta 22-40% too high on real label maps, and different for
+ * every numbering here).
+ */
+static void
+test_mrf_prior(void)
+{
+    enum { PM = 24 };
+    static const int perm[6][3] = {{1, 2, 3}, {1, 3, 2}, {2, 1, 3},
+                                   {2, 3, 1}, {3, 1, 2}, {3, 2, 1}};
+    int d[3] = {PM, PM, PM}, x, y, z, p, ok;
+    const size_t pn = (size_t)PM * PM * PM;
+    unsigned char *lab = (unsigned char *)malloc(pn);
+    unsigned char *rel = (unsigned char *)malloc(pn);
+    double alpha[6], beta, beta0 = 0.0, b;
+    size_t i;
+
+    /* three classes in layers that wave through the volume, with a share of
+       voxels relabelled at random; no voxel is background */
+    rng_state = 7u;
+    for (z = 0, i = 0; z < PM; z++)
+        for (y = 0; y < PM; y++)
+            for (x = 0; x < PM; x++, i++)
+            {
+                double v = sin(x / 3.0) + sin(y / 4.0) + 0.5 * sin(z / 2.5);
+                lab[i] = (unsigned char)(v < -0.6 ? 1 : (v < 0.6 ? 2 : 3));
+                if (urand() < 0.15)
+                    lab[i] = (unsigned char)(1 + (int)(3.0 * urand()) % 3);
+            }
+
+    MrfPrior(lab, 3, alpha, &beta0, 0, d, 0);
+    MU_ASSERT("beta is estimated from three classes", isfinite(beta0) && beta0 > 0.0);
+
+    for (p = 1, ok = 1; p < 6; p++)
+    {
+        for (i = 0; i < pn; i++)
+            rel[i] = (unsigned char)perm[p][lab[i] - 1];
+        MrfPrior(rel, 3, alpha, &beta, 0, d, 0);
+        if (!(fabs(beta - beta0) <= 1e-9 * beta0))
+            ok = 0;
+        if (getenv("TEST_AMAP_VERBOSE"))
+            printf("mrf prior: numbering %d%d%d beta %.6f\n", perm[p][0], perm[p][1],
+                   perm[p][2], beta);
+    }
+    MU_ASSERT("beta does not depend on the numbering of the classes", ok);
+
+    MrfPrior(lab, 4, alpha, &b, 0, d, 0);
+    MU_ASSERT("a class that does not occur leaves beta as it is", b == beta0);
+    MU_ASSERT("... and has no frequency", alpha[3] == 0.0);
+
+    beta = -1.0;
+    MrfPrior(lab, 6, alpha, &beta, 0, d, 0);
+    MU_ASSERT("beta is 0 for more than five classes", beta == 0.0);
+    if (getenv("TEST_AMAP_VERBOSE"))
+        printf("mrf prior: beta %.6f\n", beta0);
+    free(lab);
+    free(rel);
 }
 
 /*
@@ -721,6 +803,7 @@ main(void)
     MU_RUN_TEST(test_flat_tissue);
     MU_RUN_TEST(test_bright_outlier);
     MU_RUN_TEST(test_mrf);
+    MU_RUN_TEST(test_mrf_prior);
     MU_RUN_TEST(test_median_multistep);
     MU_RUN_TEST(test_tiny_brain);
     MU_RUN_TEST(test_pve5_codes);

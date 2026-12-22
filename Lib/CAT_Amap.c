@@ -466,25 +466,27 @@ int Pve5(float *src, unsigned char *prob, unsigned char *label, double *mean, in
 /* Cells of the count table per class: 7 values (0 to 6 neighbours) for each
  * of four neighbour counts. */
 #define MRF_CELLS (7 * 7 * 7 * 7)
+/* Classes beta can be estimated for: the first one and one count each for the
+ * other four. */
+#define MRF_MAX_CLASSES 5
 
 /**
  * \brief Position of a neighbour configuration in the count table of MrfPrior().
  *
- * The table has room for the neighbour counts of four classes besides the
- * first.  A count that n_classes does not use is 7, not 0: the original code
- * indexed a [7][7][7][7] table with the values its clearing loops had left
- * behind, one past the end of the two inner dimensions.  With three classes the
- * configuration (f0, f1) of a voxel is therefore counted 56 cells further on,
- * in (f0, f1 + 1, 1, 0), and beta is estimated from class differences that are
- * off by constants (+2, +3 and +1 for the three pairs of classes).  CAT12's
- * MrfPrior.c does the same and the weights of the MRF were chosen with that
- * beta, so the cells are kept; computing the position here only makes the
- * addressing defined.
+ * For every class the table counts its voxels by how many of their six
+ * neighbours belong to each of the classes 2 to 5; a count that n_classes
+ * does not use is 0.
  *
- * \param c  (in) class index, 0-based
- * \param f  (in) four neighbour counts, 0 to 6, or 7 where unused
- * \return position in a table of MAX_NC * MRF_CELLS counts; with fewer than
- *         three classes it can lie beyond the cells of class c
+ * The original code, and CAT12's MrfPrior.c, left an unused count at 7, the
+ * value its clearing loops ended at, and so indexed a [7][7][7][7] table one
+ * past the end of its inner dimensions.  With three classes the configuration
+ * (f0, f1) of a voxel was counted in (f0, f1 + 1, 1, 0), and beta was
+ * estimated from class differences off by constants (+2, +3 and +1 for the
+ * three pairs of classes): 22-40% too high on real label maps.
+ *
+ * \param c  (in) class index, 0-based, below MRF_MAX_CLASSES
+ * \param f  (in) four neighbour counts, 0 to 6
+ * \return position in a table of MRF_MAX_CLASSES * MRF_CELLS counts
  */
 static long mrf_cell(int c, const int *f)
 {
@@ -496,14 +498,24 @@ static long mrf_cell(int c, const int *f)
  *
  * Computes alpha (class frequencies) and beta (spatial regularization strength)
  * parameters from the distribution of tissue labeled voxels and their spatial
- * neighborhoods. Analyzes 3x3x3 neighborhood configurations to estimate how much
- * spatial regularity should be imposed. Used in ICM (Iterated Conditional Modes)
- * to add anatomically-informed smoothness priors to tissue segmentation.
+ * neighborhoods. Used in ICM (Iterated Conditional Modes) to add
+ * anatomically-informed smoothness priors to tissue segmentation.
+ *
+ * Every voxel with a full neighbourhood is counted by its class and by how
+ * many of its six neighbours belong to each class but the first (whose count
+ * is the rest, background included).  For every pair of classes i, j seen in
+ * the same configuration, L = log(n_i / n_j) is regressed on the difference
+ * of their neighbour counts d = f_i - f_j, and beta = sum d^2 / sum L d: the
+ * reciprocal of the least-squares slope, so labels that agree more with their
+ * neighbours give a weaker prior.  That choice is the original code's, made
+ * empirically on BrainWeb images.
  *
  * \param label      (in)  tissue classification labels (hard assignments)
- * \param n_classes  (in)  total number of classes
+ * \param n_classes  (in)  total number of classes; beta needs 2 to 5
  * \param alpha      (out) class prevalence/frequency array (length n_classes)
- * \param beta       (out) strength parameter [1] for MRF smoothing; NULL to skip
+ * \param beta       (out) strength parameter [1] for MRF smoothing, 0 if it
+ *                         cannot be estimated (no pair of classes shares a
+ *                         configuration, or more than 5 classes); NULL to skip
  * \param init       (in)  if 1, initialize alphas to 1.0; if 0, compute from data
  * \param dims       (in)  array [nx, ny, nz] specifying volume dimensions
  * \param verbose    (in)  1 to print parameters to stdout, 0 for silent
@@ -512,11 +524,11 @@ void MrfPrior(unsigned char *label, int n_classes, double *alpha, double *beta, 
 {
     int i, j, k, x, y, z;
     int fi, fj;
-    long color[MAX_NC * MRF_CELLS];
-    long area, cell;
+    long color[MRF_MAX_CLASSES * MRF_CELLS];
+    long area;
 
-    int f[MAX_NC - 1], plab, zero, iBG;
-    int n, z_area, y_dims;
+    int f[MRF_MAX_CLASSES - 1], plab, zero, iBG;
+    int n, z_area, y_dims, count;
     double XX, YY, L;
     long vol;
 
@@ -524,7 +536,8 @@ void MrfPrior(unsigned char *label, int n_classes, double *alpha, double *beta, 
     vol = area * dims[2];
 
     /* initialize configuration counts */
-    if (beta != NULL)
+    count = (beta != NULL && n_classes >= 2 && n_classes <= MRF_MAX_CLASSES);
+    if (count)
         memset(color, 0, sizeof(color));
 
     /* The class frequencies count every labelled voxel.  They used to be
@@ -544,7 +557,7 @@ void MrfPrior(unsigned char *label, int n_classes, double *alpha, double *beta, 
     }
 
     /* calculate configuration counts (nothing to count without beta) */
-    for (z = 1; z < dims[2] - 1 && beta != NULL; z++)
+    for (z = 1; z < dims[2] - 1 && count; z++)
     {
         z_area = z * area;
         for (y = 1; y < dims[1] - 1; y++)
@@ -556,36 +569,29 @@ void MrfPrior(unsigned char *label, int n_classes, double *alpha, double *beta, 
                 plab = (int)label[z_area + y_dims + x];
 
                 zero = plab;
-                if (zero < 1)
+                if (zero < 1 || zero > n_classes)
                     continue;
 
-                if (beta != NULL)
+                /* a count that n_classes does not use stays 0: see mrf_cell() */
+                for (i = 0; i < MRF_MAX_CLASSES - 1; i++)
+                    f[i] = 0;
+                for (i = 1; i < n_classes; i++)
                 {
-                    /* a count that n_classes does not use is 7, not 0: see
-                       mrf_cell() */
-                    for (i = 0; i < 4; i++)
-                        f[i] = 7;
-                    for (i = 1; i < n_classes; i++)
-                    {
-                        f[i - 1] = 0;
-                        iBG = i + 1;
-                        if ((int)label[z_area + y_dims + x - 1] == iBG)
-                            f[i - 1]++;
-                        if ((int)label[z_area + y_dims + x + 1] == iBG)
-                            f[i - 1]++;
-                        if ((int)label[z_area + ((y - 1) * dims[0]) + x] == iBG)
-                            f[i - 1]++;
-                        if ((int)label[z_area + ((y + 1) * dims[0]) + x] == iBG)
-                            f[i - 1]++;
-                        if ((int)label[((z - 1) * area) + y_dims + x] == iBG)
-                            f[i - 1]++;
-                        if ((int)label[((z + 1) * area) + y_dims + x] == iBG)
-                            f[i - 1]++;
-                    }
-                    cell = mrf_cell(zero - 1, f);
-                    if (cell >= 0 && cell < MAX_NC * MRF_CELLS)
-                        color[cell]++;
+                    iBG = i + 1;
+                    if ((int)label[z_area + y_dims + x - 1] == iBG)
+                        f[i - 1]++;
+                    if ((int)label[z_area + y_dims + x + 1] == iBG)
+                        f[i - 1]++;
+                    if ((int)label[z_area + ((y - 1) * dims[0]) + x] == iBG)
+                        f[i - 1]++;
+                    if ((int)label[z_area + ((y + 1) * dims[0]) + x] == iBG)
+                        f[i - 1]++;
+                    if ((int)label[((z - 1) * area) + y_dims + x] == iBG)
+                        f[i - 1]++;
+                    if ((int)label[((z + 1) * area) + y_dims + x] == iBG)
+                        f[i - 1]++;
                 }
+                color[mrf_cell(zero - 1, f)]++;
             }
         }
     }
@@ -604,7 +610,16 @@ void MrfPrior(unsigned char *label, int n_classes, double *alpha, double *beta, 
     }
 
     /* compute beta */
-    if (beta != NULL)
+    if (beta != NULL && !count)
+    {
+        beta[0] = 0.0;
+        if (verbose)
+        {
+            printf("\t beta: none for %d classes\n", n_classes);
+            fflush(stdout);
+        }
+    }
+    else if (beta != NULL)
     {
         n = 0;
         XX = 0.0, YY = 0.0;

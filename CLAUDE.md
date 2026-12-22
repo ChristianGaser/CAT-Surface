@@ -3080,22 +3080,46 @@ against 0.581), and on Schneider sub-03 and sii39 the MAE falls from 0.595 to 0.
 from 0.763 to 0.479 mm. CAT12's simple LAS in front gives the lowest bias (-0.23 to
 +0.20 mm, against +0.10 to +0.32) but a lower r than `CAT_Las` in 9 of 9 (mean 0.583).
 
-**No MRF.** With a weight of 0.1 the MAE is worse in 9 of 9 (by 0.05-0.09 mm, 0.31 mm on
-sii39) and r lower in 9 of 9. CAT12's weight is adaptive and at most 0.075; that rule was
-not ported, so its own setting is untested here. The weight scales a `beta` that
-`MrfPrior()` estimates from the label map, and for three classes that estimate counts the
-neighbour configurations into shifted cells: only `f[0]` and `f[1]` are set per voxel, the
-other two indices keep the 7 their initialisation loops ended at, so the class differences
-in the regression are off by constants (+2, +3, +1). Indexing the inner dimensions of a
-`[7][7][7][7]` table with 7 is also out of bounds, which UBSan stops at: the sanitizer job
-failed there as soon as a test called `Amap()`. CAT12's `MrfPrior.c` is the same code and its weights were calibrated with
-it, so the cells are kept and only their address is computed in the open (`mrf_cell()`;
-`CAT_VolAmap -mrf 0.1` writes the same bytes). Counted in the right cells, `beta` is 0.72 /
-0.74 / 0.77 instead of 1.21 / 0.96 / 1.13 on IXI199, HR075 and ADNI_005, lower by 22-40%,
-which acts like a weaker `-mrf`: at 0.1 it changes 0.15-0.35% of the rounded labels and
-takes 2-4 ml from grey matter to white matter.
-That fix is open, for CAT12 too; without `-mrf` nothing depends on it. "No MRF" above is a
-statement about this `beta`, not about a Potts prior as such.
+**No MRF.** The MRF prior makes the thickness worse at every weight tried. The nine
+subjects of the thickness table, AMAP at the defaults of the chain (64 mm, limit) and its
+MRF on the five codes (`CAT_SegmentAmapOpts::mrf`), then partition and PBT against
+FreeSurfer 8:
+
+| `mrf` | weight times beta | MAE | r | mean thickness | GM of the label map |
+| --- | --- | --- | --- | --- | --- |
+| 0 | | 0.450 | 0.631 | 2.53 mm | |
+| 0.05 | 0.034-0.042 | 0.482 | 0.625 | 2.60 mm | +6 to +23 ml |
+| 0.1 | 0.069-0.083 | 0.511 | 0.619 | 2.66 mm | +11 to +38 ml |
+| 0.2 | 0.137-0.166 | 0.561 | 0.605 | 2.73 mm | +21 to +55 ml |
+| 0.1, beta of the old count (below) | 0.104-0.134 | 0.539 | 0.612 | 2.70 mm | +16 to +50 ml |
+
+The MAE is worse and r lower in 9 of 9 at every weight, most on sii39 and Schneider sub-03
+(at 0.1: +0.151 and +0.064 mm). The rounded labels hardly change (0-0.2% of the brain at 0.1;
+4.0% on sii39, 1.4% on Schneider), but the prior turns partial volumes into grey matter. On
+the five images with a truth (three t1sim, two flat phantoms) that is +1 to +21 ml of grey
+matter, which helps where the segmentation had lost some (IXI199 t1sim: -71 -> -51 ml at
+0.2) and hurts where it had not (HR075 t1sim: +1 -> +19 ml); the label RMSE is lower at 0.05
+on 4 of 5 (by 0.0001-0.0028), higher at 0.1 on 4 of 5 and at 0.2 on 5 of 5. CAT12's weight
+is adaptive and at most 0.075; that rule was not ported.
+
+**The count of `MrfPrior()` was wrong, and is fixed.** The weight scales a `beta` that
+`MrfPrior()` estimates from the initial labels: L = log(n_i / n_j), the ratio of the counts of
+two classes in the same 6-neighbour configuration, is regressed on the difference of their
+neighbour counts. For three classes the original code -- and CAT12's `MrfPrior.c` -- left the
+two unused counts at the 7 their initialisation loops ended at, one past the end of a
+`[7][7][7][7]` table (which UBSan stops at), so every configuration was counted in a shifted
+cell and the differences were off by +2, +3 and +1 for the three pairs of classes. The
+estimate then depended on which tissue had which number: on the test phantom 2.27-2.65 over
+the six numberings, 1.568 for all of them now. On the nine subjects beta falls by 28-40%
+(0.69-0.83 against 1.04-1.34), on the five truth images by 23-31%, so `-mrf w` now acts about
+like 0.6-0.77 w did. Without `-mrf` nothing depends on it: `CAT_VolAmap` in six settings
+(`-use-bmap` included) and the AMAP stage of the nine subjects write the same bytes. Two
+consequences: from labels in smooth shells no beta can be estimated any more -- two classes
+that share a configuration there have as many neighbours of each other, which leaves the
+regression nothing to fit -- and the prior is left out, where the offsets used to make up a
+beta; and CAT12's weights were calibrated with the old count. Kept from the original:
+beta is the *reciprocal* of the least-squares slope (so labels that agree more with their
+neighbours get a weaker prior), a choice its authors made empirically on BrainWeb.
 
 **The mask reaches every stage.** `-mask` used to be handed to the unified segmentation
 only: a masked lesion kept the label of the priors there, LAS then took its voxels as
@@ -3232,10 +3256,10 @@ instead of CSF; an extreme outlier still spoils the statistics of its lattice wi
 wrote uninitialised class maps outside the brain. IXI199 is byte-identical in all seven
 settings.
 
-Open, with the evidence for a decision: the lattice anchor (above), the cells of
-`MrfPrior()`, and an allocation that fails inside `Amap()`,
-`CAT_Las()`, `CAT_Partition()` or the B-spline still ends the process, also the Python one.
-To report in CAT12: the stop rule and `MrfPrior()` are its code too.
+Open: the lattice anchor (above), with the evidence for a decision; and an allocation that
+fails inside `Amap()`, `CAT_Las()`, `CAT_Partition()` or the B-spline still ends the process,
+also the Python one. To report in CAT12: the stop rule and the count of `MrfPrior()` are its
+code too.
 
 ## Architecture rules
 
