@@ -2913,7 +2913,8 @@ Measured and not done:
 `CAT_VolSegment` runs the stages in the order CAT12 runs them (`cat_main1639.m`): unified
 segmentation, LAS, AMAP on the LAS image, partition into hemisphere maps. It is a thin
 wrapper around `CAT_Segment()`, and its options are deliberately few: the outputs (`-label`,
-`-prob`, `-corrected`, `-las`, `-lh`, `-rh`, `-y`, `-iy`, `-report`, `-params`), the atlases
+`-prob`, `-corrected`, `-las`, `-lh`, `-rh`, `-y`, `-iy`, `-mwp1`, `-mwp2`, `-rp1`, `-rp2`,
+`-report`, `-params`), the atlases
 (`-atlas`, `-guard`, `-deform-template`), `-no-las`, `-amap`, `-skullstripped`,
 `-no-ornlm`, `-mask`, `-vox`, `-threads`, `-verbose`. Everything else stays at the library
 defaults of the stages; whoever needs another setting chains the single tools.
@@ -2937,6 +2938,40 @@ deformation file. `CAT_VolShoot` still has a series reader of its own.
 One run of IXI199 (1 mm) takes 40 s on the MacBook Air M5 with the default threads and a
 load of about 3 from other jobs: unified segmentation 37 s, LAS 0.9 s, AMAP 1.8 s, partition
 and resampling 0.6 s. Under a higher load three images took 54-79 s, AMAP 7 s at 0.75 mm.
+
+### Tissue maps in template space (`-mwp1`, `-mwp2`, `-rp1`, `-rp2`)
+
+`CAT_SegmentWarp()` and `CAT_SegmentAffine()` put the grey and white matter of `-prob` on the
+grid of the templates, the grid of `-y`. The warped map is a trilinear pull through `y`, and
+the modulated one (`mwp`) multiplies it by `|jac| |det M_image| / |det M_template|`. `jac` is
+the shooting's own Jacobian, in voxel units and affine included, not a finite difference of
+an inverted field. That is CAT12's shooting path (`cat_io_writenii` pulls whenever
+`trans.warped` has `w` and `yi`, which `run_Shooting` always sets) and T1Prep's `_shoot.py`.
+CAT12 additionally fills the Jacobian at the border and smooths it and the result by half the
+voxel size; that is not done. The affine map (`rp`) pulls at `M_image^-1 Affine^-1
+M_template`, unmodulated, as CAT12's `rp*_affine` (`spm_slice_vol`, trilinear). Outside the
+image both are 0 beyond 0.05 voxels, the margin of SPM's pull. CAT12 gives NaN there.
+
+Measured on IXI199 with T1Prep's six-class `Template_*_GS` as templates and deformation
+templates:
+
+- The modulated maps keep the volume of the image: GM 576.9 -> 577.6 ml, WM 533.1 -> 533.9 ml
+  (`-verbose` prints both).
+- Against T1Prep 0.9.0's `mwp1`/`mwp2` of the same scan: r 0.88 / 0.93, volumes 574.0 /
+  513.2 ml. Against CAT12's: r 0.79 / 0.85, 566.7 / 507.6 ml. The segmentations differ, so
+  these are agreements, not errors.
+- The affine maps cover the template's brain with a Dice of 0.896 (the warped ones 0.920), with
+  the centroid within 2 mm. They correlate with the sharp Template_4 GM at only 0.29, which
+  is the thin cortex under an affine's residual misalignment, not a misregistration: with
+  Template_0 the correlation is 0.74.
+- `-rp1` alone does not run the second registration (21 s instead of 33 s) and gives the same
+  map as a run with the deformation, because the affine comes from the unified segmentation.
+
+`tests/test_segment.c` (`test_template_maps`) uses an image stored with x mirrored, a rotating
+and zooming affine, and a deformation equal to that affine. It checks that the affine map of a
+linear function is exact, that the warped map equals the affine one, that modulation divides
+by the zoom cubed whatever the sign of the Jacobian, and that a smooth ball keeps its volume
+to 0.05%.
 
 ### AMAP after LAS (`CAT_SegmentAmap()`, off by default since 32ea298, `-amap`)
 
