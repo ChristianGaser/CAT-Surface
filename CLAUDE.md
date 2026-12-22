@@ -3261,6 +3261,68 @@ fails inside `Amap()`, `CAT_Las()`, `CAT_Partition()` or the B-spline still ends
 also the Python one. To report in CAT12: the stop rule and the count of `MrfPrior()` are its
 code too.
 
+## The surface chain (`CAT_VolSurfEstimate`, `Include/CAT_SurfEstimate.h`)
+
+`CAT_VolSurfEstimate` runs, from one hemisphere label map, the steps of T1Prep's
+`surface_estimation.py` with thickness method 3 (pure PBT, T1Prep's default): PBT with the
+sulcal barrier, marching cubes, reduction, `surf_deform`, the intersection repair, the
+thickness sampled along the normal, pial and white surfaces and their average as the central
+surface, the folding correction, the vertex area, the sphere (`stop_at` 6, `-relax`, fold
+removal), Spherical Demons (`-unfold`) and the atlases resampled through it. It is a thin
+wrapper around `CAT_SurfEstimate()`; its options are what T1Prep varies (`-pre-fwhm`,
+`-median-filter`, `-amap`, `-no-vessel`, `-no-pial-white`, `-no-correct-folding`), every
+other setting is T1Prep's and fixed -- whoever needs another chains the single tools.
+`-contra` takes the other hemisphere's label map and gates both by the mean of their barrier
+references, as T1Prep does by default (`CAT_SurfEstimateBarrierReference()`).
+
+**It is T1Prep bit for bit, when the label map is float32.** On IXI199 (0.5 mm maps of a
+T1Prep run, copied to float32), T1Prep 0.9.7 against the tool, both on the same libCAT: all
+20 outputs -- central, pial, white, sphere and registered sphere (points and faces),
+thickness, PBT and area, and the DK40 and a2009s atlases, for both hemispheres -- are
+identical in every value. Run times are similar (lh 84 against 92 s, rh 96 against 102 s,
+under load). What that needed:
+
+- **Every step starts from a mesh built afresh from the points of the step before**
+  (`fresh_mesh()`), as T1Prep's steps do through their file round trip: new polygons,
+  neighbours and normals, no bintree. Whether reusing the mesh in memory would change the
+  result was not tested; the round trip was copied so that nothing had to be argued.
+- **Values T1Prep passes through a file are rounded where it does**: the PBT thickness at the
+  vertices is written as a float32 curvature file before the pial/white placement and the
+  folding correction read it back, so `res->pbt` is float-representable.
+- The reduction target is `rint(0.25 * n)` (Python's `round()` is half-even); the sampling
+  along the normal repeats the binding's arithmetic (`sample_waverage()`).
+
+**T1Prep's own label maps are int16, and then T1Prep is not reproducible by anything.** Its
+`_save_like()` writes the GMT and PPM volumes with the header of the label map, and nibabel
+takes the data type from the header, so they are scaled back to int16 (a PPM step of about
+1.5e-5) before marching cubes and the deformation read them. The tool reads the int16 label
+map exactly as T1Prep does (its outputs from the int16 map and from a float32 copy have the
+same values), so on T1Prep's IXI199 maps the whole difference is that quantization, and it is
+chaotic rather than small: the same vertex count but another vertex order; at the nearest
+vertex the central surfaces lie 0.002-0.003 mm apart on average, 0.45-0.64% of the vertices
+by more than 0.1 mm and up to 0.94 mm (pial: 1.0-1.4%, up to 1.57 mm); the mean thickness
+agrees to 1e-4 mm; the unregistered rh sphere is rotated by about 1 deg (median), the
+registered spheres agree to 0.08 deg (median) and the atlases at 99.2-99.6% of the vertices.
+The fix belongs in T1Prep (`hdr = img.header.copy(); hdr.set_data_dtype(np.float32)`).
+
+What the tool leaves out:
+
+- **T1Prep's Python `suppress_vessels_for_surface()`**, the ridge suppression after the C
+  vessel correction: it changed 0 voxels on all 7 hemispheres tried (IXI199 and the averaged
+  scan and yv98 of `~/Dropbox/T1`, both sides each, and a simulated ds000113 scan).
+- The glued-sulci QA, the fsLR/MSM spheres and the fMRIPrep outputs; the thickness methods
+  other than PBT (`CAT_SurfDistance`).
+
+**A coarse mesh does not inflate to a sphere.** `surf_to_sphere()` fails on meshes of about
+1000 vertices whatever their size: tetrahedral spheres of 1280 triangles give 49% flipped
+triangles at radius 7.5 and at 75 mm (20480 and 81920 triangles pass), and on a 1046-vertex
+shell phantom (radius 7.5 mm) the flow fallback fails too (degree 0, 47.9% flipped); scaled
+by 2-13 the inflation still fails and the flow succeeds. So the fallback *is* reachable by a
+synthetic mesh, against what *A failed inflation* says. The chain reports it
+(`res->sphere_failed`; exit status 2 of the tool, every other output written) instead of
+failing; `tests/test_surfestimate.c` uses a shell of 18/21 mm (7111 vertices) for the full
+chain and keeps the small one for that path.
+
 ## Architecture rules
 
 1. **Library-first:** All non-trivial logic belongs in `Lib/`, not `Progs/`.
