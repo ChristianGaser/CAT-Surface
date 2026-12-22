@@ -16,8 +16,8 @@ EXTRA_DIST = minunit.h math_subset.c useg_phantom.h
 dist_check_SCRIPTS = test_cli_conventions.sh
 AM_TESTS_ENVIRONMENT = PROGS_DIR='$(abs_top_builddir)/Progs'; export PROGS_DIR;
 
-check_PROGRAMS = test_math test_glmformula test_sheetness test_calc test_surfinfo test_pialprofile test_deform test_folding test_intersect test_annot test_morph test_resample test_nifti test_volaverage test_bspline test_volumereg test_volrealign test_bbreg test_sulc test_separate test_sphere_relax test_sphere_untangle test_sphere_flow test_demons test_readers test_hull test_spm_shoot test_cat12_utils test_volshoot test_unifiedseg test_ornlm test_las test_partition test_segment test_amap
-TESTS = test_math test_glmformula test_sheetness test_calc test_surfinfo test_pialprofile test_deform test_folding test_intersect test_annot test_morph test_resample test_nifti test_volaverage test_bspline test_volumereg test_volrealign test_bbreg test_sulc test_separate test_sphere_relax test_sphere_untangle test_sphere_flow test_demons test_readers test_hull test_spm_shoot test_cat12_utils test_volshoot test_unifiedseg test_ornlm test_las test_partition test_segment test_amap test_cli_conventions.sh
+check_PROGRAMS = test_math test_glmformula test_sheetness test_calc test_surfinfo test_pialprofile test_deform test_folding test_intersect test_annot test_morph test_resample test_nifti test_volaverage test_bspline test_volumereg test_volrealign test_bbreg test_sulc test_separate test_sphere_relax test_sphere_untangle test_sphere_flow test_demons test_readers test_hull test_spm_shoot test_cat12_utils test_volshoot test_unifiedseg test_ornlm test_las test_partition test_segment test_amap test_surfestimate
+TESTS = test_math test_glmformula test_sheetness test_calc test_surfinfo test_pialprofile test_deform test_folding test_intersect test_annot test_morph test_resample test_nifti test_volaverage test_bspline test_volumereg test_volrealign test_bbreg test_sulc test_separate test_sphere_relax test_sphere_untangle test_sphere_flow test_demons test_readers test_hull test_spm_shoot test_cat12_utils test_volshoot test_unifiedseg test_ornlm test_las test_partition test_segment test_amap test_surfestimate test_cli_conventions.sh
 
 test_math_SOURCES = test_math.c
 
@@ -158,3 +158,7 @@ test_partition_LDADD = $(top_builddir)/libCAT.la -lm
 test_segment_SOURCES = test_segment.c
 
 test_segment_LDADD = $(top_builddir)/libCAT.la -lm
+
+test_surfestimate_SOURCES = test_surfestimate.c test_phantoms.h
+
+test_surfestimate_LDADD = $(top_builddir)/libCAT.la -lm
