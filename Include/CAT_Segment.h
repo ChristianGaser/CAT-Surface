@@ -339,6 +339,65 @@ extern "C"
                     float *jac, CAT_SegmentResult *res);
 
     /**
+     * \brief A tissue map of the image warped to template space through the
+     *        deformation of CAT_Segment(), and modulated (CAT12's wp* and
+     *        mwp*).
+     *
+     * Every template voxel takes the trilinear value of the map at the image
+     * voxel y gives it, 0 beyond a twentieth of a voxel outside the image.
+     * With jac the value is multiplied by the volume of image per volume of
+     * template there, |jac| |det mat| / |det tmat|, so that the sum of the
+     * modulated map times the template voxel volume is the volume of the map
+     * in the image (within the template's field of view).  That is how CAT12
+     * modulates after shooting (pull, then the Jacobian of the deformation),
+     * without its smoothing of the Jacobian and of the result by half the
+     * template voxel.
+     *
+     * \param map   (in)  tissue map on the image grid, x fastest, as
+     *                    fractions (the GM or WM of CAT_Segment()'s prob / 255)
+     * \param dims  (in)  its dimensions, each at least 2
+     * \param mat   (in)  its voxel-to-world matrix
+     * \param y     (in)  tdims x 3: for every template voxel the image voxel
+     *                    (0-based) it pulls from, as CAT_Segment() returns it
+     * \param jac   (in)  optional (NULL: warped only), tdims: Jacobian
+     *                    determinant of y in voxel units, as CAT_Segment()
+     *                    returns it; its sign is ignored, a value that is not
+     *                    finite gives 0
+     * \param tdims (in)  template dimensions
+     * \param tmat  (in)  template voxel-to-world matrix
+     * \param out   (out) tdims: the warped map, in volume of the image per
+     *                    volume of template with jac
+     * \return 0 on success, 1 for invalid arguments
+     */
+    int CAT_SegmentWarp(const float *map, const int dims[3], const double mat[16],
+                        const float *y, const float *jac, const int tdims[3],
+                        const double tmat[16], float *out);
+
+    /**
+     * \brief A tissue map of the image on the template grid through the
+     *        affine registration alone (CAT12's rp*_affine).
+     *
+     * Every template voxel takes the trilinear value of the map at the image
+     * position the affine registration gives it, mat^-1 affine^-1 tmat, 0
+     * beyond a twentieth of a voxel outside the image.  The map is not
+     * modulated: it is the input CAT_VolShoot() takes with an identity
+     * affine.
+     *
+     * \param map    (in)  tissue map on the image grid, x fastest
+     * \param dims   (in)  its dimensions, each at least 2
+     * \param mat    (in)  its voxel-to-world matrix
+     * \param affine (in)  image-to-template world mapping, as
+     *                     CAT_SegmentResult::uniseg.affine holds it
+     * \param tdims  (in)  template dimensions
+     * \param tmat   (in)  template voxel-to-world matrix
+     * \param out    (out) tdims: the map on the template grid
+     * \return 0 on success, 1 for invalid arguments or a singular matrix
+     */
+    int CAT_SegmentAffine(const float *map, const int dims[3], const double mat[16],
+                          const double affine[16], const int tdims[3], const double tmat[16],
+                          float *out);
+
+    /**
      * \brief Write the summary of CAT_Segment() as JSON.
      *
      * The stages that ran with their settings, the tissue volumes of the

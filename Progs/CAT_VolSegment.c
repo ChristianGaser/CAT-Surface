@@ -33,6 +33,10 @@ static char *lh_file = NULL;
 static char *rh_file = NULL;
 static char *y_file = NULL;
 static char *iy_file = NULL;
+static char *mwp1_file = NULL;
+static char *mwp2_file = NULL;
+static char *rp1_file = NULL;
+static char *rp2_file = NULL;
 static char *report_file = NULL;
 static char *params_file = NULL;
 static char *atlas_file = NULL;
@@ -59,6 +63,16 @@ static ArgvInfo argTable[] = {
      "Deformation in SPM's y_ format: on the template grid, the image position in mm."},
     {"-iy", ARGV_STRING, (char *)1, (char *)&iy_file,
      "Inverse deformation: on the image grid, the template position in mm."},
+    {"-mwp1", ARGV_STRING, (char *)1, (char *)&mwp1_file,
+     "Grey matter warped to template space and modulated, so that it keeps the "
+     "volume of the image (CAT12's mwp1)."},
+    {"-mwp2", ARGV_STRING, (char *)1, (char *)&mwp2_file,
+     "The same for white matter (mwp2)."},
+    {"-rp1", ARGV_STRING, (char *)1, (char *)&rp1_file,
+     "Grey matter on the template grid through the affine registration alone, "
+     "not modulated (CAT12's rp1_affine): the input of CAT_VolShoot."},
+    {"-rp2", ARGV_STRING, (char *)1, (char *)&rp2_file,
+     "The same for white matter (rp2_affine)."},
     {"-report", ARGV_STRING, (char *)1, (char *)&report_file,
      "Summary as JSON: tissue volumes, what every stage did, run times."},
     {"-params", ARGV_STRING, (char *)1, (char *)&params_file,
@@ -121,6 +135,11 @@ list names all five.  The atlases lie in the space of the templates.\n\
         -guard Neuromorphometrics.nii -report sub.json \\\n\
         sub.nii Template_0_GS_6class.nii\n\
 \n\
+-mwp1, -mwp2, -rp1 and -rp2 lie on the grid of the templates, as -y does.\n\
+They take the grey and white matter of -prob: the warped ones through the\n\
+deformation, multiplied by its Jacobian determinant, the affine ones through\n\
+the affine registration alone.\n\
+\n\
 The hemisphere maps go to CAT_VolThicknessPbt and CAT_VolMarchingCubes.\n\
 AMAP lowers the error of that thickness; it does not make the label map\n\
 more accurate against a known truth.  Stages 1, 2 and 4 have\n\
@@ -134,19 +153,23 @@ int main(int argc, char *argv[])
     CAT_SegmentResult res;
     nifti_image *hdr_in = NULL, *hdr_tpl = NULL;
     float *src, *label = NULL, *corrected = NULL, *las = NULL, *y = NULL, *iy = NULL;
+    float *jac = NULL;
     unsigned char *prob = NULL, *mask = NULL;
     unsigned short *atlas = NULL, *guard = NULL;
-    double mat[16], vox[3], ovox[3];
-    int dims[3], d2[3], k, ret, need_deform, nvol = 1;
+    double mat[16], vox[3], ovox[3], tvox[3];
+    int dims[3], d2[3], k, ret, need_deform, need_warp, need_tissue, nvol = 1;
     size_t n, nt, i;
 
     CAT_SegmentOptionsInit(&opts);
     cat_parse_args(&argc, argv, &usage, 2, 2);
     if (!label_file && !prob_file && !corrected_file && !las_file && !lh_file && !rh_file &&
-        !y_file && !iy_file && !report_file && !params_file)
+        !y_file && !iy_file && !mwp1_file && !mwp2_file && !rp1_file && !rp2_file &&
+        !report_file && !params_file)
         cat_usage_error(argv[0], &usage,
                         "at least one output is required (-label, -prob, -corrected, -las, "
-                        "-lh, -rh, -y, -iy, -report or -params)");
+                        "-lh, -rh, -y, -iy, -mwp1, -mwp2, -rp1, -rp2, -report or -params)");
+    need_warp = mwp1_file || mwp2_file;
+    need_tissue = need_warp || rp1_file || rp2_file;
     if ((lh_file || rh_file) && !atlas_file)
         cat_usage_error(argv[0], &usage, "-lh and -rh need -atlas");
     if (guard_file && !atlas_file)
@@ -162,7 +185,8 @@ int main(int argc, char *argv[])
     /* every output, before a minute of work and not after it */
     {
         const char *const volumes[] = {label_file, prob_file, corrected_file, las_file,
-                                       lh_file,    rh_file,   y_file,         iy_file};
+                                       lh_file,    rh_file,   y_file,         iy_file,
+                                       mwp1_file,  mwp2_file, rp1_file,       rp2_file};
         const char *const others[] = {report_file, params_file};
 
         for (k = 0; k < (int)(sizeof(volumes) / sizeof(volumes[0])); k++)
@@ -195,9 +219,10 @@ int main(int argc, char *argv[])
                                     priors.tmat, &hdr_tpl, 0, opts.verbose ? "template" : NULL))
             exit(EXIT_FAILURE);
     }
-    CAT_SegmentIODerivedHeader(hdr_tpl); /* the header of -y */
+    CAT_SegmentIODerivedHeader(hdr_tpl); /* the header of -y and the template-space maps */
+    (void)CAT_SegmentIOVoxelSize(hdr_tpl, tvox);
     nt = (size_t)priors.tdims[0] * priors.tdims[1] * priors.tdims[2];
-    need_deform = y_file || iy_file || atlas_file;
+    need_deform = y_file || iy_file || atlas_file || need_warp;
     if (need_deform && opts.uniseg.deform)
     {
         char *beside = deform_tpl_file ? NULL : CAT_SegmentIOGsBeside(argv[2]);
@@ -261,20 +286,22 @@ int main(int argc, char *argv[])
     }
 
     if (label_file) label = (float *)malloc(sizeof(float) * n);
-    if (prob_file) prob = (unsigned char *)malloc(3 * n);
+    if (prob_file || need_tissue) prob = (unsigned char *)malloc(3 * n);
     if (corrected_file) corrected = (float *)malloc(sizeof(float) * n);
     if (las_file) las = (float *)malloc(sizeof(float) * n);
-    if (y_file) y = (float *)malloc(sizeof(float) * 3 * nt);
+    if (y_file || need_warp) y = (float *)malloc(sizeof(float) * 3 * nt);
     if (iy_file) iy = (float *)malloc(sizeof(float) * 3 * n);
-    if ((label_file && !label) || (prob_file && !prob) || (corrected_file && !corrected) ||
-        (las_file && !las) || (y_file && !y) || (iy_file && !iy))
+    if (need_warp) jac = (float *)malloc(sizeof(float) * nt);
+    if ((label_file && !label) || ((prob_file || need_tissue) && !prob) ||
+        (corrected_file && !corrected) || (las_file && !las) || ((y_file || need_warp) && !y) ||
+        (iy_file && !iy) || (need_warp && !jac))
     {
         fprintf(stderr, "Error: out of memory.\n");
         exit(EXIT_FAILURE);
     }
 
     ret = CAT_Segment(src, dims, mat, vox, &priors, mask, &opts, label, prob, corrected, las, y,
-                      iy, NULL, &res);
+                      iy, jac, &res);
     if (ret)
     {
         static const char *const why[] = {
@@ -305,6 +332,57 @@ int main(int argc, char *argv[])
         exit(EXIT_FAILURE);
     if (iy_file && CAT_SegmentIOWriteDeformation(iy_file, iy, dims, priors.tmat, hdr_in))
         exit(EXIT_FAILURE);
+    if (need_tissue)
+    {
+        /* grey and white matter of -prob on the template grid */
+        const struct
+        {
+            const char *file;
+            int cls; /* 0 GM, 1 WM: the volumes of prob */
+            int warp;
+        } maps[] = {{mwp1_file, 0, 1}, {mwp2_file, 1, 1}, {rp1_file, 0, 0}, {rp2_file, 1, 0}};
+        float *tissue = (float *)malloc(sizeof(float) * n);
+        float *out = (float *)malloc(sizeof(float) * nt);
+        int m;
+
+        if (!tissue || !out)
+        {
+            fprintf(stderr, "Error: out of memory.\n");
+            exit(EXIT_FAILURE);
+        }
+        for (m = 0; m < (int)(sizeof(maps) / sizeof(maps[0])); m++)
+        {
+            if (!maps[m].file)
+                continue;
+            for (i = 0; i < n; i++)
+                tissue[i] = prob[maps[m].cls * n + i] / 255.0f;
+            if (maps[m].warp ? CAT_SegmentWarp(tissue, dims, mat, y, jac, priors.tdims,
+                                               priors.tmat, out)
+                             : CAT_SegmentAffine(tissue, dims, mat, res.uniseg.affine,
+                                                 priors.tdims, priors.tmat, out))
+            {
+                fprintf(stderr, "Error: %s could not be computed.\n", maps[m].file);
+                exit(EXIT_FAILURE);
+            }
+            if (opts.verbose && maps[m].warp)
+            {
+                double vn = 0.0, vt = 0.0;
+
+                for (i = 0; i < n; i++)
+                    vn += tissue[i];
+                for (i = 0; i < nt; i++)
+                    vt += out[i];
+                printf("%s: %.1f ml in the image, %.1f ml modulated\n", maps[m].cls ? "WM" : "GM",
+                       vn * vox[0] * vox[1] * vox[2] / 1000.0,
+                       vt * tvox[0] * tvox[1] * tvox[2] / 1000.0);
+            }
+            if (!write_nifti_float(maps[m].file, out, DT_FLOAT32, 1.0, priors.tdims, tvox,
+                                   hdr_tpl))
+                exit(EXIT_FAILURE);
+        }
+        free(tissue);
+        free(out);
+    }
     for (k = 0; k < 3; k++)
         ovox[k] = (opts.vox > 0.0) ? opts.vox : vox[k];
     if (lh_file && CAT_SegmentIOWriteLattice(lh_file, res.lh.map, res.lh.dims, res.lh.start,
@@ -341,6 +419,7 @@ int main(int argc, char *argv[])
     free(las);
     free(y);
     free(iy);
+    free(jac);
     nifti_image_free(hdr_in);
     nifti_image_free(hdr_tpl);
     return EXIT_SUCCESS;

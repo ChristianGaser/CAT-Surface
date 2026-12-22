@@ -744,6 +744,222 @@ done:
     return ret;
 }
 
+/* How far outside the image, in voxels, a position still takes the value at
+   its border; SPM's pull and spm_slice_vol give NaN beyond the same margin. */
+#define SAMPLE_MARGIN 0.05
+
+/* Trilinear value of vol (dimensions d, each at least 2) at the 0-based voxel
+   position p; 0 beyond SAMPLE_MARGIN outside the volume or where p is not
+   finite. */
+static double
+sample_linear(const float *vol, const int d[3], const double p[3])
+{
+    double f[3], v0, v1;
+    int i0[3], k;
+    size_t o, sy, sz;
+
+    for (k = 0; k < 3; k++)
+    {
+        if (!(p[k] >= -SAMPLE_MARGIN && p[k] <= d[k] - 1 + SAMPLE_MARGIN))
+            return 0.0;
+        i0[k] = (int)floor(p[k]);
+        if (i0[k] < 0) i0[k] = 0;
+        if (i0[k] > d[k] - 2) i0[k] = d[k] - 2;
+        f[k] = p[k] - i0[k];
+        if (f[k] < 0.0) f[k] = 0.0;
+        if (f[k] > 1.0) f[k] = 1.0;
+    }
+    sy = (size_t)d[0];
+    sz = (size_t)d[0] * d[1];
+    o = i0[0] + sy * i0[1] + sz * i0[2];
+    v0 = ((1.0 - f[0]) * vol[o] + f[0] * vol[o + 1]) * (1.0 - f[1]) +
+         ((1.0 - f[0]) * vol[o + sy] + f[0] * vol[o + sy + 1]) * f[1];
+    o += sz;
+    v1 = ((1.0 - f[0]) * vol[o] + f[0] * vol[o + 1]) * (1.0 - f[1]) +
+         ((1.0 - f[0]) * vol[o + sy] + f[0] * vol[o + sy + 1]) * f[1];
+    return v0 * (1.0 - f[2]) + v1 * f[2];
+}
+
+/* Determinant of the linear part of a row-major 4x4 matrix. */
+static double
+det3(const double m[16])
+{
+    return m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) +
+           m[2] * (m[4] * m[9] - m[5] * m[8]);
+}
+
+/* Inverse of an affine row-major 4x4 matrix (last row 0 0 0 1); 1 if it is
+   singular or not finite. */
+static int
+affine_inverse(const double m[16], double inv[16])
+{
+    const double d = det3(m);
+    int r, c;
+
+    if (!isfinite(d) || fabs(d) < 1e-12)
+        return 1;
+    inv[0] = (m[5] * m[10] - m[6] * m[9]) / d;
+    inv[1] = (m[2] * m[9] - m[1] * m[10]) / d;
+    inv[2] = (m[1] * m[6] - m[2] * m[5]) / d;
+    inv[4] = (m[6] * m[8] - m[4] * m[10]) / d;
+    inv[5] = (m[0] * m[10] - m[2] * m[8]) / d;
+    inv[6] = (m[2] * m[4] - m[0] * m[6]) / d;
+    inv[8] = (m[4] * m[9] - m[5] * m[8]) / d;
+    inv[9] = (m[1] * m[8] - m[0] * m[9]) / d;
+    inv[10] = (m[0] * m[5] - m[1] * m[4]) / d;
+    for (r = 0; r < 3; r++)
+    {
+        inv[4 * r + 3] = 0.0;
+        for (c = 0; c < 3; c++)
+            inv[4 * r + 3] -= inv[4 * r + c] * m[4 * c + 3];
+    }
+    inv[12] = inv[13] = inv[14] = 0.0;
+    inv[15] = 1.0;
+    for (r = 0; r < 16; r++)
+        if (!isfinite(inv[r]))
+            return 1;
+    return 0;
+}
+
+/* c = a * b for row-major 4x4 matrices; c must not alias a or b. */
+static void
+mat4_mul(const double a[16], const double b[16], double c[16])
+{
+    int r, k, j;
+
+    for (r = 0; r < 4; r++)
+        for (j = 0; j < 4; j++)
+        {
+            c[4 * r + j] = 0.0;
+            for (k = 0; k < 4; k++)
+                c[4 * r + j] += a[4 * r + k] * b[4 * k + j];
+        }
+}
+
+/* the arguments both functions below check */
+static int
+template_args_ok(const float *map, const int dims[3], const double mat[16], const int tdims[3],
+                 const double tmat[16], const float *out)
+{
+    int k;
+
+    if (!map || !dims || !mat || !tdims || !tmat || !out)
+        return 0;
+    for (k = 0; k < 3; k++)
+        if (dims[k] < 2 || tdims[k] < 1)
+            return 0;
+    return 1;
+}
+
+/**
+ * \brief A tissue map of the image warped to template space through the
+ *        deformation of CAT_Segment(), and modulated (CAT12's wp* and mwp*).
+ *
+ * Every template voxel takes the trilinear value of the map at the image
+ * voxel y gives it, 0 beyond SAMPLE_MARGIN voxels outside the image.  With
+ * jac the value is multiplied by the volume of image per volume of template
+ * there, |jac| |det mat| / |det tmat|, so that the sum of the modulated map
+ * times the template voxel volume is the volume of the map in the image
+ * (within the template's field of view).  That is how CAT12 modulates after
+ * shooting (pull, then the Jacobian of the deformation), without its
+ * smoothing of the Jacobian and of the result by half the template voxel.
+ *
+ * \param map   (in)  tissue map on the image grid, x fastest, as fractions
+ * \param dims  (in)  its dimensions, each at least 2
+ * \param mat   (in)  its voxel-to-world matrix (row-major, 0-based voxels)
+ * \param y     (in)  tdims x 3: for every template voxel the image voxel
+ *                    (0-based) it pulls from, as CAT_Segment() returns it
+ * \param jac   (in)  optional (NULL: warped only), tdims: Jacobian
+ *                    determinant of y in voxel units, as CAT_Segment()
+ *                    returns it; its sign is ignored, a value that is not
+ *                    finite gives 0
+ * \param tdims (in)  template dimensions
+ * \param tmat  (in)  template voxel-to-world matrix
+ * \param out   (out) tdims: the warped map, in volume of the image per volume
+ *                    of template with jac
+ * \return 0 on success, 1 for invalid arguments
+ */
+int
+CAT_SegmentWarp(const float *map, const int dims[3], const double mat[16], const float *y,
+                const float *jac, const int tdims[3], const double tmat[16], float *out)
+{
+    double scale = 1.0;
+    size_t nt, t;
+
+    if (!template_args_ok(map, dims, mat, tdims, tmat, out) || !y)
+        return 1;
+    if (jac)
+    {
+        const double dt = det3(tmat);
+
+        scale = (dt != 0.0) ? fabs(det3(mat) / dt) : 0.0;
+        if (!isfinite(scale) || !(scale > 0.0))
+            return 1;
+    }
+    nt = (size_t)tdims[0] * tdims[1] * tdims[2];
+    for (t = 0; t < nt; t++)
+    {
+        const double p[3] = {y[t], y[nt + t], y[2 * nt + t]};
+        double v = sample_linear(map, dims, p);
+
+        if (jac)
+        {
+            const double j = fabs((double)jac[t]);
+
+            v *= isfinite(j) ? j * scale : 0.0;
+        }
+        out[t] = (float)v;
+    }
+    return 0;
+}
+
+/**
+ * \brief A tissue map of the image on the template grid through the affine
+ *        registration alone (CAT12's rp*_affine).
+ *
+ * Every template voxel takes the trilinear value of the map at the image
+ * position the affine registration gives it, mat^-1 affine^-1 tmat, 0 beyond
+ * SAMPLE_MARGIN voxels outside the image.  The map is not modulated: it is
+ * the input CAT_VolShoot() takes with an identity affine.
+ *
+ * \param map    (in)  tissue map on the image grid, x fastest
+ * \param dims   (in)  its dimensions, each at least 2
+ * \param mat    (in)  its voxel-to-world matrix (row-major, 0-based voxels)
+ * \param affine (in)  image-to-template world mapping, as
+ *                     CAT_SegmentResult::uniseg.affine holds it
+ * \param tdims  (in)  template dimensions
+ * \param tmat   (in)  template voxel-to-world matrix
+ * \param out    (out) tdims: the map on the template grid
+ * \return 0 on success, 1 for invalid arguments or a singular matrix
+ */
+int
+CAT_SegmentAffine(const float *map, const int dims[3], const double mat[16],
+                  const double affine[16], const int tdims[3], const double tmat[16], float *out)
+{
+    double imat[16], iaff[16], a[16], m[16];
+    int x, y, z;
+    size_t t = 0;
+
+    if (!template_args_ok(map, dims, mat, tdims, tmat, out) || !affine)
+        return 1;
+    if (affine_inverse(mat, imat) || affine_inverse(affine, iaff))
+        return 1;
+    mat4_mul(iaff, tmat, a); /* template voxel -> image mm */
+    mat4_mul(imat, a, m);    /* -> image voxel */
+    for (z = 0; z < tdims[2]; z++)
+        for (y = 0; y < tdims[1]; y++)
+            for (x = 0; x < tdims[0]; x++, t++)
+            {
+                double p[3];
+                int k;
+
+                for (k = 0; k < 3; k++)
+                    p[k] = m[4 * k] * x + m[4 * k + 1] * y + m[4 * k + 2] * z + m[4 * k + 3];
+                out[t] = (float)sample_linear(map, dims, p);
+            }
+    return 0;
+}
+
 /* "key": [a, b, c] */
 static void
 json_triple(FILE *fp, const char *key, const double v[3], const char *sep)
