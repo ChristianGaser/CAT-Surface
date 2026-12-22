@@ -6,7 +6,7 @@
 
 #include <bicpl.h>
 #include "CAT_NiftiLib.h"
-#include "CAT_SurfEstimate.h"
+#include "CAT_SurfaceChain.h"
 #include "CAT_SphereUntangle.h"
 #include "test_phantoms.h"
 
