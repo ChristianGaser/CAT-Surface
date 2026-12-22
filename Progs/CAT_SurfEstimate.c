@@ -25,7 +25,7 @@
 #include "CAT_NiftiLib.h"
 #include "CAT_SegmentIO.h"
 #include "CAT_SurfaceIO.h"
-#include "CAT_SurfEstimate.h"
+#include "CAT_SurfaceChain.h"
 
 #define MAX_ANNOT 16
 
@@ -50,7 +50,7 @@ static int amap = 0;
 static int no_vessel = 0;
 static int no_pial_white = 0;
 static int no_correct_folding = 0;
-static const char *prog = "CAT_VolSurfEstimate";
+static const char *prog = "CAT_SurfEstimate";
 
 /* -annot <in.annot> <out>: may be given more than once */
 static int

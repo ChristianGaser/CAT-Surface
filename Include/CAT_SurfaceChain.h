@@ -16,8 +16,8 @@
  * Copyright Christian Gaser, University of Jena.
  */
 
-#ifndef _CAT_SURF_ESTIMATE_H_
-#define _CAT_SURF_ESTIMATE_H_
+#ifndef _CAT_SURFACE_CHAIN_H_
+#define _CAT_SURFACE_CHAIN_H_
 
 #include <bicpl.h>
 
@@ -237,4 +237,4 @@ extern "C"
 }
 #endif
 
-#endif /* _CAT_SURF_ESTIMATE_H_ */
+#endif /* _CAT_SURFACE_CHAIN_H_ */

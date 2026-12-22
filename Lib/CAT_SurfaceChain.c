@@ -3,7 +3,7 @@
  * University of Jena
  *
  * Cortical surfaces and thickness of one hemisphere as one chain, with
- * T1Prep's settings (surface_estimation.py).  See CAT_SurfEstimate.h.
+ * T1Prep's settings (surface_estimation.py).  See CAT_SurfaceChain.h.
  *
  * T1Prep runs every step through the Python binding and a file in between,
  * so every step starts from a mesh freshly built from points and triangles
@@ -21,7 +21,7 @@
 #include <string.h>
 #include <sys/time.h>
 
-#include "CAT_SurfEstimate.h"
+#include "CAT_SurfaceChain.h"
 #include "CAT_CorrectThicknessFolding.h"
 #include "CAT_Deform.h"
 #include "CAT_Intersect.h"

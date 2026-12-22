@@ -100,5 +100,5 @@ bin_PROGRAMS = \
     CAT_VolLas \
     CAT_VolPartition \
     CAT_VolSegment \
-    CAT_VolSurfEstimate
+    CAT_SurfEstimate
 
