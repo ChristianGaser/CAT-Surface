@@ -1,0 +1,943 @@
+#!/usr/bin/env bash
+#
+# CAT_Preprocess
+#
+# Segmentation, cortical surfaces and thickness of T1-weighted images with the
+# CAT-Surface binaries of the system it runs on, without Python:
+#
+#   CAT_VolSegment     unified segmentation with geodesic shooting, local
+#                      adaptive segmentation (with --amap also AMAP), the
+#                      modulated warped GM/WM maps and the two hemisphere maps
+#                      on 0.5 mm voxels -- in the order CAT12 runs its stages;
+#   CAT_SurfEstimate   per hemisphere, both at once: PBT thickness with the
+#                      sulcal barrier, central, pial and white surfaces, the
+#                      folding-corrected thickness, area, spherical
+#                      registration and surface atlases -- as T1Prep makes
+#                      them.
+#
+# As the shell script of T1Prep did before its surface steps moved to Python,
+# it takes the binaries for the system and processor from bin/<system> beside
+# its own folder, and it processes several images in parallel, as many as the
+# cores and the memory allow.  Everything runs in bash 3.2 (the bash of macOS),
+# on Linux, and in Git Bash, MSYS2 or Cygwin on Windows.
+#
+# ______________________________________________________________________
+#
+# Christian Gaser
+# Structural Brain Mapping Group (https://neuro-jena.github.io)
+# Departments of Neurology and Psychiatry
+# Jena University Hospital
+# ______________________________________________________________________
+
+prog=CAT_Preprocess
+
+# ----------------------------------------------------------------------
+# Defaults
+# ----------------------------------------------------------------------
+
+out_dir=""              # output folder; empty: the folder of each image
+bin_dir=""              # binaries; empty: bin/<system>, else the PATH
+data_dir=""             # templates and atlases; empty: data/ beside scripts/
+multi=-1                # parallel jobs: -1 from cores and memory, 0 or 1 serial
+min_memory=8            # GB one job may need, for -1
+threads=0               # threads of the segmentation; 0: cores / jobs
+estimate_seg=1          # segmentation (else the hemisphere maps must exist)
+estimate_surf=1         # surfaces and thickness
+estimate_spherereg=1    # sphere, spherical registration and surface atlases
+save_pial_white=1       # pial and white surfaces
+save_mwp=1              # modulated warped GM/WM
+save_rp=0               # affine-registered GM/WM
+save_hemi=0             # keep the hemisphere maps after the surfaces
+use_amap=0              # AMAP after LAS
+correct_folding=1       # folding correction of the thickness
+vessel=1                # blood-vessel correction before PBT
+pre_fwhm=2              # smoothing before marching cubes, mm
+median_filter=1         # median-filter passes of PBT and marching cubes
+nii_ext=nii             # extension of the volumes written: nii or nii.gz
+atlas_surf="aparc_DK40.freesurfer,aparc_a2009s.freesurfer"
+debug=0                 # keep the PBT volumes and log every step
+
+inputs=()
+
+# ----------------------------------------------------------------------
+# Folders of this script, also when it is called through a symbolic link
+# ----------------------------------------------------------------------
+
+resolve_script_dir()
+{
+    local src="${BASH_SOURCE[0]}" dir
+    while [ -L "$src" ]; do
+        dir="$(cd -P "$(dirname "$src")" && pwd)"
+        src="$(readlink "$src")"
+        case "$src" in
+            /*) ;;
+            *) src="${dir}/${src}" ;;
+        esac
+    done
+    cd -P "$(dirname "$src")" && pwd
+}
+
+script_dir="$(resolve_script_dir)"
+root_dir="$(cd "${script_dir}/.." && pwd)"
+
+# ----------------------------------------------------------------------
+# Output
+# ----------------------------------------------------------------------
+
+BOLD="" RED="" GREEN="" YELLOW="" NC=""
+if [ -t 1 ] && [ -n "$TERM" ] && command -v tput >/dev/null 2>&1; then
+    BOLD=$(tput bold 2>/dev/null)
+    RED=$(tput setaf 1 2>/dev/null)
+    GREEN=$(tput setaf 2 2>/dev/null)
+    YELLOW=$(tput setaf 3 2>/dev/null)
+    NC=$(tput sgr0 2>/dev/null)
+fi
+
+die()
+{
+    echo "${RED}${prog}: $*${NC}" >&2
+    exit 1
+}
+
+synopsis()
+{
+    echo "Usage: ${prog} [options] <T1.nii[.gz]> [<T1.nii[.gz]> ...]"
+}
+
+usage_error()
+{
+    {
+        echo "${prog}: $*"
+        synopsis
+        echo "Try '${prog} --help' for more information."
+    } >&2
+    exit 1
+}
+
+# time span in seconds as "1 h 2 min", "2 min 13 s" or "38 s"
+format_time()
+{
+    local s=$1
+    if [ "$s" -ge 3600 ]; then
+        echo "$((s / 3600)) h $(((s / 60) % 60)) min"
+    elif [ "$s" -ge 60 ]; then
+        echo "$((s / 60)) min $((s % 60)) s"
+    else
+        echo "${s} s"
+    fi
+}
+
+since()
+{
+    format_time $(($(date +%s) - $1))
+}
+
+help()
+{
+    cat <<EOF
+$(synopsis)
+
+Segmentation, cortical surfaces and thickness of T1-weighted images with the
+CAT-Surface binaries of this system:
+
+  CAT_VolSegment     unified segmentation with geodesic shooting, local
+                     adaptive segmentation (with --amap also AMAP), modulated
+                     warped GM/WM and the hemisphere maps;
+  CAT_SurfEstimate   per hemisphere, both at once: PBT thickness, central,
+                     pial and white surfaces, folding-corrected thickness,
+                     area, spherical registration and surface atlases, as
+                     T1Prep makes them.
+
+Several images are processed in parallel. With the default --multi -1 the
+number of jobs is the smaller of half the cores and the memory divided by
+--min-memory; every job gets an equal share of the cores for its
+segmentation.
+
+Results go to mri/, surf/ and report/ in the output folder, named as T1Prep
+names them:
+
+  mri/p0<name>.nii           label map (CSF 1, GM 2, WM 3, partial volumes)
+  mri/m<name>.nii            bias-corrected image
+  mri/mwp1<name>.nii         grey matter, warped and modulated (also mwp2)
+  mri/rp1<name>.nii          grey matter, affine only (--rp; also rp2)
+  mri/lh.seg.<name>.nii      hemisphere map, kept with --hemi (also rh)
+  surf/lh.central.<name>.gii central surface (also pial, white, sphere,
+                             sphere.reg)
+  surf/lh.thickness.<name>   thickness (also pbt and area)
+  surf/lh.<atlas>.<name>.annot
+                             surface atlas
+  report/CATseg_<name>.json  volumes and what every stage did
+  report/CATlog_<name>.txt   every command and its output
+
+Options:
+  --out-dir <dir>       Output folder. [default: the folder of each image]
+  --multi <n>           Images processed at once: -1 from the cores and the
+                        memory, 0 or 1 one after the other, n at most n
+                        (also limited by the memory). [default: ${multi}]
+  --min-memory <GB>     Memory one job may need: about 3 GB for a 1 mm image,
+                        7 GB for a 0.5 mm one (segmentation; the two
+                        hemispheres take 3 GB together). [default: ${min_memory}]
+  --threads <n>         Threads of each segmentation; 0: the cores divided by
+                        the number of jobs. [default: ${threads}]
+  --amap                Refine the label map by AMAP after LAS.
+  --no-seg              No segmentation: surfaces from the hemisphere maps of
+                        an earlier run with --hemi.
+  --no-surf             No surfaces.
+  --no-sphere-reg       No sphere, spherical registration or surface atlases.
+  --no-pial-white       No pial and white surfaces.
+  --no-mwp              No modulated warped GM/WM.
+  --rp                  Also the affine-registered GM/WM.
+  --hemi                Keep the hemisphere maps.
+  --atlas-surf <list>   Surface atlases, comma-separated, from
+                        atlases_surfaces_32k. [default: ${atlas_surf}]
+  --no-atlas-surf       No surface atlases.
+  --no-correct-folding  Thickness without the folding correction.
+  --no-vessel           No blood-vessel correction before PBT.
+  --pre-fwhm <mm>       Smoothing before marching cubes. [default: ${pre_fwhm}]
+  --median-filter <n>   Median-filter passes against topology artefacts.
+                        [default: ${median_filter}]
+  --gz                  Write .nii.gz instead of .nii.
+  --fast                Same as --no-sphere-reg --no-pial-white --no-mwp.
+  --debug               Keep the PBT volumes (mri/lh.thickness.<name>.nii,
+                        mri/lh.ppm.<name>.nii) and log every step.
+  --bin-dir <dir>       Binaries to use. [default: bin/<system> beside this
+                        script's folder, else the PATH]
+  --data-dir <dir>      Templates and atlases, laid out as T1Prep's
+                        src/t1prep/data. [default: data/ beside this script's
+                        folder]
+  -h, --help            Print this help and exit.
+  --version             Print the version and exit.
+
+<system> is MacOS (arm64), MacOSIntel, Linux (x86_64), LinuxARM64 or Windows.
+The data folder needs:
+
+  templates_MNI152NLin2009cAsym/Template_[0-4]_GS.nii.gz   (six classes; or
+      CAT12's Template_[0-4]_GS_6class.nii beside its Template_[0-4]_GS.nii)
+  templates_MNI152NLin2009cAsym/IBSR.nii.gz, Neuromorphometrics.nii.gz
+  templates_surfaces_32k/{lh,rh}.{central,sphere}.freesurfer.gii
+  atlases_surfaces_32k/{lh,rh}.<atlas>.annot
+
+Example:
+
+  ${prog} --out-dir results --multi 4 sub-*.nii.gz
+
+The exit status is 1 if an image failed, else 0. An image whose sphere could
+not be made keeps every other result and counts as a warning.
+EOF
+}
+
+# ----------------------------------------------------------------------
+# Arguments
+# ----------------------------------------------------------------------
+
+is_int()
+{
+    case "$1" in
+        ''|*[!0-9-]*|?*-*) return 1 ;;
+    esac
+    [ "$1" != "-" ]
+}
+
+is_number()
+{
+    case "$1" in
+        ''|.|*[!0-9.]*|*.*.*) return 1 ;;
+    esac
+    return 0
+}
+
+parse_args()
+{
+    local opt val has_val
+
+    while [ $# -gt 0 ]; do
+        opt=$1
+        val=""
+        has_val=0
+        case "$opt" in
+            --*=*) val=${opt#*=}; opt=${opt%%=*}; has_val=1 ;;
+        esac
+
+        # options with a value
+        case "$opt" in
+            --out-dir|--outdir|--out|--multi|--min-memory|--min-mem|--threads|\
+            --atlas-surf|--pre-fwhm|--median-filter|--bin-dir|--data-dir)
+                if [ $has_val -eq 0 ]; then
+                    [ $# -ge 2 ] || usage_error "option ${opt} needs a value"
+                    val=$2
+                    shift
+                fi
+                ;;
+            *)
+                [ $has_val -eq 0 ] || usage_error "option ${opt} takes no value"
+                ;;
+        esac
+
+        case "$opt" in
+            --out-dir|--outdir|--out) out_dir=$val ;;
+            --multi)
+                is_int "$val" && [ "$val" -ge -1 ] ||
+                    usage_error "--multi needs -1, 0 or a positive number, not '${val}'"
+                multi=$val ;;
+            --min-memory|--min-mem)
+                is_number "$val" && [ "${val%%.*}${val#*.}" != "0" ] ||
+                    usage_error "--min-memory needs a positive number of GB, not '${val}'"
+                min_memory=$val ;;
+            --threads)
+                is_int "$val" && [ "$val" -ge 0 ] ||
+                    usage_error "--threads needs 0 or a positive number, not '${val}'"
+                threads=$val ;;
+            --atlas-surf) atlas_surf=$val ;;
+            --no-atlas-surf) atlas_surf="" ;;
+            --pre-fwhm)
+                is_number "$val" ||
+                    usage_error "--pre-fwhm needs a number of mm, not '${val}'"
+                pre_fwhm=$val ;;
+            --median-filter)
+                is_int "$val" && [ "$val" -ge 0 ] ||
+                    usage_error "--median-filter needs 0 or a positive number, not '${val}'"
+                median_filter=$val ;;
+            --bin-dir) bin_dir=$val ;;
+            --data-dir) data_dir=$val ;;
+            --amap) use_amap=1 ;;
+            --no-seg|--no-segmentation) estimate_seg=0 ;;
+            --no-surf) estimate_surf=0 ;;
+            --no-sphere-reg|--no-sphere) estimate_spherereg=0 ;;
+            --no-pial-white|--no-pial) save_pial_white=0 ;;
+            --no-mwp|--no-warped-seg) save_mwp=0 ;;
+            --rp|--affine-seg) save_rp=1 ;;
+            --hemi|--hemisphere|--hemispheres) save_hemi=1 ;;
+            --no-correct-folding) correct_folding=0 ;;
+            --no-vessel|--no-vessels) vessel=0 ;;
+            --gz) nii_ext=nii.gz ;;
+            --fast) estimate_spherereg=0; save_pial_white=0; save_mwp=0 ;;
+            --debug) debug=1 ;;
+            -h|-help|--help) help; exit 0 ;;
+            -version|--version) print_version; exit 0 ;;
+            --) shift; inputs+=("$@"); break ;;
+            -*) usage_error "unknown option ${opt}" ;;
+            *) inputs+=("$opt") ;;
+        esac
+        shift
+    done
+}
+
+# ----------------------------------------------------------------------
+# Binaries of this system
+# ----------------------------------------------------------------------
+
+# Candidates for bin/<system>, best first
+get_system()
+{
+    local os cpu
+    os=$(uname -s)
+    cpu=$(uname -m)
+    os_type=$os
+    case "$os" in
+        Linux*)
+            case "$cpu" in
+                x86_64|amd64) systems="Linux" ;;
+                aarch64|arm64) systems="LinuxARM64" ;;
+                *) die "no binaries for Linux on ${cpu}" ;;
+            esac
+            ;;
+        Darwin*)
+            if [ "$cpu" = arm64 ]; then
+                systems="MacOS"
+            elif [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ]; then
+                # an x86_64 shell under Rosetta on Apple Silicon
+                systems="MacOS MacOSIntel"
+            else
+                systems="MacOSIntel"
+            fi
+            ;;
+        CYGWIN*|MINGW*|MSYS*) systems="Windows" ;;
+        *) die "unknown system ${os}" ;;
+    esac
+    system=${systems%% *}
+}
+
+has_tool()
+{
+    [ -f "$1" ] && [ -x "$1" ] || [ -f "$1.exe" ]
+}
+
+find_binaries()
+{
+    local dir tool needed=""
+
+    get_system
+    if [ -n "$bin_dir" ]; then
+        [ -d "$bin_dir" ] || die "--bin-dir ${bin_dir} is not a folder"
+        bin_dir="$(cd "$bin_dir" && pwd)"
+    else
+        for dir in $systems; do
+            if has_tool "${root_dir}/bin/${dir}/CAT_VolSegment"; then
+                bin_dir="${root_dir}/bin/${dir}"
+                system=$dir
+                # macOS refuses downloaded binaries until the quarantine is gone
+                if [ "${os_type#Darwin}" != "$os_type" ] &&
+                   xattr -p com.apple.quarantine "${bin_dir}/CAT_VolSegment" >/dev/null 2>&1; then
+                    xattr -dr com.apple.quarantine "$bin_dir" 2>/dev/null
+                fi
+                break
+            fi
+        done
+    fi
+    if [ -n "$bin_dir" ]; then
+        PATH="${bin_dir}:${PATH}"
+        export PATH
+    fi
+
+    [ $estimate_seg -eq 1 ] && needed="CAT_VolSegment"
+    [ $estimate_surf -eq 1 ] && needed="${needed} CAT_SurfEstimate"
+    for tool in $needed; do
+        command -v "$tool" >/dev/null 2>&1 ||
+            die "${tool} not found in ${bin_dir:-bin/${system} or the PATH}; give the binaries with --bin-dir"
+    done
+
+    # -mwp1 came with CAT_SurfEstimate; older binaries would fail per image
+    if [ $estimate_seg -eq 1 ] && [ $save_mwp -eq 1 ] &&
+       ! CAT_VolSegment -help 2>/dev/null | grep -q -- "-mwp1"; then
+        die "$(command -v CAT_VolSegment) is too old: it has no -mwp1"
+    fi
+    version=$(CAT_VolSegment -version 2>/dev/null || CAT_SurfEstimate -version 2>/dev/null)
+    version=${version##* }
+}
+
+print_version()
+{
+    local v dir
+    get_system
+    if [ -z "$bin_dir" ]; then
+        for dir in $systems; do
+            has_tool "${root_dir}/bin/${dir}/CAT_VolSegment" &&
+                { bin_dir="${root_dir}/bin/${dir}"; break; }
+        done
+    fi
+    [ -n "$bin_dir" ] && PATH="${bin_dir}:${PATH}"
+    v=$(CAT_VolSegment -version 2>/dev/null || CAT_SurfEstimate -version 2>/dev/null)
+    if [ -n "$v" ]; then
+        echo "${prog} (CAT-Surface) ${v##* }"
+    else
+        echo "${prog} (CAT-Surface binaries not found)"
+    fi
+}
+
+# ----------------------------------------------------------------------
+# Templates and atlases
+# ----------------------------------------------------------------------
+
+# first of <base>.nii, <base>.nii.gz that exists
+find_nifti()
+{
+    local ext
+    for ext in nii nii.gz; do
+        [ -f "$1.$ext" ] && { echo "$1.$ext"; return 0; }
+    done
+    return 1
+}
+
+find_data()
+{
+    local tpl_dir h f atl missing=""
+
+    [ -n "$data_dir" ] || data_dir="${root_dir}/data"
+    [ -d "$data_dir" ] ||
+        die "data folder ${data_dir} not found; give T1Prep's src/t1prep/data with --data-dir"
+    data_dir="$(cd "$data_dir" && pwd)"
+    tpl_dir="${data_dir}/templates_MNI152NLin2009cAsym"
+    surf_tpl_dir="${data_dir}/templates_surfaces_32k"
+    atlas_dir="${data_dir}/atlases_surfaces_32k"
+
+    if [ $estimate_seg -eq 1 ]; then
+        # CAT12's six-class series, whose GM/WM series CAT_VolSegment finds
+        # beside it for the deformation; else T1Prep's, which has six classes
+        template0=$(find_nifti "${tpl_dir}/Template_0_GS_6class") ||
+            template0=$(find_nifti "${tpl_dir}/Template_0_GS") ||
+            missing="${missing}
+  ${tpl_dir}/Template_0_GS.nii.gz"
+        atlas_ibsr=$(find_nifti "${tpl_dir}/IBSR") ||
+            missing="${missing}
+  ${tpl_dir}/IBSR.nii.gz"
+        atlas_guard=$(find_nifti "${tpl_dir}/Neuromorphometrics") ||
+            missing="${missing}
+  ${tpl_dir}/Neuromorphometrics.nii.gz"
+    fi
+
+    atlases=()
+    if [ $estimate_surf -eq 1 ] && [ $estimate_spherereg -eq 1 ]; then
+        for h in lh rh; do
+            for f in "${surf_tpl_dir}/${h}.central.freesurfer.gii" \
+                     "${surf_tpl_dir}/${h}.sphere.freesurfer.gii"; do
+                [ -f "$f" ] || missing="${missing}
+  ${f}"
+            done
+        done
+        # T1Prep's format "'a','b'" is accepted as well as a,b
+        for atl in $(echo "$atlas_surf" | tr -d "' " | tr ',' ' '); do
+            atlases+=("$atl")
+            for h in lh rh; do
+                [ -f "${atlas_dir}/${h}.${atl}.annot" ] ||
+                    missing="${missing}
+  ${atlas_dir}/${h}.${atl}.annot"
+            done
+        done
+    fi
+
+    [ -z "$missing" ] || die "missing in the data folder:${missing}"
+}
+
+# ----------------------------------------------------------------------
+# Images
+# ----------------------------------------------------------------------
+
+check_inputs()
+{
+    local i f base odir dups
+
+    [ ${#inputs[@]} -gt 0 ] || usage_error "no image given"
+
+    # the output folder is only created once everything has been checked
+    if [ -n "$out_dir" ]; then
+        if [ -d "$out_dir" ]; then
+            odir="$(cd "$out_dir" && pwd)"
+        else
+            case "$out_dir" in
+                /*) odir=$out_dir ;;
+                *) odir="${PWD}/${out_dir}" ;;
+            esac
+        fi
+    fi
+
+    names=()
+    odirs=()
+    for ((i = 0; i < ${#inputs[@]}; i++)); do
+        f=${inputs[$i]}
+        case "$f" in
+            *.nii|*.nii.gz) ;;
+            *) die "${f} is not a NIfTI file (.nii or .nii.gz)" ;;
+        esac
+        [ -f "$f" ] || die "${f} not found"
+        base=$(basename "$f")
+        base=${base%.gz}
+        names[$i]=${base%.nii}
+        if [ -n "$out_dir" ]; then
+            odirs[$i]=$odir
+        else
+            odirs[$i]="$(cd "$(dirname "$f")" && pwd)"
+        fi
+    done
+
+    # two images of one name would write the same files
+    dups=$(for ((i = 0; i < ${#inputs[@]}; i++)); do
+               echo "  ${odirs[$i]}/${names[$i]}"
+           done | sort | uniq -d)
+    [ -z "$dups" ] || die "images with the same name and output folder:
+${dups}"
+
+    if [ -n "$out_dir" ]; then
+        mkdir -p "$odir" 2>/dev/null || die "cannot create the output folder ${out_dir}"
+    fi
+}
+
+# ----------------------------------------------------------------------
+# Number of jobs and threads
+# ----------------------------------------------------------------------
+
+get_cores()
+{
+    local n=""
+    case "$os_type" in
+        Darwin*) n=$(sysctl -n hw.ncpu 2>/dev/null) ;;
+        CYGWIN*|MINGW*|MSYS*) n=$NUMBER_OF_PROCESSORS ;;
+    esac
+    [ -n "$n" ] || n=$(getconf _NPROCESSORS_ONLN 2>/dev/null)
+    [ -n "$n" ] || n=$(grep -c ^processor /proc/cpuinfo 2>/dev/null)
+    is_int "$n" && [ "$n" -gt 0 ] || n=1
+    echo "$n"
+}
+
+# installed memory in MB
+get_memory()
+{
+    local mb=""
+    case "$os_type" in
+        Darwin*) mb=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1048576 )) ;;
+        *) [ -r /proc/meminfo ] &&
+               mb=$(awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo) ;;
+    esac
+    is_int "$mb" || mb=0
+    echo "$mb"
+}
+
+get_jobs()
+{
+    local mem_mb mem_jobs cpu_jobs n=${#inputs[@]}
+
+    cores=$(get_cores)
+    mem_mb=$(get_memory)
+    if [ "$mem_mb" -gt 0 ]; then
+        mem_jobs=$(awk -v m="$mem_mb" -v g="$min_memory" 'BEGIN { print int(m / 1024 / g) }')
+        [ "$mem_jobs" -ge 1 ] || mem_jobs=1
+    else
+        mem_jobs=$n
+    fi
+
+    # a job runs both hemispheres at once
+    cpu_jobs=$((cores / 2))
+    [ $cpu_jobs -ge 1 ] || cpu_jobs=1
+
+    if [ "$multi" -lt 0 ]; then
+        jobs=$cpu_jobs
+        [ $mem_jobs -lt $jobs ] && jobs=$mem_jobs
+    elif [ "$multi" -le 1 ]; then
+        jobs=1
+    else
+        jobs=$multi
+        if [ $mem_jobs -lt $jobs ]; then
+            echo "${YELLOW}${prog}: ${jobs} jobs need more than the memory; using ${mem_jobs} (--min-memory ${min_memory} GB)${NC}"
+            jobs=$mem_jobs
+        fi
+    fi
+    [ $jobs -le $n ] || jobs=$n
+
+    if [ "$threads" -gt 0 ]; then
+        seg_threads=$threads
+    elif [ $jobs -gt 1 ]; then
+        seg_threads=$((cores / jobs))
+        [ $seg_threads -ge 1 ] || seg_threads=1
+    else
+        seg_threads=0       # the library's default
+    fi
+}
+
+# ----------------------------------------------------------------------
+# Commands
+# ----------------------------------------------------------------------
+
+# Run a command in the background and wait for it, so that a TERM sent to this
+# (sub)shell reaches the trap at once and the trap can stop the command.
+# Its output goes to the log.
+run_logged()
+{
+    local log=$1 start status
+    shift
+    start=$(date +%s)
+    {
+        echo
+        echo "\$ $(printf '%q ' "$@")"
+    } >> "$log"
+    "$@" >> "$log" 2>&1 < /dev/null &
+    children=$!
+    wait $children
+    status=$?
+    children=""
+    echo "exit status ${status} after $(since "$start")" >> "$log"
+    return $status
+}
+
+stop_children()
+{
+    trap - TERM
+    [ -n "$children" ] && kill -TERM $children 2>/dev/null
+    [ -n "$children" ] && wait $children 2>/dev/null
+    exit 143
+}
+
+# One hemisphere; runs as a background job of process_image.
+# Exit status: 0, 1 failed, 2 surfaces but no sphere.
+surface_hemi()
+{
+    local h=$1 name=$2 mri=$3 surf=$4 log=$5 other atl
+    local cmd
+
+    children=""
+    trap stop_children TERM
+
+    if [ "$h" = lh ]; then other=rh; else other=lh; fi
+    cmd=(CAT_SurfEstimate
+         -contra "${mri}/${other}.seg.${name}.${nii_ext}"
+         -central "${surf}/${h}.central.${name}.gii"
+         -thickness "${surf}/${h}.thickness.${name}"
+         -pbt "${surf}/${h}.pbt.${name}"
+         -area "${surf}/${h}.area.${name}"
+         -pre-fwhm "$pre_fwhm"
+         -median-filter "$median_filter")
+    if [ $save_pial_white -eq 1 ]; then
+        cmd+=(-pial "${surf}/${h}.pial.${name}.gii"
+              -white "${surf}/${h}.white.${name}.gii")
+    else
+        cmd+=(-no-pial-white)
+    fi
+    if [ $estimate_spherereg -eq 1 ]; then
+        cmd+=(-sphere "${surf}/${h}.sphere.${name}.gii"
+              -sphere-reg "${surf}/${h}.sphere.reg.${name}.gii"
+              -template "${surf_tpl_dir}/${h}.central.freesurfer.gii"
+                        "${surf_tpl_dir}/${h}.sphere.freesurfer.gii")
+        for atl in "${atlases[@]}"; do
+            cmd+=(-annot "${atlas_dir}/${h}.${atl}.annot"
+                         "${surf}/${h}.${atl}.${name}.annot")
+        done
+    fi
+    [ $correct_folding -eq 1 ] || cmd+=(-no-correct-folding)
+    [ $vessel -eq 1 ] || cmd+=(-no-vessel)
+    [ $use_amap -eq 1 ] && cmd+=(-amap)
+    if [ $debug -eq 1 ]; then
+        cmd+=(-gmt "${mri}/${h}.thickness.${name}.${nii_ext}"
+              -ppm "${mri}/${h}.ppm.${name}.${nii_ext}"
+              -verbose)
+    fi
+    cmd+=("${mri}/${h}.seg.${name}.${nii_ext}")
+
+    run_logged "$log" "${cmd[@]}"
+}
+
+# One image: segmentation, then both hemispheres at once.
+# Writes its exit status (0, 1 failed, 2 warning) to <status dir>/<index>.
+process_image()
+{
+    local i=$1 input=${inputs[$1]} name=${names[$1]} odir=${odirs[$1]}
+    local mri surf report log tag start t status=0 h st_lh st_rh pid_lh pid_rh
+    local cmd
+
+    children=""
+    trap stop_children TERM
+
+    mri="${odir}/mri"
+    surf="${odir}/surf"
+    report="${odir}/report"
+    log="${report}/CATlog_${name}.txt"
+    tag="${name}"
+    [ ${#inputs[@]} -gt 1 ] && tag="${name} ($((i + 1))/${#inputs[@]})"
+    start=$(date +%s)
+
+    mkdir -p "$mri" "$report" || { echo 1 > "${status_dir}/${i}"; return 1; }
+    [ $estimate_surf -eq 1 ] && mkdir -p "$surf"
+    {
+        echo "${prog} (CAT-Surface ${version}), $(date)"
+        echo "System: $(uname -a)"
+        echo "Binaries: ${bin_dir:-$(dirname "$(command -v CAT_SurfEstimate 2>/dev/null || command -v CAT_VolSegment)")}"
+        echo "Data: ${data_dir}"
+        echo "Input: ${input}"
+    } > "$log"
+    echo "Started  ${tag}"
+
+    if [ $estimate_seg -eq 1 ]; then
+        cmd=(CAT_VolSegment -threads "$seg_threads"
+             -label "${mri}/p0${name}.${nii_ext}"
+             -corrected "${mri}/m${name}.${nii_ext}"
+             -report "${report}/CATseg_${name}.json")
+        if [ $estimate_surf -eq 1 ] || [ $save_hemi -eq 1 ]; then
+            cmd+=(-lh "${mri}/lh.seg.${name}.${nii_ext}"
+                  -rh "${mri}/rh.seg.${name}.${nii_ext}"
+                  -atlas "$atlas_ibsr" -guard "$atlas_guard")
+        fi
+        if [ $save_mwp -eq 1 ]; then
+            cmd+=(-mwp1 "${mri}/mwp1${name}.${nii_ext}"
+                  -mwp2 "${mri}/mwp2${name}.${nii_ext}")
+        fi
+        if [ $save_rp -eq 1 ]; then
+            cmd+=(-rp1 "${mri}/rp1${name}.${nii_ext}"
+                  -rp2 "${mri}/rp2${name}.${nii_ext}")
+        fi
+        [ $use_amap -eq 1 ] && cmd+=(-amap)
+        [ $debug -eq 1 ] && cmd+=(-verbose)
+        cmd+=("$input" "$template0")
+
+        t=$(date +%s)
+        if run_logged "$log" "${cmd[@]}"; then
+            echo "  ${name}: segmentation $(since "$t")"
+        else
+            echo "${RED}  ${name}: segmentation failed, see ${log}${NC}"
+            echo 1 > "${status_dir}/${i}"
+            return 1
+        fi
+    fi
+
+    if [ $estimate_surf -eq 1 ]; then
+        for h in lh rh; do
+            if [ ! -f "${mri}/${h}.seg.${name}.${nii_ext}" ]; then
+                echo "${RED}  ${name}: ${mri}/${h}.seg.${name}.${nii_ext} not found${NC}"
+                echo 1 > "${status_dir}/${i}"
+                return 1
+            fi
+        done
+
+        # both hemispheres at once, each with a log of its own
+        t=$(date +%s)
+        surface_hemi lh "$name" "$mri" "$surf" "${log}.lh" &
+        pid_lh=$!
+        surface_hemi rh "$name" "$mri" "$surf" "${log}.rh" &
+        pid_rh=$!
+        children="$pid_lh $pid_rh"
+        wait $pid_lh
+        st_lh=$?
+        wait $pid_rh
+        st_rh=$?
+        children=""
+        for h in lh rh; do
+            {
+                echo
+                echo "---------------- ${h} ----------------"
+                cat "${log}.${h}"
+            } >> "$log" 2>/dev/null
+            rm -f "${log}.${h}"
+        done
+
+        if [ $st_lh -eq 1 ] || [ $st_rh -eq 1 ] ||
+           [ $st_lh -gt 2 ] || [ $st_rh -gt 2 ]; then
+            echo "${RED}  ${name}: surfaces failed (lh ${st_lh}, rh ${st_rh}), see ${log}${NC}"
+            status=1
+        elif [ $st_lh -eq 2 ] || [ $st_rh -eq 2 ]; then
+            echo "${YELLOW}  ${name}: surfaces $(since "$t"), but no spherical map (lh ${st_lh}, rh ${st_rh}): no registration and no atlases${NC}"
+            status=2
+        else
+            echo "  ${name}: surfaces $(since "$t")"
+        fi
+
+        # the hemisphere maps are only kept if asked for or if they are needed
+        # again for a run with --no-seg after a failure
+        if [ $save_hemi -eq 0 ] && [ $status -ne 1 ] && [ $estimate_seg -eq 1 ]; then
+            rm -f "${mri}/lh.seg.${name}.${nii_ext}" "${mri}/rh.seg.${name}.${nii_ext}"
+        fi
+    fi
+
+    if [ $status -eq 1 ]; then
+        echo "${RED}Failed   ${tag} after $(since "$start")${NC}"
+    else
+        echo "${GREEN}Finished ${tag} after $(since "$start")${NC}"
+    fi
+    echo $status > "${status_dir}/${i}"
+    return $status
+}
+
+# ----------------------------------------------------------------------
+# Jobs
+# ----------------------------------------------------------------------
+
+running=""
+n_running=0
+
+# Drop the jobs that have ended from $running.  It must run in this shell, not
+# in $(...): a PID kept after its job ended could be reused by another
+# process, which the interrupt would then stop.
+update_running()
+{
+    local pid still=""
+    n_running=0
+    for pid in $running; do
+        if kill -0 "$pid" 2>/dev/null; then
+            still="${still} ${pid}"
+            n_running=$((n_running + 1))
+        fi
+    done
+    running=$still
+}
+
+on_interrupt()
+{
+    local pid
+    trap - INT TERM
+    echo >&2
+    echo "${RED}${prog}: interrupted, stopping the running images${NC}" >&2
+    for pid in $running; do
+        kill -TERM "$pid" 2>/dev/null
+    done
+    wait 2>/dev/null
+    exit 130
+}
+
+cleanup()
+{
+    [ -n "$status_dir" ] && rm -rf "$status_dir"
+}
+
+run_all()
+{
+    local i n=${#inputs[@]} start st ok=0 warned=0 failed=0 failed_list=""
+
+    status_dir=$(mktemp -d "${TMPDIR:-/tmp}/${prog}.XXXXXX") ||
+        die "cannot create a temporary folder"
+    trap cleanup EXIT
+    trap on_interrupt INT TERM
+
+    start=$(date +%s)
+    for ((i = 0; i < n; i++)); do
+        update_running
+        while [ $n_running -ge $jobs ]; do
+            sleep 1
+            update_running
+        done
+        process_image "$i" &
+        running="${running} $!"
+    done
+    update_running
+    while [ $n_running -gt 0 ]; do
+        sleep 1
+        update_running
+    done
+    wait 2>/dev/null
+
+    for ((i = 0; i < n; i++)); do
+        st=$(cat "${status_dir}/${i}" 2>/dev/null)
+        case "$st" in
+            0) ok=$((ok + 1)) ;;
+            2) warned=$((warned + 1)) ;;
+            *) failed=$((failed + 1))
+               failed_list="${failed_list}
+  ${inputs[$i]}: ${odirs[$i]}/report/CATlog_${names[$i]}.txt" ;;
+        esac
+    done
+
+    echo
+    echo "${BOLD}${n} image(s) after $(since "$start"): ${ok} done, ${warned} with warnings, ${failed} failed${NC}"
+    if [ $failed -gt 0 ]; then
+        echo "${RED}Failed (see the logs):${failed_list}${NC}"
+        return 1
+    fi
+    return 0
+}
+
+# ----------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------
+
+main()
+{
+    if [ $# -eq 0 ]; then
+        {
+            synopsis
+            echo
+            echo "Segmentation, cortical surfaces and thickness of T1-weighted images with"
+            echo "the CAT-Surface binaries of this system, several images in parallel."
+            echo "Try '${prog} --help' for more information."
+        } >&2
+        exit 1
+    fi
+
+    parse_args "$@"
+    [ $estimate_seg -eq 1 ] || [ $estimate_surf -eq 1 ] ||
+        usage_error "--no-seg and --no-surf leave nothing to do"
+    [ ${#inputs[@]} -gt 0 ] || usage_error "no image given"
+
+    find_binaries
+    find_data
+    check_inputs
+    get_jobs
+
+    echo "${BOLD}${prog} (CAT-Surface ${version})${NC}"
+    echo "Binaries: ${bin_dir:-PATH} (${system})"
+    echo "Data:     ${data_dir}"
+    if [ $jobs -gt 1 ]; then
+        echo "Images:   ${#inputs[@]}, ${jobs} at once, ${seg_threads} threads each (${cores} cores)"
+    else
+        echo "Images:   ${#inputs[@]}, one after the other"
+    fi
+    echo
+
+    run_all
+    exit $?
+}
+
+main "$@"

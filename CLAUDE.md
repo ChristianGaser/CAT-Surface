@@ -3359,6 +3359,40 @@ synthetic mesh, against what *A failed inflation* says. The chain reports it
 failing; `tests/test_surfestimate.c` uses a shell of 18/21 mm (7111 vertices) for the full
 chain and keeps the small one for that path.
 
+### The pipeline script (`scripts/CAT_Preprocess`)
+
+`scripts/CAT_Preprocess` is the shell front-end of the two chains: per image `CAT_VolSegment`
+(label, corrected image, hemisphere maps, `mwp1`/`mwp2`, report), then `CAT_SurfEstimate` for both
+hemispheres at once with `-contra`, outputs named by the CAT12 column of T1Prep's `Names.tsv`.
+It follows the shell script T1Prep had before 2026-05 (`get_OS()` and `parallelize`): binaries
+from `bin/{MacOS,MacOSIntel,Linux,LinuxARM64,Windows}` beside its folder, else the PATH or
+`--bin-dir`; data laid out as T1Prep's `src/t1prep/data`; T1Prep's option names. Called with the
+same arguments it writes the same bytes as the two tools called directly (IXI199; the GIfTI
+metadata holds the output path).
+
+Things that are easy to break:
+
+- **bash 3.2.** `/usr/bin/env bash` is 3.2 on macOS: no `wait -n`, no associative arrays, no
+  `mapfile`. The job pool polls `kill -0` every second, and the list of running PIDs is pruned in
+  the main shell (`update_running`), never inside `$(...)`: a PID kept after its job ended can be
+  reused by another process, which an interrupt would then stop.
+- **Signals.** Background jobs of a shell without job control ignore SIGINT, so Ctrl-C reaches only
+  the script; its trap sends TERM to the image jobs. Every tool is started as `cmd & wait $!`, so
+  that the TERM trap of the job fires at once and stops the tool (a trap waits for a foreground
+  command). A subshell's `jobs` is empty, so the PIDs are tracked by hand. Test an interrupt with
+  `set -m` and `kill -INT -- -<pgid>`, as a terminal sends it: a plain `kill -INT` to a script
+  started with `&` from a non-interactive shell is ignored on entry and cannot be trapped.
+- **Memory.** Peak RSS on the MacBook Air M5: segmentation 2.55 GB at 1 mm (IXI199), 7.0 GB at
+  0.5 mm (yv98); one hemisphere 1.4 GB. `--min-memory` 8 GB per job therefore covers 0.5 mm input;
+  `--multi -1` takes the smaller of half the cores and the memory divided by it.
+- Exit status 2 of `CAT_SurfEstimate` (no spherical map) is a warning, not a failure; the
+  hemisphere maps are removed after the surfaces unless `--hemi` is given or the surfaces failed
+  (then they are kept for a rerun with `--no-seg`).
+
+Tested with stub binaries (shell scripts that create the outputs and sleep) for the pool limit,
+the summary, `--gz`/`--rp`/`--debug` and interrupts in both phases, under bash 3.2 and 5.2 on
+macOS; Linux and Windows are not tested.
+
 ## Architecture rules
 
 1. **Library-first:** All non-trivial logic belongs in `Lib/`, not `Progs/`.
