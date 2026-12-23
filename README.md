@@ -284,13 +284,12 @@ parallel, and writes the results to `mri/`, `surf/` and `report/` with T1Prep's
 names. Like the shell script of T1Prep it takes the binaries for the system and
 processor from `bin/<system>` beside its own folder (`MacOS`, `MacOSIntel`,
 `Linux`, `LinuxARM64`, `Windows`), else from the PATH or `--bin-dir`; the
-templates and atlases come from a folder laid out as T1Prep's
-`src/t1prep/data` (`--data-dir`). It runs in the bash 3.2 of macOS, on Linux,
-and in Git Bash, MSYS2 or Cygwin on Windows.
+templates and atlases come from `data/` beside its folder, where it downloads
+them on the first run, or from `--data-dir`. It runs in the bash 3.2 of macOS,
+on Linux, and in Git Bash, MSYS2 or Cygwin on Windows.
 
 ```bash
-scripts/CAT_Preprocess --data-dir T1Prep/src/t1prep/data --out-dir results \
-    --multi -1 sub-*.nii.gz
+scripts/CAT_Preprocess --out-dir results --multi -1 sub-*.nii.gz
 ```
 
 `--multi -1` (the default) runs as many images at once as half the cores and
@@ -298,6 +297,25 @@ the memory allow (`--min-memory`, 8 GB per image by default: the segmentation
 of a 0.5 mm image needs 7 GB, that of a 1 mm image about 3 GB, and the two
 hemispheres together about 3 GB). Ctrl-C stops every running tool. `--help`
 lists the options.
+
+### Templates and atlases: `scripts/CAT_DownloadTemplates`
+
+The templates and atlases are shared with T1Prep and kept in
+[CAT-Templates](https://github.com/ChristianGaser/CAT-Templates).
+`scripts/CAT_DownloadTemplates` downloads the four sets `CAT_Preprocess` reads
+(58 MB) from the release this version uses, checked against its SHA-256, into
+`data/`. `CAT_Preprocess` calls it by itself; call it directly to prepare a
+machine without internet, to fill another folder, or to get further sets:
+
+```bash
+scripts/CAT_DownloadTemplates                          # what CAT_Preprocess needs
+scripts/CAT_DownloadTemplates --list                   # all sets with their sizes
+scripts/CAT_DownloadTemplates --data-dir /shared/data  # then CAT_Preprocess --data-dir /shared/data
+scripts/CAT_DownloadTemplates templates_surfaces_164k  # a further set
+```
+
+The files have [licenses of their own](https://github.com/ChristianGaser/CAT-Templates/blob/main/LICENSES.md),
+some for non-commercial use only.
 
 ### External binary GIFTI files
 

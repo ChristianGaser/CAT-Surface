@@ -69,6 +69,8 @@ EXTRA_DIST = \
     autogen.sh \
     Doxyfile \
     scripts/generate_doxygen_docs.sh \
+    scripts/CAT_Preprocess \
+    scripts/CAT_DownloadTemplates \
     3rdparty/gifticlib/LICENSE.gifti \
     3rdparty/gifticlib/README.gifti \
     3rdparty/fftw \

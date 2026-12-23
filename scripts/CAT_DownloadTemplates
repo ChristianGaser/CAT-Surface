@@ -1,0 +1,277 @@
+#!/usr/bin/env bash
+#
+# CAT_DownloadTemplates
+#
+# Downloads the templates and atlases that CAT-Surface needs from a release of
+# https://github.com/ChristianGaser/CAT-Templates into data/ beside the folder
+# of this script, where CAT_Preprocess looks for them.  CAT_Preprocess calls
+# this script itself when files are missing.
+#
+# The release is pinned below by the checksum of its manifest (templates.tsv),
+# which holds the checksums of all archives and files.  Sets whose files are
+# already there are not downloaded again.  Runs in bash 3.2 (macOS), on Linux,
+# and in Git Bash, MSYS2 or Cygwin on Windows.
+#
+# ______________________________________________________________________
+#
+# Christian Gaser
+# Structural Brain Mapping Group (https://neuro-jena.github.io)
+# Departments of Neurology and Psychiatry
+# Jena University Hospital
+# ______________________________________________________________________
+
+prog=CAT_DownloadTemplates
+
+# The release of CAT-Templates and the SHA-256 of its templates.tsv, as its
+# tools/make_release.py prints it.  Change both together.
+release=2026.12
+manifest_sha256=c9ca8755b417b5eb328c89720b02e2450187f9b2c871fd9e30d333042ca820ed
+
+url="${CAT_TEMPLATE_URL:-https://github.com/ChristianGaser/CAT-Templates/releases/download/${release}}"
+
+# What CAT_Preprocess reads; the other sets are for T1Prep and its viewers
+default_sets="shooting_templates atlases_volumes templates_surfaces_32k atlases_surfaces_32k"
+
+data_dir=""             # target; empty: data/ beside scripts/
+sets=""                 # sets to download; empty: default_sets
+tmp=""                  # downloads until they are checked, inside data_dir
+
+die()
+{
+    echo "${prog}: $*" >&2
+    exit 1
+}
+
+usage_error()
+{
+    {
+        echo "${prog}: $*"
+        echo "Usage: ${prog} [options] [<set> ...]"
+        echo "Try '${prog} --help' for more information."
+    } >&2
+    exit 1
+}
+
+help()
+{
+    cat <<END
+Usage: ${prog} [options] [<set> ...]
+
+Downloads templates and atlases of CAT-Templates, release ${release}, for
+CAT_Preprocess, which also does it by itself when files are missing. Files that
+are already there and unchanged are not downloaded again.
+
+Without a set it gets those CAT_Preprocess reads:
+
+  shooting_templates       templates of the segmentation and deformation
+  atlases_volumes          volume atlases
+  templates_surfaces_32k   average surfaces and spheres
+  atlases_surfaces_32k     surface atlases
+
+Options:
+  --all              Every set of the release.
+  --list             List the sets with their sizes and exit.
+  --data-dir <dir>   Folder to download to. [default: data/ beside this
+                     script's folder]
+  -h, --help         Print this help and exit.
+  --version          Print the release and exit.
+
+The files have different licenses, some for non-commercial use only: see
+LICENSES.md in the folder. CAT_TEMPLATE_URL replaces the address of the
+release, e.g. by a mirror or a file:// folder.
+END
+}
+
+# ----------------------------------------------------------------------
+# Tools that differ between the systems
+# ----------------------------------------------------------------------
+
+sha256()
+{
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$@"
+    else
+        shasum -a 256 "$@"
+    fi
+}
+
+sha256_of()
+{
+    sha256 < "$1" | cut -d ' ' -f 1
+}
+
+fetch() # name, file
+{
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --retry 3 --connect-timeout 30 -o "$2" "${url}/$1"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O "$2" "${url}/$1"
+    else
+        die "neither curl nor wget found"
+    fi || die "could not download ${url}/$1"
+}
+
+# ----------------------------------------------------------------------
+# Manifest: "archive <sha256> <bytes> <name>" and
+#           "file <sha256> <bytes> <archive> <path>", separated by tabs
+# ----------------------------------------------------------------------
+
+manifest=""
+
+find_manifest() # writable folder for a download
+{
+    manifest="${data_dir}/templates.tsv"
+    if [ -f "$manifest" ] && [ "$(sha256_of "$manifest")" = "$manifest_sha256" ]; then
+        return
+    fi
+    manifest="$1/templates.tsv"
+    fetch templates.tsv "$manifest"
+    [ "$(sha256_of "$manifest")" = "$manifest_sha256" ] ||
+        die "templates.tsv from ${url} is not that of release ${release}"
+}
+
+all_sets()
+{
+    awk -F '\t' '$1 == "archive" { sub(/\.tar\.gz$/, "", $4); print $4 }' "$manifest"
+}
+
+archive_field() # set, column
+{
+    awk -F '\t' -v name="$1.tar.gz" -v col="$2" \
+        '$1 == "archive" && $4 == name { print $col }' "$manifest"
+}
+
+# whether every file of the set is in the folder with its checksum
+is_complete() # set, folder
+{
+    awk -F '\t' -v name="$1.tar.gz" \
+        '$1 == "file" && $4 == name { print $2 " *" $5 }' "$manifest" > "${tmp}/files"
+    [ -s "${tmp}/files" ] && (cd "$2" && sha256 -c "${tmp}/files") >/dev/null 2>&1
+}
+
+get_set() # set
+{
+    local archive="${tmp}/$1.tar.gz" mb path
+    mb=$((($(archive_field "$1" 3) + 500000) / 1000000))
+    if [ "$mb" -eq 0 ]; then mb="<1"; fi
+    echo "Downloading $1 (${mb} MB) ..."
+    fetch "$1.tar.gz" "$archive"
+    [ "$(sha256_of "$archive")" = "$(archive_field "$1" 2)" ] ||
+        die "$1.tar.gz is damaged or not that of release ${release}"
+
+    rm -rf "${tmp}/unpacked"
+    mkdir "${tmp}/unpacked" &&
+        tar -xzf "$archive" -C "${tmp}/unpacked" ||
+        die "could not unpack $1.tar.gz"
+    is_complete "$1" "${tmp}/unpacked" || die "$1.tar.gz does not hold the files of its set"
+
+    # file by file, each in one step: another run may read the folder
+    (cd "${tmp}/unpacked" && find . -type f) > "${tmp}/unpacked.txt"
+    while IFS= read -r path; do
+        mkdir -p "${data_dir}/$(dirname "$path")" &&
+            mv -f "${tmp}/unpacked/${path}" "${data_dir}/${path}" ||
+            die "could not write ${data_dir}/${path#./}"
+    done < "${tmp}/unpacked.txt"
+    rm -f "$archive"
+}
+
+# ----------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------
+
+resolve_script_dir()
+{
+    local src="${BASH_SOURCE[0]}" dir
+    while [ -L "$src" ]; do
+        dir="$(cd -P "$(dirname "$src")" && pwd)"
+        src="$(readlink "$src")"
+        case "$src" in
+            /*) ;;
+            *) src="${dir}/${src}" ;;
+        esac
+    done
+    cd -P "$(dirname "$src")" && pwd
+}
+
+cleanup()
+{
+    [ -z "$tmp" ] || rm -rf "$tmp"
+}
+
+list_sets()
+{
+    local name mark
+    echo "CAT-Templates ${release}; * = downloaded by default"
+    for name in $(all_sets); do
+        case " $default_sets " in
+            *" $name "*) mark="*" ;;
+            *) mark=" " ;;
+        esac
+        archive_field "$name" 3 |
+            awk -v name="$name" -v mark="$mark" \
+                '{ printf "%s %-26s %5.1f MB\n", mark, name, $1 / 1e6 }'
+    done
+}
+
+main()
+{
+    local all=0 list=0 name known
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --all) all=1 ;;
+            --list) list=1 ;;
+            --data-dir)
+                [ $# -gt 1 ] && [ -n "$2" ] || usage_error "--data-dir needs a folder"
+                data_dir="$2"
+                shift ;;
+            --data-dir=?*) data_dir="${1#*=}" ;;
+            -h|--help) help; exit 0 ;;
+            --version) echo "${prog} (CAT-Templates ${release})"; exit 0 ;;
+            -*) usage_error "unrecognized option '$1'" ;;
+            *) sets="${sets} ${1%.tar.gz}" ;;
+        esac
+        shift
+    done
+    [ -n "$data_dir" ] || data_dir="$(cd "$(resolve_script_dir)/.." && pwd)/data"
+
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    if [ $list -eq 1 ]; then
+        tmp="$(mktemp -d)" || die "could not make a temporary folder"
+        find_manifest "$tmp"
+        list_sets
+        exit 0
+    fi
+
+    mkdir -p "$data_dir" 2>/dev/null && data_dir="$(cd "$data_dir" && pwd)" &&
+        tmp="$(mktemp -d "${data_dir}/.download.XXXXXX" 2>/dev/null)" ||
+        die "cannot write to ${data_dir}; choose another folder with --data-dir"
+    find_manifest "$tmp"
+
+    known=" $(all_sets | tr '\n' ' ')"
+    if [ $all -eq 1 ]; then
+        sets="$known"
+    elif [ -z "$sets" ]; then
+        sets="$default_sets"
+    fi
+    for name in $sets; do
+        case "$known" in
+            *" $name "*) ;;
+            *) usage_error "no set '${name}' in release ${release}; --list shows them" ;;
+        esac
+    done
+
+    for name in $sets; do
+        is_complete "$name" "$data_dir" || get_set "$name"
+    done
+    if [ "$manifest" != "${data_dir}/templates.tsv" ]; then
+        mv -f "$manifest" "${data_dir}/templates.tsv" ||
+            die "could not write ${data_dir}/templates.tsv"
+    fi
+    echo "Templates and atlases (CAT-Templates ${release}) are in ${data_dir}"
+}
+
+main "$@"

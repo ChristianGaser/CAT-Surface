@@ -3366,9 +3366,16 @@ chain and keeps the small one for that path.
 hemispheres at once with `-contra`, outputs named by the CAT12 column of T1Prep's `Names.tsv`.
 It follows the shell script T1Prep had before 2026-05 (`get_OS()` and `parallelize`): binaries
 from `bin/{MacOS,MacOSIntel,Linux,LinuxARM64,Windows}` beside its folder, else the PATH or
-`--bin-dir`; data laid out as T1Prep's `src/t1prep/data`; T1Prep's option names. Called with the
+`--bin-dir`; data laid out as the CAT-Templates repository; T1Prep's option names. Called with the
 same arguments it writes the same bytes as the two tools called directly (IXI199; the GIfTI
 metadata holds the output path).
+
+The templates and atlases come from [CAT-Templates](https://github.com/ChristianGaser/CAT-Templates), which
+T1Prep uses too. `scripts/CAT_DownloadTemplates` pins a release of it (`release`, `manifest_sha256`)
+and fills `data/`; `find_data` calls it when the default folder lacks a file, or was filled by it
+(`data/templates.tsv` is there) and so has to match the pinned release. A folder given with
+`--data-dir` or filled by hand is never written to. To move to another release, publish it first,
+then change both pins; `tests/test_download_templates.sh` tests the script without the network.
 
 Things that are easy to break:
 
