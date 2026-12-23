@@ -37,7 +37,8 @@ prog=CAT_Preprocess
 
 out_dir=""              # output folder; empty: the folder of each image
 bin_dir=""              # binaries; empty: bin/<system>, else the PATH
-data_dir=""             # templates and atlases; empty: data/ beside scripts/
+data_dir=""             # templates and atlases; empty: data/ beside scripts/,
+                        # where missing files are downloaded
 multi=-1                # parallel jobs: -1 from cores and memory, 0 or 1 serial
 min_memory=8            # GB one job may need, for -1
 threads=0               # threads of the segmentation; 0: cores / jobs
@@ -202,9 +203,9 @@ Options:
                         mri/lh.ppm.<name>.nii) and log every step.
   --bin-dir <dir>       Binaries to use. [default: bin/<system> beside this
                         script's folder, else the PATH]
-  --data-dir <dir>      Templates and atlases, laid out as T1Prep's
-                        src/t1prep/data. [default: data/ beside this script's
-                        folder]
+  --data-dir <dir>      Templates and atlases, laid out as CAT-Templates.
+                        [default: data/ beside this script's folder, filled by
+                        CAT_DownloadTemplates when files are missing]
   -h, --help            Print this help and exit.
   --version             Print the version and exit.
 
@@ -438,14 +439,12 @@ find_nifti()
     return 1
 }
 
-find_data()
+# Sets the templates and atlases this run needs and what of them is missing
+look_for_data()
 {
-    local tpl_dir h f atl missing=""
+    local tpl_dir h f atl
 
-    [ -n "$data_dir" ] || data_dir="${root_dir}/data"
-    [ -d "$data_dir" ] ||
-        die "data folder ${data_dir} not found; give T1Prep's src/t1prep/data with --data-dir"
-    data_dir="$(cd "$data_dir" && pwd)"
+    missing=""
     tpl_dir="${data_dir}/templates_MNI152NLin2009cAsym"
     surf_tpl_dir="${data_dir}/templates_surfaces_32k"
     atlas_dir="${data_dir}/atlases_surfaces_32k"
@@ -484,7 +483,27 @@ find_data()
             done
         done
     fi
+}
 
+find_data()
+{
+    local missing="" loader="${script_dir}/CAT_DownloadTemplates"
+
+    if [ -z "$data_dir" ]; then
+        data_dir="${root_dir}/data"
+        look_for_data
+        # A folder that CAT_DownloadTemplates filled has its manifest: it is
+        # held against the release this version is made for
+        if [ -n "$missing" ] || [ -f "${data_dir}/templates.tsv" ]; then
+            "$loader" --data-dir "$data_dir" >&2 ||
+                die "templates and atlases could not be downloaded; get them with" \
+                    "CAT_DownloadTemplates --data-dir <dir> and give that folder with --data-dir"
+        fi
+    fi
+    [ -d "$data_dir" ] ||
+        die "data folder ${data_dir} not found; CAT_DownloadTemplates --data-dir fills one"
+    data_dir="$(cd "$data_dir" && pwd)"
+    look_for_data
     [ -z "$missing" ] || die "missing in the data folder:${missing}"
 }
 
