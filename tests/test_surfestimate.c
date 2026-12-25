@@ -52,6 +52,37 @@ mean_of(const double *v, int n)
     return s / n;
 }
 
+/* what the step callback saw */
+typedef struct
+{
+    int n_begin, n_end, order_ok;
+    char last[64];     /* step that is running, or "" */
+    char all[512];     /* names of the steps that ended, each with a '|' */
+    const char *stop;  /* stop at the end of this step */
+} StepLog;
+
+static int
+log_step(const char *name, double seconds, void *data)
+{
+    StepLog *log = (StepLog *)data;
+
+    if (seconds < 0.0)
+    {
+        if (log->last[0] != '\0')
+            log->order_ok = 0;
+        snprintf(log->last, sizeof(log->last), "%s", name);
+        log->n_begin++;
+        return 0;
+    }
+    if (strcmp(log->last, name) != 0)
+        log->order_ok = 0;
+    log->last[0] = '\0';
+    log->n_end++;
+    strncat(log->all, name, sizeof(log->all) - strlen(log->all) - 2);
+    strcat(log->all, "|");
+    return log->stop && strcmp(name, log->stop) == 0;
+}
+
 static void test_shell(void)
 {
     int n[3] = {104, 104, 104};
@@ -63,13 +94,21 @@ static void test_shell(void)
     CAT_SurfEstimateResult res;
     double r_c, r_p, r_w, t, t_fold, area, a_mid;
     int rc, i, clipped = 1, *labels, *back, same = 1;
+    StepLog log = {0, 0, 1, "", "", NULL};
 
     copy = (float *)malloc(sizeof(float) * nvox);
     memcpy(copy, vol, sizeof(float) * nvox);
 
     CAT_SurfEstimateOptionsInit(&opts);
+    opts.step = log_step;
+    opts.step_data = &log;
     rc = CAT_SurfEstimate(vol, nim, NULL, NULL, &opts, &res);
     MU_ASSERT("surface estimation succeeds", rc == 0);
+    MU_ASSERT("every step begins and ends", log.order_ok && log.n_begin == log.n_end);
+    MU_ASSERT("the steps of the documentation",
+              strcmp(log.all, "projection-based thickness|marching cubes|mesh reduction|"
+                              "deformation|thickness on the surface|pial and white surfaces|"
+                              "folding correction|vertex area|surface QA|spherical map|") == 0);
     if (rc != 0)
     {
         free(copy);
@@ -121,6 +160,17 @@ static void test_shell(void)
         if (res.pbt[i] != (double)(float)res.pbt[i])
             clipped = 0;
     MU_ASSERT("PBT thickness in single precision, as T1Prep passes it on", clipped);
+    /* a smooth shell touches itself nowhere, and its thickness is even */
+    MU_ASSERT("quality measures made", res.qa_done == 1);
+    MU_ASSERT("nothing glued", res.glued.n_vertices == res.n_points &&
+                                   res.glued.glued_vertices == 0);
+    MU_ASSERT("the same area", fabs(res.glued.area - res.area_total) < 1e-4 * area);
+    MU_ASSERT("median thickness", fabs(res.shape.median - t_fold) < 0.1);
+    MU_ASSERT("nothing implausibly thick", res.shape.high_fraction == 0.0);
+    MU_ASSERT("measures of the spherical map",
+              fabs(res.sphere_map.degree - 1.0) < 1e-3 && res.sphere_map.folded == 0.0);
+    MU_ASSERT("the reference of the barrier is reported", res.barrier_ref > 2.0);
+
     MU_ASSERT("the sphere is a spherical map",
               CAT_SphereMapCheck(get_polygons_ptr(res.sphere), NULL, NULL, NULL, 0) == 0);
 
@@ -179,8 +229,10 @@ static void test_shared_reference(void)
     {
         MU_ASSERT("own reference reported", fabs(shared.barrier_ref - ref) < 1e-12);
         MU_ASSERT("mean of two equal references is the reference",
-                  fabs(shared.barrier_ref_used - ref) < 1e-12);
-        MU_ASSERT("no reference without the other hemisphere", own.barrier_ref_used == 0.0);
+                  fabs(shared.barrier_ref_shared - ref) < 1e-12);
+        MU_ASSERT("nothing shared without the other hemisphere", own.barrier_ref_shared == 0.0);
+        MU_ASSERT("the reference PBT derives itself is reported",
+                  fabs(own.barrier_ref - ref) < 1e-6);
         MU_ASSERT("the same thickness volume",
                   memcmp(own.gmt, shared.gmt, sizeof(float) * nvox) == 0);
         MU_ASSERT("the same central surface",
@@ -197,6 +249,128 @@ static void test_shared_reference(void)
     CAT_SurfEstimateResultFree(&shared);
     free(vol);
     nifti_image_free(nim);
+}
+
+/* a chain that starts from a surface of an earlier one keeps its mesh and ends
+   at the same place, and a stop leaves what was complete */
+static void test_initial_and_stop(void)
+{
+    int n[3] = {64, 64, 64};
+    nifti_image *nim = make_nim(n, 1);
+    float *vol = fill_volume(nim, sphere_phantom);
+    CAT_SurfEstimateOptions opts;
+    CAT_SurfEstimateResult first, second, part;
+    StepLog log = {0, 0, 1, "", "", NULL};
+    polygons_struct *p;
+    Point *start;
+    int rc, i;
+
+    CAT_SurfEstimateOptionsInit(&opts);
+    opts.sphere = 0;
+    rc = CAT_SurfEstimate(vol, nim, NULL, NULL, &opts, &first);
+    MU_ASSERT("first run", rc == 0);
+    if (rc != 0)
+        goto done;
+
+    opts.initial = get_polygons_ptr(first.central);
+    opts.step = log_step;
+    opts.step_data = &log;
+    start = (Point *)malloc(sizeof(Point) * first.n_points);
+    memcpy(start, opts.initial->points, sizeof(Point) * first.n_points);
+    rc = CAT_SurfEstimate(vol, nim, NULL, NULL, &opts, &second);
+    MU_ASSERT("run from an initial surface", rc == 0);
+    MU_ASSERT("no marching cubes and no reduction",
+              strncmp(log.all, "projection-based thickness|deformation|", 39) == 0);
+    MU_ASSERT("the initial surface is not changed",
+              memcmp(start, get_polygons_ptr(first.central)->points,
+                     sizeof(Point) * first.n_points) == 0);
+    if (rc == 0)
+    {
+        p = get_polygons_ptr(second.central);
+        MU_ASSERT("its triangles are kept",
+                  p->n_points == first.n_points &&
+                      memcmp(p->indices, get_polygons_ptr(first.central)->indices,
+                             sizeof(int) * 3 * p->n_items) == 0);
+        MU_ASSERT("its Euler characteristic", second.euler == 2);
+        MU_ASSERT("the same central surface to 0.05 mm",
+                  fabs(mean_radius(second.central) - mean_radius(first.central)) < 0.05);
+    }
+    CAT_SurfEstimateResultFree(&second);
+    free(start);
+
+    /* stopped after the thickness was sampled */
+    opts.initial = NULL;
+    memset(&log, 0, sizeof(log));
+    log.order_ok = 1;
+    log.stop = "thickness on the surface";
+    opts.keep_volumes = 1;
+    rc = CAT_SurfEstimate(vol, nim, NULL, NULL, &opts, &part);
+    MU_ASSERT("stopped", rc == 4 && log.n_end == 5);
+    MU_ASSERT("what was complete is there",
+              part.central && part.pbt && part.thickness && part.gmt && part.ppm);
+    MU_ASSERT("with the number of its vertices",
+              part.central && part.n_points == get_polygons_ptr(part.central)->n_points);
+    MU_ASSERT("the rest is not", !part.pial && !part.white && !part.area && !part.qa_done);
+    if (part.pbt && part.n_points == first.n_points)
+    {
+        for (i = 0; i < part.n_points && part.pbt[i] == first.pbt[i]; i++)
+            ;
+        MU_ASSERT("the values of a full run", i == part.n_points);
+    }
+    else
+        MU_ASSERT("the mesh of a full run", 0);
+    CAT_SurfEstimateResultFree(&part);
+
+    /* stopped before there is a surface */
+    log.stop = "marching cubes";
+    log.last[0] = '\0';
+    rc = CAT_SurfEstimate(vol, nim, NULL, NULL, &opts, &part);
+    MU_ASSERT("volumes only", rc == 4 && part.gmt && !part.central && part.n_points == 0);
+    CAT_SurfEstimateResultFree(&part);
+
+done:
+    CAT_SurfEstimateResultFree(&first);
+    free(vol);
+    nifti_image_free(nim);
+}
+
+/* the report: valid text with null for what was not made */
+static void test_report(void)
+{
+    CAT_SurfEstimateResult res;
+    const char *file = "test_surfestimate_report.json";
+    char text[2048];
+    FILE *fp;
+    size_t len = 0;
+
+    memset(&res, 0, sizeof(res));
+    res.n_points = 10;
+    res.euler = 2;
+    res.barrier_ref = 2.5;
+    res.qa_done = 1;
+    res.glued.glued_vertices = 3;
+    res.glued.glued_fraction = 0.3;
+    res.shape.median = 2.25;
+    res.shape.upper_skewness = NAN;
+    MU_ASSERT("report written", CAT_SurfEstimateWriteJson(file, &res, "a\"b.nii") == 0);
+    fp = fopen(file, "r");
+    if (fp)
+    {
+        len = fread(text, 1, sizeof(text) - 1, fp);
+        fclose(fp);
+    }
+    text[len] = '\0';
+    remove(file);
+    MU_ASSERT("name escaped", strstr(text, "\"label\": \"a\\\"b.nii\"") != NULL);
+    MU_ASSERT("a measure", strstr(text, "\"median_mm\": 2.25,") != NULL);
+    MU_ASSERT("an undefined measure is null", strstr(text, "\"upper_skewness\": null") != NULL);
+    MU_ASSERT("a missing output is null", strstr(text, "\"area_mm2\": null") != NULL);
+    MU_ASSERT("no shared reference", strstr(text, "\"shared\": null") != NULL);
+    MU_ASSERT("no sphere", strstr(text, "\"made\": false") != NULL &&
+                               strstr(text, "\"registered\": false") != NULL);
+    MU_ASSERT("no NaN in it", strstr(text, "nan") == NULL);
+    MU_ASSERT("a folder that does not exist",
+              CAT_SurfEstimateWriteJson("missing/x.json", &res, NULL) == 1);
 }
 
 /* where the inflation gives no spherical map the chain still succeeds, without
@@ -217,6 +391,10 @@ static void test_no_sphere(void)
     {
         MU_ASSERT("a sphere or the flag that there is none",
                   (res.sphere != NULL) != (res.sphere_failed != 0));
+        MU_ASSERT("measures of the map either way",
+                  res.sphere_map.n_triangles > 0 &&
+                      (res.sphere != NULL) == (fabs(res.sphere_map.degree - 1.0) < 1e-3 &&
+                                               res.sphere_map.folded < 0.05));
         MU_ASSERT("the surfaces are there either way",
                   res.central && res.pial && res.white && res.thickness && res.area);
     }
@@ -264,6 +442,8 @@ int main(void)
     MU_RUN_TEST(test_shell);
     MU_RUN_TEST(test_no_sphere);
     MU_RUN_TEST(test_shared_reference);
+    MU_RUN_TEST(test_initial_and_stop);
+    MU_RUN_TEST(test_report);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
 }

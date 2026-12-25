@@ -723,6 +723,51 @@ test_filter_keeps_estimation(void)
     free_templates(tpl);
 }
 
+/* Pure CSF may move away from grey matter by more than half the distance
+ * between two tissues.  With a sheet of intermediate intensity in the CSF its
+ * Gaussian lies well above pure CSF, and with white matter close to grey
+ * matter that is far on the scale of the smallest tissue distance.  Such a
+ * move used to discard the refinement of all three intensities. */
+static void
+test_csf_moves_outwards(void)
+{
+    float **tpl = make_templates();
+    float *img = (float *)malloc(sizeof(float) * NI);
+    float *label = (float *)malloc(sizeof(float) * NI);
+    CAT_UnifiedSegOpts o;
+    CAT_UnifiedSegResult res;
+    const double wm = MU[0] + 0.3 * (MU[1] - MU[0]);
+    double mn[3] = {0.0, 0.0, 0.0};
+    size_t v;
+    int g, ret;
+
+    dura = 1;
+    make_image(img, NULL, 2.0, 0);
+    dura = 0;
+    for (v = 0; v < NI; v++)
+        if (img[v] > MU[0]) img[v] = (float)(MU[0] + 0.3 * (img[v] - MU[0]));
+    phantom_options(&o);
+    ret = run(img, tpl, &o, NULL, label, NULL, &res);
+    MU_ASSERT("the phantom with a sheet in the CSF is segmented", ret == 0 && res.pve_done);
+    if (!ret)
+    {
+        for (g = 0; g < res.n_gauss; g++)
+            if (res.lkp[g] < 3) mn[res.lkp[g]] = res.mn[g];
+        MU_ASSERT("the Gaussian of CSF holds partial volumes", mn[2] > MU[2] + 4.0);
+        MU_ASSERT("pure CSF moves away by more than half the smallest distance",
+                  mn[2] - res.pve_mean[0] > 0.5 * (mn[1] - mn[0]));
+        MU_ASSERT("pure CSF is recovered", fabs(res.pve_mean[0] - MU[2]) < 2.0);
+        MU_ASSERT("and white matter stays", fabs(res.pve_mean[2] - wm) < 0.05 * wm);
+        MU_ASSERT("the order of the tissues is kept",
+                  res.pve_mean[0] < res.pve_mean[1] && res.pve_mean[1] < res.pve_mean[2]);
+    }
+    CAT_UnifiedSegResultFree(&res);
+
+    free(img);
+    free(label);
+    free_templates(tpl);
+}
+
 /* The SANLM filter, SPM's number of Gaussians, the MRF and the JSON file. */
 /* The intensity of pure grey matter is estimated a second time, from the
  * voxels the templates call grey matter that keep a voxel from everything as
@@ -1754,6 +1799,7 @@ int main(void)
     MU_RUN_TEST(test_cleanup);
     MU_RUN_TEST(test_cleanup_fractions);
     MU_RUN_TEST(test_head_fractions);
+    MU_RUN_TEST(test_csf_moves_outwards);
     MU_RUN_TEST(test_gm_level);
     MU_RUN_TEST(test_options);
     MU_RUN_TEST(test_affine_and_box);
