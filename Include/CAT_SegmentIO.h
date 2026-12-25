@@ -12,6 +12,8 @@
 #ifndef _CAT_SEGMENT_IO_H_
 #define _CAT_SEGMENT_IO_H_
 
+#include <stdio.h>
+
 #include "CAT_NiftiLib.h"
 
 #ifdef __cplusplus
@@ -282,6 +284,15 @@ extern "C"
     int CAT_SegmentIOWriteLattice(const char *file, float *map, const int odims[3],
                                   const double start[3], const double step[3],
                                   const double vox[3], const nifti_image *hdr);
+
+    /**
+     * \brief Write a string as JSON, in quotes and with the characters escaped
+     *        that JSON does not take as they are.
+     *
+     * \param fp (in) open file
+     * \param s  (in) the string
+     */
+    void CAT_SegmentIOJsonText(FILE *fp, const char *s);
 
 #ifdef __cplusplus
 }
