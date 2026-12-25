@@ -335,6 +335,7 @@ void CAT_PbtOptionsInit(CAT_PbtOptions *opts)
     opts->barrier_dmin = 2.0;
     opts->barrier_gmtmax = 0.0;
     opts->barrier_gmtref = 0.0;
+    opts->barrier_ref_out = NULL;
     opts->barrier_gmtfactor = 1.5;
     opts->barrier_gmtpct = 90.0;
     opts->barrier_ramp = 0.5;
@@ -586,6 +587,10 @@ int CAT_VolComputePbt(
                 if (ref_vox > 0.0)
                 {
                     gmtmax_vox = opts->barrier_gmtfactor * ref_vox;
+                    if (opts->barrier_ref_out)
+                        *opts->barrier_ref_out =
+                            given ? opts->barrier_gmtref
+                                  : ref_vox * (double)mean_vx_size;
                     if (verbose && given)
                         fprintf(stderr, "Sulcal barrier: reference thickness "
                                         "%.2f mm (given), gate at %.2fx = %.2f mm.\n",

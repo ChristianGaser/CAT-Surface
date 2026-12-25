@@ -3183,13 +3183,38 @@ pve_gm_histogram(const State *S, const Pve *P, double *est)
     return 1;
 }
 
+/* Whether a refined mean m[k] has come closer to another tissue than its
+ * start m0[k] by lim or more, or is not finite.  Only that direction counts:
+ * grey matter lies between the other two and is held on both sides, but CSF
+ * and white matter may move outwards.  The Gaussian that pure CSF starts at
+ * still holds partial volumes with grey matter, so moving away from it is what
+ * the refinement is for; counted as drift, it cost one scan (sbg52, 54 -> 39)
+ * 64 ml of grey matter.  With lim at half the smallest distance between the
+ * tissues the means cannot change their order. */
+static int
+pve_means_drift(const double m0[3], const double m[3], double lim)
+{
+    int j, k;
+
+    for (k = 0; k < 3; k++)
+    {
+        if (!isfinite(m[k])) return 1;
+        for (j = 0; j < 3; j++)
+        {
+            double towards = (m0[j] > m0[k]) ? m[k] - m0[k] : m0[k] - m[k];
+            if (j != k && !(towards < lim)) return 1;
+        }
+    }
+    return 0;
+}
+
 /* The intensities of pure CSF, GM and WM and the variance of a pure tissue.
  * The Gaussians of the segmentation are widened by partial volumes: the
  * narrower of those of grey and white matter is taken as the variance of a
  * pure tissue, and the means start at a Gaussian of each tissue and are
  * refined by EM steps of the partial volume model.  If these carry a mean
- * more than half way to another tissue the model does not fit, and the means
- * of the segmentation are kept.
+ * too far towards another tissue (pve_means_drift()) the model does not fit,
+ * and the means of the segmentation are kept.
  *
  * The Gaussian of pure CSF is left out of the variance: it is dark and
  * therefore narrow, and as the width of all three tissues it turned the
@@ -3247,14 +3272,13 @@ pve_setup(State *S, Pve *P)
     {
         double change = 0.0;
         if ((ret = pve_tables(P))) return ret;
-        if (pve_em_step(S, P, m)) ok = 0;
-        for (k = 0; k < 3 && ok; k++)
-        {
-            if (!(fabs(m[k] - m0[k]) < 0.5 * dmin)) ok = 0;
-            if (fabs(m[k] - P->m[k]) > change) change = fabs(m[k] - P->m[k]);
-        }
+        if (pve_em_step(S, P, m) || pve_means_drift(m0, m, 0.5 * dmin)) ok = 0;
         if (!ok) break;
-        for (k = 0; k < 3; k++) P->m[k] = m[k];
+        for (k = 0; k < 3; k++)
+        {
+            if (fabs(m[k] - P->m[k]) > change) change = fabs(m[k] - P->m[k]);
+            P->m[k] = m[k];
+        }
         if (change < 1e-3 * dmin) break;
     }
     if (!ok)

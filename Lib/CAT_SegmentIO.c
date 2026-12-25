@@ -800,3 +800,25 @@ int CAT_SegmentIOWriteLattice(const char *file, float *map, const int odims[3],
     nifti_image_free(out);
     return ok ? 0 : 1;
 }
+
+/**
+ * \brief Write a string as JSON, in quotes and with the characters escaped
+ *        that JSON does not take as they are.
+ *
+ * \param fp (in) open file
+ * \param s  (in) the string
+ */
+void CAT_SegmentIOJsonText(FILE *fp, const char *s)
+{
+    fputc('"', fp);
+    for (; *s; s++)
+    {
+        if (*s == '"' || *s == '\\')
+            fprintf(fp, "\\%c", *s);
+        else if ((unsigned char)*s < 0x20)
+            fprintf(fp, "\\u%04x", (unsigned char)*s);
+        else
+            fputc(*s, fp);
+    }
+    fputc('"', fp);
+}

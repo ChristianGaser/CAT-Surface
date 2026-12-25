@@ -19,6 +19,7 @@
 #include "CAT_Amap.h"
 #include "CAT_Nlm.h"
 #include "CAT_SegmentGrid.h"
+#include "CAT_SegmentIO.h"
 #include "CAT_Vol.h"
 
 /* Wall-clock seconds, for the timings that are reported. */
@@ -1369,23 +1370,6 @@ json_triple(FILE *fp, const char *key, const double v[3], const char *sep)
     fprintf(fp, "\"%s\": [%.6g, %.6g, %.6g]%s", key, v[0], v[1], v[2], sep);
 }
 
-/* a string with the characters JSON does not take escaped */
-static void
-json_text(FILE *fp, const char *s)
-{
-    fputc('"', fp);
-    for (; *s; s++)
-    {
-        if (*s == '"' || *s == '\\')
-            fprintf(fp, "\\%c", *s);
-        else if ((unsigned char)*s < 0x20)
-            fprintf(fp, "\\u%04x", (unsigned char)*s);
-        else
-            fputc(*s, fp);
-    }
-    fputc('"', fp);
-}
-
 /**
  * \brief Write the summary of CAT_Segment() as JSON.
  *
@@ -1413,7 +1397,7 @@ int CAT_SegmentWriteJson(const char *file, const CAT_SegmentResult *res,
         return 1;
 
     fprintf(fp, "{\n  \"tool\": \"CAT_VolSegment\",\n  \"image\": ");
-    json_text(fp, image ? image : "");
+    CAT_SegmentIOJsonText(fp, image ? image : "");
     fprintf(fp, ",\n  \"volume_ml\": {\"CSF\": %.3f, \"GM\": %.3f, \"WM\": %.3f, \"TIV\": %.3f},\n",
             res->volume[0], res->volume[1], res->volume[2],
             res->volume[0] + res->volume[1] + res->volume[2]);

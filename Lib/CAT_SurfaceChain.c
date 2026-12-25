@@ -5,11 +5,11 @@
  * Cortical surfaces and thickness of one hemisphere as one chain, with
  * T1Prep's settings (surface_estimation.py).  See CAT_SurfaceChain.h.
  *
- * T1Prep runs every step through the Python binding and a file in between,
- * so every step starts from a mesh freshly built from points and triangles
- * (fresh_mesh(), as the binding's arrays_to_polygons() builds it) and values
- * that cross a file in single precision are rounded to it here as well.
- * That is what makes this chain give the files of T1Prep.
+ * Up to 0.9.7 T1Prep ran every step through the Python binding and a file in
+ * between, so every step starts from a mesh freshly built from points and
+ * triangles (fresh_mesh(), as the binding's arrays_to_polygons() builds it)
+ * and values that crossed a file in single precision are rounded to it here as
+ * well.  That is what makes this chain give the files of those versions.
  *
  * Copyright Christian Gaser, University of Jena.
  */
@@ -28,6 +28,7 @@
 #include "CAT_MarchingCubes.h"
 #include "CAT_PpmSulci.h"
 #include "CAT_Resample.h"
+#include "CAT_SegmentIO.h"
 #include "CAT_SphereRelax.h"
 #include "CAT_SphereUntangle.h"
 #include "CAT_Surf.h"
@@ -106,11 +107,39 @@ wall_time(void)
     return (double)tv.tv_sec + 1e-6 * (double)tv.tv_usec;
 }
 
-static void
-step_done(const CAT_SurfEstimateOptions *opts, const char *name, double t0)
+/* The step that is running. */
+typedef struct
 {
+    const char *name;
+    double t0;
+} SeStep;
+
+/* Both return 0, or 4 if the caller wants the chain to stop. */
+static int
+step_begin(SeStep *step, const char *name, const CAT_SurfEstimateOptions *opts)
+{
+    step->name = name;
+    step->t0 = wall_time();
+    if (opts->step && opts->step(name, -1.0, opts->step_data) != 0)
+        return 4;
+    return 0;
+}
+
+static int
+step_end(const SeStep *step, const CAT_SurfEstimateOptions *opts)
+{
+    double seconds = wall_time() - step->t0;
+
     if (opts->verbose)
-        printf("CAT_SurfEstimate: %-34s %7.1f s\n", name, wall_time() - t0);
+        printf("CAT_SurfEstimate: %-34s %7.1f s\n", step->name, seconds);
+    if (opts->step)
+    {
+        /* a caller that redirects the output of a step gets all of it */
+        fflush(stdout);
+        if (opts->step(step->name, seconds, opts->step_data) != 0)
+            return 4;
+    }
+    return 0;
 }
 
 /**
@@ -285,10 +314,13 @@ CAT_SurfEstimateOptionsInit(CAT_SurfEstimateOptions *opts)
     opts->pre_fwhm = 2.0;
     opts->correct_thickness = CAT_SURFEST_CORRECT_THICKNESS;
     opts->barrier_ref_contra = 0.0;
+    opts->initial = NULL;
     opts->pial_white = 1;
     opts->correct_folding = 1;
     opts->sphere = 1;
     opts->keep_volumes = 0;
+    opts->step = NULL;
+    opts->step_data = NULL;
     opts->verbose = 0;
 }
 
@@ -501,8 +533,8 @@ make_sphere(polygons_struct *central, const CAT_SurfEstimateOptions *opts,
     }
 
     surf_to_sphere(get_polygons_ptr(sphere), SE_SPHERE_STOP_AT, opts->verbose);
-    if (CAT_SphereMapCheck(get_polygons_ptr(sphere), NULL, NULL, reason,
-                           (int)sizeof(reason)) != 0)
+    if (CAT_SphereMapCheck(get_polygons_ptr(sphere), NULL, &res->sphere_map,
+                           reason, (int)sizeof(reason)) != 0)
     {
         fprintf(stderr, "CAT_SurfEstimate: the sphere is not a spherical map "
                 "after the inflation: %s; no spherical registration\n", reason);
@@ -546,8 +578,8 @@ make_sphere(polygons_struct *central, const CAT_SurfEstimateOptions *opts,
         delete_object(before_unfold);
     delete_object(original);
 
-    if (CAT_SphereMapCheck(get_polygons_ptr(sphere), NULL, NULL, reason,
-                           (int)sizeof(reason)) != 0)
+    if (CAT_SphereMapCheck(get_polygons_ptr(sphere), NULL, &res->sphere_map,
+                           reason, (int)sizeof(reason)) != 0)
     {
         fprintf(stderr, "CAT_SurfEstimate: the sphere is not a spherical map "
                 "after the relaxation or fold removal: %s; no spherical "
@@ -624,15 +656,63 @@ done:
     return rc;
 }
 
+/* Average of the pial and white surfaces, computed in double and stored in
+   single precision, on the triangles of the pial surface
+   (cat_surf.cli.surf_average). */
+static object_struct *
+average_mesh(polygons_struct *pial, polygons_struct *white)
+{
+    object_struct *avg;
+    Point *mid = (Point *)malloc(sizeof(Point) * (size_t)pial->n_points);
+    int i, k;
+
+    if (!mid)
+        return NULL;
+    for (i = 0; i < pial->n_points; i++)
+        for (k = 0; k < 3; k++)
+            mid[i].coords[k] =
+                (float)(((double)pial->points[i].coords[k] +
+                         (double)white->points[i].coords[k]) / 2.0);
+    avg = fresh_mesh(pial, mid);
+    free(mid);
+    return avg;
+}
+
+/* Quality measures of the central surface and of the thickness as it is
+   written, in single precision.  They never fail the chain. */
+static void
+surface_qa(polygons_struct *central, CAT_SurfEstimateResult *res)
+{
+    double *t = (double *)malloc(sizeof(double) * (size_t)res->n_points);
+    int i;
+
+    if (t)
+        for (i = 0; i < res->n_points; i++)
+            t[i] = (double)(float)res->thickness[i];
+    if (!t ||
+        CAT_SurfGluedSulci(central, CAT_GLUED_RADIUS, CAT_GLUED_NORMAL_DOT,
+                           CAT_GLUED_HOPS, NULL, &res->glued) != 0 ||
+        CAT_ThicknessShape(t, res->n_points, CAT_THICKNESS_LOWER_CUT,
+                           CAT_THICKNESS_HIGH_FACTOR, &res->shape) != 0)
+        fprintf(stderr, "CAT_SurfEstimate: no quality measures of the "
+                "surface\n");
+    else
+        res->qa_done = 1;
+    free(t);
+}
+
 /**
  * \brief Cortical surfaces and thickness of one hemisphere, in the order and
  *        with the settings of T1Prep's surface_estimation.py.
  *
  * Every step starts from a mesh built afresh from the points of the step
- * before (fresh_mesh()), as T1Prep's steps do through their file round trip,
- * and values T1Prep passes through a file are rounded to single precision
- * where it does.  A sphere that the inflation and the flow fail to make is
+ * before (fresh_mesh()), as T1Prep's steps did through their file round trip,
+ * and values that passed through a file there are rounded to single precision
+ * where they did.  A sphere that the inflation and the flow fail to make is
  * reported in res->sphere_failed, not as an error.
+ *
+ * A step moves its outputs into the result when it is complete, so a failure
+ * or a stop leaves the outputs of the steps before.
  *
  * \param label       (in)  hemisphere label map (CSF 1, GM 2, WM 3), x
  *                          fastest; not changed
@@ -644,7 +724,8 @@ done:
  * \param res         (out) the result; release with
  *                          CAT_SurfEstimateResultFree(), also after a failure
  * \return 0 on success, 1 for invalid input, 2 when out of memory, 3 when a
- *         step failed (with a message on stderr)
+ *         step failed (with a message on stderr), 4 when opts->step stopped
+ *         the chain
  */
 int
 CAT_SurfEstimate(float *label, nifti_image *nii,
@@ -656,13 +737,15 @@ CAT_SurfEstimate(float *label, nifti_image *nii,
     CAT_PbtOptions pbt;
     CAT_PpmSulciOpts sulci;
     CAT_PialWhiteOptions pw;
-    object_struct *mesh = NULL, *obj = NULL;
+    SeStep step;
+    object_struct *mesh = NULL, *obj = NULL, *pial = NULL, *white = NULL;
     polygons_struct *poly;
     Point *ref_points = NULL;
     float *src = NULL, *gmt = NULL, *ppm = NULL, *scratch = NULL;
-    double vx[3], w[3], t0, ref, v;
+    double *values = NULL;
+    double vx[3], w[3], ref, v, derived = 0.0;
     size_t nvox;
-    int dims[3], i, n, target, rc = 0;
+    int dims[3], i, n, target, have_central = 0, have_volumes = 0, rc = 0;
 
     if (!res)
         return 1;
@@ -701,31 +784,43 @@ CAT_SurfEstimate(float *label, nifti_image *nii,
                 "sphere\n");
         return 1;
     }
+    if (opts.initial)
+    {
+        mesh = fresh_mesh(opts.initial, NULL);
+        if (!mesh)
+        {
+            fprintf(stderr, "CAT_SurfEstimate: the initial surface is no "
+                    "triangle mesh\n");
+            return 1;
+        }
+    }
     nvox = (size_t)dims[0] * (size_t)dims[1] * (size_t)dims[2];
 
     /* ---- 1. projection-based thickness ---- */
-    t0 = wall_time();
+    if ((rc = step_begin(&step, "projection-based thickness", &opts)) != 0)
+        goto done;
     src = pbt_input(label, dims, vx, &opts);
     gmt = (float *)malloc(sizeof(float) * nvox);
     ppm = (float *)malloc(sizeof(float) * nvox);
     if (!src || !gmt || !ppm)
     {
         rc = 2;
-        goto fail;
+        goto done;
     }
     CAT_SurfEstimatePbtOptions(&opts, &pbt);
+    pbt.barrier_ref_out = &derived;
     if (opts.barrier_ref_contra > 0.0)
     {
         ref = CAT_VolPbtBarrierReference(src, dims, vx, &pbt);
         if (ref > 0.0)
         {
             res->barrier_ref = ref;
-            res->barrier_ref_used = 0.5 * (ref + opts.barrier_ref_contra);
-            pbt.barrier_gmtref = res->barrier_ref_used;
+            res->barrier_ref_shared = 0.5 * (ref + opts.barrier_ref_contra);
+            pbt.barrier_gmtref = res->barrier_ref_shared;
             if (opts.verbose)
                 printf("CAT_SurfEstimate: barrier reference %.3f mm, other "
                        "hemisphere %.3f mm -> shared %.3f mm\n", ref,
-                       opts.barrier_ref_contra, res->barrier_ref_used);
+                       opts.barrier_ref_contra, res->barrier_ref_shared);
         }
         else
             fprintf(stderr, "CAT_SurfEstimate: no barrier reference of this "
@@ -735,87 +830,98 @@ CAT_SurfEstimate(float *label, nifti_image *nii,
     {
         fprintf(stderr, "CAT_SurfEstimate: CAT_VolComputePbt failed\n");
         rc = 3;
-        goto fail;
+        goto done;
     }
     free(src);
     src = NULL;
-    step_done(&opts, "thickness (PBT)", t0);
+    have_volumes = 1;
+    if (res->barrier_ref_shared <= 0.0)
+        res->barrier_ref = derived;
+    if ((rc = step_end(&step, &opts)) != 0)
+        goto done;
 
     /* ---- 2. marching cubes on the PPM, then a quarter of the triangles ---- */
-    t0 = wall_time();
-    scratch = (float *)malloc(sizeof(float) * nvox);
-    if (!scratch)
+    if (!opts.initial)
     {
-        rc = 2;
-        goto fail;
-    }
-    memcpy(scratch, ppm, sizeof(float) * nvox);
-    CAT_PpmSulciOptionsInit(&sulci);
-    sulci.strength = SE_MC_STRENGTH_SULCI;
-    sulci.sheet_strength = SE_MC_SHEET_STRENGTH;
-    sulci.offset = SE_MC_SHEET_OFFSET;
-    sulci.sigma_factor = SE_MC_SIGMA_FACTOR;
-    sulci.sheet_skeleton = 0;
-    sulci.cutoff = SE_MC_SHEET_CUTOFF;
-    sulci.verbose = opts.verbose;
-    obj = apply_marching_cubes(scratch, nii, label, SE_MC_ISOVALUE,
-                               opts.pre_fwhm, SE_MC_ITER_LAPLACIAN, FLT_MAX,
-                               opts.median_filter, SE_MC_N_ITER,
-                               SE_MC_STRENGTH_GYRI, &sulci,
-                               CAT_TOPO_PRECUT_THRESH, opts.verbose);
-    free(scratch);
-    scratch = NULL;
-    if (!obj || get_object_type(obj) != POLYGONS)
-    {
-        fprintf(stderr, "CAT_SurfEstimate: marching cubes gave no surface\n");
-        rc = 3;
-        goto fail;
-    }
-    mesh = fresh_mesh(get_polygons_ptr(obj), NULL);
-    delete_object(obj);
-    obj = NULL;
-    if (!mesh)
-    {
-        fprintf(stderr, "CAT_SurfEstimate: marching cubes gave no triangle "
-                "mesh\n");
-        rc = 3;
-        goto fail;
+        if ((rc = step_begin(&step, "marching cubes", &opts)) != 0)
+            goto done;
+        scratch = (float *)malloc(sizeof(float) * nvox);
+        if (!scratch)
+        {
+            rc = 2;
+            goto done;
+        }
+        memcpy(scratch, ppm, sizeof(float) * nvox);
+        CAT_PpmSulciOptionsInit(&sulci);
+        sulci.strength = SE_MC_STRENGTH_SULCI;
+        sulci.sheet_strength = SE_MC_SHEET_STRENGTH;
+        sulci.offset = SE_MC_SHEET_OFFSET;
+        sulci.sigma_factor = SE_MC_SIGMA_FACTOR;
+        sulci.sheet_skeleton = 0;
+        sulci.cutoff = SE_MC_SHEET_CUTOFF;
+        sulci.verbose = opts.verbose;
+        obj = apply_marching_cubes(scratch, nii, label, SE_MC_ISOVALUE,
+                                   opts.pre_fwhm, SE_MC_ITER_LAPLACIAN, FLT_MAX,
+                                   opts.median_filter, SE_MC_N_ITER,
+                                   SE_MC_STRENGTH_GYRI, &sulci,
+                                   CAT_TOPO_PRECUT_THRESH, opts.verbose);
+        free(scratch);
+        scratch = NULL;
+        if (obj && get_object_type(obj) == POLYGONS)
+            mesh = fresh_mesh(get_polygons_ptr(obj), NULL);
+        if (!mesh)
+        {
+            fprintf(stderr, "CAT_SurfEstimate: marching cubes gave no "
+                    "surface\n");
+            rc = 3;
+            goto done;
+        }
+        delete_object(obj);
+        obj = NULL;
+        if ((rc = step_end(&step, &opts)) != 0)
+            goto done;
     }
     poly = get_polygons_ptr(mesh);
-    /* closed mesh: E = 3F/2, so V - E + F = V - F/2 (T1Prep's test) */
+    /* closed mesh: E = 3F/2, so V - E + F = V - F/2 */
     res->euler = poly->n_points - poly->n_items / 2;
     if (res->euler != 2)
-        fprintf(stderr, "CAT_SurfEstimate: central surface is not genus 0: "
-                "Euler characteristic %d (%d handles)\n", res->euler,
+        fprintf(stderr, "CAT_SurfEstimate: the %s surface is not genus 0: "
+                "Euler characteristic %d (%d handles)\n",
+                opts.initial ? "initial" : "central", res->euler,
                 (2 - res->euler) / 2);
-    step_done(&opts, "marching cubes", t0);
 
-    t0 = wall_time();
-    /* Python's round() of T1Prep: halves to even, as rint() */
-    target = (int)rint(SE_REDUCE_RATIO * poly->n_items);
-    if (reduce_mesh_quadrics(poly, target, SE_REDUCE_AGGRESSIVE, 1,
-                             opts.verbose) != 0)
+    if (!opts.initial)
     {
-        fprintf(stderr, "CAT_SurfEstimate: reduce_mesh_quadrics failed\n");
-        rc = 3;
-        goto fail;
+        if ((rc = step_begin(&step, "mesh reduction", &opts)) != 0)
+            goto done;
+        /* halves to even, as Python's round() */
+        target = (int)rint(SE_REDUCE_RATIO * poly->n_items);
+        if (reduce_mesh_quadrics(poly, target, SE_REDUCE_AGGRESSIVE, 1,
+                                 opts.verbose) != 0)
+        {
+            fprintf(stderr, "CAT_SurfEstimate: reduce_mesh_quadrics failed\n");
+            rc = 3;
+            goto done;
+        }
+        if (!refresh(&mesh))
+        {
+            rc = 2;
+            goto done;
+        }
+        if ((rc = step_end(&step, &opts)) != 0)
+            goto done;
     }
-    if (!refresh(&mesh))
-    {
-        rc = 2;
-        goto fail;
-    }
-    step_done(&opts, "mesh reduction", t0);
 
-    /* ---- 3. deformation, and the repair with the reduced mesh as the
-           way back ---- */
-    t0 = wall_time();
+    /* ---- 3. deformation, and the repair with the mesh it started from as
+           the way back ---- */
+    if ((rc = step_begin(&step, "deformation", &opts)) != 0)
+        goto done;
     poly = get_polygons_ptr(mesh);
     ref_points = copy_points(poly);
     if (!ref_points)
     {
         rc = 2;
-        goto fail;
+        goto done;
     }
     w[0] = SE_DEFORM_W1;
     w[1] = SE_DEFORM_W2;
@@ -825,80 +931,70 @@ CAT_SurfEstimate(float *label, nifti_image *nii,
     if (!refresh(&mesh))
     {
         rc = 2;
-        goto fail;
+        goto done;
     }
-    poly = get_polygons_ptr(mesh);
-    remove_intersections_ref(poly, ref_points, SE_FIX_PASSES, SE_FIX_ITERS,
-                             opts.verbose);
+    remove_intersections_ref(get_polygons_ptr(mesh), ref_points, SE_FIX_PASSES,
+                             SE_FIX_ITERS, opts.verbose);
     free(ref_points);
     ref_points = NULL;
     if (!refresh(&mesh))
     {
         rc = 2;
-        goto fail;
+        goto done;
     }
-    step_done(&opts, "deformation and repair", t0);
+    have_central = 1;
+    n = get_polygons_ptr(mesh)->n_points;
+    res->n_points = n;
+    if ((rc = step_end(&step, &opts)) != 0)
+        goto done;
 
     /* ---- 4. thickness along the normal ---- */
-    t0 = wall_time();
-    poly = get_polygons_ptr(mesh);
-    n = poly->n_points;
-    res->n_points = n;
-    res->pbt = (double *)malloc(sizeof(double) * (size_t)n);
-    res->thickness = (double *)malloc(sizeof(double) * (size_t)n);
-    res->area = (double *)malloc(sizeof(double) * (size_t)n);
-    if (!res->pbt || !res->thickness || !res->area)
+    if ((rc = step_begin(&step, "thickness on the surface", &opts)) != 0)
+        goto done;
+    values = (double *)malloc(sizeof(double) * (size_t)n);
+    if (!values)
     {
         rc = 2;
-        goto fail;
+        goto done;
     }
-    if (sample_waverage(poly, gmt, dims, nii, SE_V2S_START, SE_V2S_END,
-                        SE_V2S_STEPS, res->pbt) != 0)
+    if (sample_waverage(get_polygons_ptr(mesh), gmt, dims, nii, SE_V2S_START,
+                        SE_V2S_END, SE_V2S_STEPS, values) != 0)
     {
         rc = 3;
-        goto fail;
+        goto done;
     }
-    /* T1Prep passes the values on in a float32 file */
+    /* T1Prep passed the values on in a float32 file */
     for (i = 0; i < n; i++)
-        res->pbt[i] = (double)(float)res->pbt[i];
-    memcpy(res->thickness, res->pbt, sizeof(double) * (size_t)n);
-    if (!refresh(&mesh))
+        values[i] = (double)(float)values[i];
+    res->thickness = (double *)malloc(sizeof(double) * (size_t)n);
+    if (!res->thickness || !refresh(&mesh))
     {
+        free(res->thickness);
+        res->thickness = NULL;
         rc = 2;
-        goto fail;
+        goto done;
     }
-    step_done(&opts, "thickness on the surface", t0);
+    memcpy(res->thickness, values, sizeof(double) * (size_t)n);
+    res->pbt = values;
+    values = NULL;
+    if ((rc = step_end(&step, &opts)) != 0)
+        goto done;
 
     /* ---- 5. pial and white surfaces; their average is the central one ---- */
     if (opts.pial_white)
     {
-        object_struct *pial_obj, *white_obj, *avg;
-        polygons_struct *pial, *white;
-        Point *mid;
-
-        t0 = wall_time();
+        if ((rc = step_begin(&step, "pial and white surfaces", &opts)) != 0)
+            goto done;
         poly = get_polygons_ptr(mesh);
-        pial_obj = create_object(POLYGONS);
-        white_obj = create_object(POLYGONS);
-        if (!pial_obj || !white_obj)
-        {
-            if (pial_obj)
-                delete_object(pial_obj);
-            if (white_obj)
-                delete_object(white_obj);
-            rc = 2;
-            goto fail;
-        }
-        res->pial = pial_obj;
-        res->white = white_obj;
-
+        pial = create_object(POLYGONS);
+        white = create_object(POLYGONS);
         /* the way back of the repair after averaging: the central surface
-           as it was before (T1Prep reads it from its file) */
+           as it is now */
         ref_points = copy_points(poly);
-        if (!ref_points)
+        if (!pial || !white || !ref_points)
         {
             rc = 2;
-            goto fail;
+            goto done;
         }
 
         CAT_PialWhiteOptionsInit(&pw);
@@ -912,78 +1008,57 @@ CAT_SurfEstimate(float *label, nifti_image *nii,
         pw.pial_profile = 1;
         pw.verbose = opts.verbose;
         if (CAT_SurfEstimatePialWhite(poly, res->thickness, label, nii,
-                                      get_polygons_ptr(pial_obj),
-                                      get_polygons_ptr(white_obj), &pw) != 0)
+                                      get_polygons_ptr(pial),
+                                      get_polygons_ptr(white), &pw) != 0 ||
+            get_polygons_ptr(pial)->n_points != n ||
+            get_polygons_ptr(white)->n_points != n)
         {
             fprintf(stderr, "CAT_SurfEstimate: CAT_SurfEstimatePialWhite "
                     "failed\n");
             rc = 3;
-            goto fail;
+            goto done;
         }
-        if (!refresh(&res->pial) || !refresh(&res->white))
+        if (!refresh(&pial) || !refresh(&white) ||
+            !(obj = average_mesh(get_polygons_ptr(pial),
+                                 get_polygons_ptr(white))))
         {
             rc = 2;
-            goto fail;
+            goto done;
         }
-        pial = get_polygons_ptr(res->pial);
-        white = get_polygons_ptr(res->white);
-        if (pial->n_points != n || white->n_points != n)
-        {
-            fprintf(stderr, "CAT_SurfEstimate: pial and white surfaces do not "
-                    "match the central surface\n");
-            rc = 3;
-            goto fail;
-        }
-
-        /* the average in double, written in single precision, on the
-           triangles of the pial surface (cat_surf.cli.surf_average) */
-        mid = (Point *)malloc(sizeof(Point) * (size_t)n);
-        if (!mid)
-        {
-            rc = 2;
-            goto fail;
-        }
-        for (i = 0; i < n; i++)
-        {
-            int k;
-            for (k = 0; k < 3; k++)
-                mid[i].coords[k] =
-                    (float)(((double)pial->points[i].coords[k] +
-                             (double)white->points[i].coords[k]) / 2.0);
-        }
-        avg = fresh_mesh(pial, mid);
-        free(mid);
-        if (!avg)
-        {
-            rc = 2;
-            goto fail;
-        }
-        delete_object(mesh);
-        mesh = avg;
-        poly = get_polygons_ptr(mesh);
-        remove_intersections_ref(poly, ref_points, SE_FIX_PASSES,
-                                 SE_FIX_ITERS, opts.verbose);
+        remove_intersections_ref(get_polygons_ptr(obj), ref_points,
+                                 SE_FIX_PASSES, SE_FIX_ITERS, opts.verbose);
         free(ref_points);
         ref_points = NULL;
-        if (!refresh(&mesh))
+        if (!refresh(&obj))
         {
             rc = 2;
-            goto fail;
+            goto done;
         }
-        step_done(&opts, "pial and white surfaces", t0);
+        delete_object(mesh);
+        mesh = obj;
+        obj = NULL;
+        res->pial = pial;
+        res->white = white;
+        pial = white = NULL;
+        if ((rc = step_end(&step, &opts)) != 0)
+            goto done;
     }
 
     /* ---- 6. folding correction of the thickness ---- */
     if (opts.correct_folding)
     {
-        t0 = wall_time();
+        if ((rc = step_begin(&step, "folding correction", &opts)) != 0)
+            goto done;
         if (CAT_CorrectThicknessFoldingWeighted(get_polygons_ptr(mesh), n,
                                                 res->thickness,
                                                 SE_FOLD_SLOPE) != OK)
         {
             fprintf(stderr, "CAT_SurfEstimate: folding correction failed\n");
+            /* the values may be half corrected */
+            free(res->thickness);
+            res->thickness = NULL;
             rc = 3;
-            goto fail;
+            goto done;
         }
         for (i = 0; i < n; i++)
         {
@@ -997,64 +1072,152 @@ CAT_SurfEstimate(float *label, nifti_image *nii,
         if (!refresh(&mesh))
         {
             rc = 2;
-            goto fail;
+            goto done;
         }
-        step_done(&opts, "folding correction", t0);
+        if ((rc = step_end(&step, &opts)) != 0)
+            goto done;
     }
 
-    /* ---- 7. vertex area ---- */
-    res->area_total = get_area_of_points(get_polygons_ptr(mesh), res->area);
+    /* ---- 7. vertex area and quality measures ---- */
+    if ((rc = step_begin(&step, "vertex area", &opts)) != 0)
+        goto done;
+    values = (double *)malloc(sizeof(double) * (size_t)n);
+    if (!values)
+    {
+        rc = 2;
+        goto done;
+    }
+    res->area_total = get_area_of_points(get_polygons_ptr(mesh), values);
+    res->area = values;
+    values = NULL;
     if (!refresh(&mesh))
     {
         rc = 2;
-        goto fail;
+        goto done;
     }
+    if ((rc = step_end(&step, &opts)) != 0)
+        goto done;
+
+    if ((rc = step_begin(&step, "surface QA", &opts)) != 0)
+        goto done;
+    surface_qa(get_polygons_ptr(mesh), res);
+    if (opts.verbose && res->qa_done)
+        printf("CAT_SurfEstimate: glued sulci at %d of %d vertices (%.3f%%), "
+               "thickness median %.3f mm, upper skewness %.3f, %.2f%% above "
+               "%.1fx median\n", res->glued.glued_vertices, n,
+               100.0 * res->glued.glued_fraction, res->shape.median,
+               res->shape.upper_skewness, 100.0 * res->shape.high_fraction,
+               CAT_THICKNESS_HIGH_FACTOR);
+    if ((rc = step_end(&step, &opts)) != 0)
+        goto done;
 
     /* ---- 8. spherical map and registration ---- */
     if (opts.sphere)
     {
-        t0 = wall_time();
-        rc = make_sphere(get_polygons_ptr(mesh), &opts, res);
-        if (rc != 0)
-            goto fail;
-        step_done(&opts, "spherical map", t0);
+        if ((rc = step_begin(&step, "spherical map", &opts)) != 0 ||
+            (rc = make_sphere(get_polygons_ptr(mesh), &opts, res)) != 0 ||
+            (rc = step_end(&step, &opts)) != 0)
+            goto done;
 
-        if (tpl_central && res->sphere)
-        {
-            t0 = wall_time();
-            rc = register_sphere(get_polygons_ptr(mesh),
-                                 get_polygons_ptr(res->sphere), tpl_central,
-                                 tpl_sphere, &opts, res);
-            if (rc != 0)
-                goto fail;
-            step_done(&opts, "spherical registration", t0);
-        }
+        if (tpl_central && res->sphere &&
+            ((rc = step_begin(&step, "spherical registration", &opts)) != 0 ||
+             (rc = register_sphere(get_polygons_ptr(mesh),
+                                   get_polygons_ptr(res->sphere), tpl_central,
+                                   tpl_sphere, &opts, res)) != 0 ||
+             (rc = step_end(&step, &opts)) != 0))
+            goto done;
     }
 
-    res->central = mesh;
-    mesh = NULL;
-    if (opts.keep_volumes)
+done:
+    /* also after a failure: what is complete is handed over */
+    if (have_central)
+    {
+        res->central = mesh;
+        mesh = NULL;
+    }
+    if (have_volumes && opts.keep_volumes)
     {
         res->gmt = gmt;
         res->ppm = ppm;
+        gmt = ppm = NULL;
     }
-    else
-    {
-        free(gmt);
-        free(ppm);
-    }
-    return 0;
-
-fail:
-    if (obj)
-        delete_object(obj);
+    if (rc == 2)
+        fprintf(stderr, "CAT_SurfEstimate: out of memory (%s)\n", step.name);
     if (mesh)
         delete_object(mesh);
+    if (obj)
+        delete_object(obj);
+    if (pial)
+        delete_object(pial);
+    if (white)
+        delete_object(white);
     free(ref_points);
+    free(values);
     free(src);
     free(scratch);
     free(gmt);
     free(ppm);
-    CAT_SurfEstimateResultFree(res);
     return rc;
+}
+
+/* A number, or null where the measure is not there. */
+static void
+json_number(FILE *fp, const char *key, double v, int there, const char *sep)
+{
+    if (there && isfinite(v))
+        fprintf(fp, "\"%s\": %.9g%s", key, v, sep);
+    else
+        fprintf(fp, "\"%s\": null%s", key, sep);
+}
+
+/**
+ * \brief Write the summary of CAT_SurfEstimate() as JSON: vertices, Euler
+ *        characteristic, area, barrier reference, glued sulci, shape of the
+ *        thickness distribution and the spherical map.
+ *
+ * A measure that was not made is null.
+ *
+ * \param file  (in) output file
+ * \param res   (in) result of CAT_SurfEstimate()
+ * \param label (in) optional (NULL) name of the label map
+ * \return 0 on success, 1 if the file cannot be written
+ */
+int
+CAT_SurfEstimateWriteJson(const char *file, const CAT_SurfEstimateResult *res,
+                          const char *label)
+{
+    const int map = res && res->sphere_map.n_triangles > 0;
+    FILE *fp;
+
+    if (!file || !res)
+        return 1;
+    fp = fopen(file, "w");
+    if (!fp)
+        return 1;
+
+    fprintf(fp, "{\n  \"tool\": \"CAT_SurfEstimate\",\n  \"label\": ");
+    CAT_SegmentIOJsonText(fp, label ? label : "");
+    fprintf(fp, ",\n  \"n_vertices\": %d,\n  \"euler\": %d,\n  ",
+            res->n_points, res->euler);
+    json_number(fp, "area_mm2", res->area_total, res->area != NULL, ",\n  ");
+    fprintf(fp, "\"barrier_reference_mm\": {");
+    json_number(fp, "own", res->barrier_ref, res->barrier_ref > 0.0, ", ");
+    json_number(fp, "shared", res->barrier_ref_shared,
+                res->barrier_ref_shared > 0.0, "},\n  \"thickness\": {");
+    json_number(fp, "median_mm", res->shape.median, res->qa_done, ", ");
+    json_number(fp, "upper_skewness", res->shape.upper_skewness, res->qa_done,
+                ", ");
+    json_number(fp, "high_fraction", res->shape.high_fraction, res->qa_done,
+                "},\n  \"glued_sulci\": {");
+    json_number(fp, "vertices", res->glued.glued_vertices, res->qa_done, ", ");
+    json_number(fp, "fraction", res->glued.glued_fraction, res->qa_done, ", ");
+    json_number(fp, "pairs", (double)res->glued.contact_pairs, res->qa_done,
+                "},\n  \"sphere\": {");
+    fprintf(fp, "\"made\": %s, ", res->sphere ? "true" : "false");
+    json_number(fp, "degree", res->sphere_map.degree, map, ", ");
+    json_number(fp, "folded", res->sphere_map.folded, map, ", ");
+    fprintf(fp, "\"folds_kept\": %s, \"registered\": %s}\n}\n",
+            res->sphere_folds_kept ? "true" : "false",
+            res->sphere_reg ? "true" : "false");
+    return fclose(fp) ? 1 : 0;
 }
