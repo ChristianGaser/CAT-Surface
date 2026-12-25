@@ -377,6 +377,7 @@ noinst_HEADERS = \
     Include/CAT_Las.h \
     Include/CAT_Partition.h \
     Include/CAT_Segment.h \
+    Include/CAT_SegmentGrid.h \
     Include/CAT_SegmentIO.h \
     Include/CAT_SurfaceChain.h \
     3rdparty/spm_shoot/spm_shoot.h \
@@ -500,6 +501,7 @@ libCAT_la_SOURCES = \
     Lib/CAT_Las.c \
     Lib/CAT_Partition.c \
     Lib/CAT_Segment.c \
+    Lib/CAT_SegmentGrid.c \
     Lib/CAT_SegmentIO.c \
     Lib/CAT_SurfaceChain.c
 .PHONY: docs docs-clean
