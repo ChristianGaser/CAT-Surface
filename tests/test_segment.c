@@ -483,13 +483,16 @@ phantom_priors(float **tpl, const unsigned short *atlas, CAT_SegmentPriors *pr)
     pr->a_world2vox[15] = 1.0;
 }
 
-/** \brief Options of the chain for the phantom. */
+/** \brief Options of the chain for the phantom: one pass on the grid of the
+ *        image, which is what the single tools do. */
 static void
 chain_options(CAT_SegmentOpts *o)
 {
     int k;
 
     CAT_SegmentOptionsInit(o);
+    o->grid = 0.0;
+    o->denoise = 0;
     for (k = 0; k < NCLS; k++)
         o->uniseg.ngaus[k] = 1;
     o->uniseg.shoot.lowres = 6.5;
@@ -784,6 +787,7 @@ test_chain(void)
     MU_ASSERT("the label map is that of CAT_SegmentAmap()",
               memcmp(alabel, ralabel, sizeof(float) * NI) == 0);
     MU_ASSERT("the fractions too", memcmp(aprob, raprob, 3 * NI) == 0);
+    MU_ASSERT("no working grid was used", ares.grid_dims[0] == 0);
     MU_ASSERT("the summary of AMAP too",
               ares.amap_mean[0] == rmean[0] && ares.amap_mean[1] == rmean[1] &&
                   ares.amap_mean[2] == rmean[2] && ares.amap_changed_ml == rchanged &&
@@ -955,6 +959,202 @@ test_chain_mask(void)
     free(las);
     free(truth);
     free(mask);
+    free_templates(tpl);
+}
+
+/*
+ * The working grid: the image is segmented on a grid in template space, and
+ * every output comes back to the voxels of the image.  The same image stored
+ * in another order gives the same result.
+ */
+static void
+test_chain_grid(void)
+{
+    float **tpl = make_templates();
+    unsigned short *atlas = make_atlas();
+    float *img = (float *)malloc(sizeof(float) * NI), *pimg = (float *)malloc(sizeof(float) * NI);
+    unsigned char *truth = (unsigned char *)malloc(NI);
+    float *label = (float *)malloc(sizeof(float) * NI), *cor = (float *)malloc(sizeof(float) * NI);
+    float *las = (float *)malloc(sizeof(float) * NI), *iy = (float *)malloc(sizeof(float) * 3 * NI);
+    float *y = (float *)malloc(sizeof(float) * 3 * NT), *jac = (float *)malloc(sizeof(float) * NT);
+    float *plabel = (float *)malloc(sizeof(float) * NI);
+    unsigned char *prob = (unsigned char *)malloc(3 * NI);
+    const int pdims[3] = {IZ, IX, IY};
+    CAT_SegmentPriors pr;
+    CAT_SegmentOpts o;
+    CAT_SegmentResult res, ores;
+    double M[16], P[16], A[16], vol[3] = {0, 0, 0}, err = 0.0, cnt = 0.0, q[3];
+    double sum[4] = {0, 0, 0, 0};
+    int k, x, z, rc, bad, nneg = 0;
+    size_t i, j;
+
+    make_image(img, truth, 2.0, 1);
+    grid_matrix(IX, IY, IZ, IVOX, M);
+    phantom_priors(tpl, atlas, &pr);
+    chain_options(&o);
+    o.uniseg.shoot.regstr = 0.5; /* fewer iterations are enough here */
+    o.grid = 6.0;
+    MU_ASSERT("a grid coarser than the templates is refused",
+              CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL, NULL,
+                          NULL, &res) == 1);
+    o.grid = -1.0;
+    MU_ASSERT("a negative one too",
+              CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL, NULL,
+                          NULL, &res) == 1);
+    MU_ASSERT("... before anything has run", res.time_useg == 0.0);
+    /* the filter without a working grid: two passes on the image */
+    o.grid = 0.0;
+    o.denoise = 1;
+    MU_ASSERT("the filtered image is segmented on its own grid",
+              CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, label, NULL, NULL, NULL, NULL, NULL,
+                          NULL, &res) == 0);
+    MU_ASSERT("... which is no working grid", res.grid_dims[0] == 0 && res.lh.map != NULL);
+    MU_ASSERT("... and grey and white matter are recovered",
+              label_dice(label, truth, 0) > 0.90 && label_dice(label, truth, 1) > 0.95);
+    CAT_SegmentResultFree(&res);
+    o.grid = 2.0;
+    o.vox = 1.0;
+    rc = CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, label, prob, cor, las, y, iy, jac, &res);
+    MU_ASSERT("the segmentation on the working grid runs", rc == 0);
+    if (rc)
+        goto done;
+    MU_ASSERT("the working grid has the voxel size asked for",
+              res.grid_dims[0] == 2 * TX && res.grid_dims[1] == 2 * TY &&
+                  res.grid_dims[2] == 2 * TZ);
+    MU_ASSERT("grey and white matter are recovered on the voxels of the image",
+              label_dice(label, truth, 0) > 0.90 && label_dice(label, truth, 1) > 0.95);
+    for (i = 0; i < NI; i++)
+        for (k = 0; k < 3; k++)
+            vol[k] += prob[((k + 2) % 3) * NI + i] / 255.0 * IVOX * IVOX * IVOX / 1000.0;
+    MU_ASSERT("the volumes are those of the image, not of the grid",
+              fabs(res.volume[0] - vol[0]) < 0.03 * vol[0] &&
+                  fabs(res.volume[1] - vol[1]) < 0.03 * vol[1] &&
+                  fabs(res.volume[2] - vol[2]) < 0.03 * vol[2]);
+    /* position and zoom, as in test_unifiedseg.c: the head of shells hardly
+       has a rotation */
+    true_affine(A);
+    memcpy(P, res.uniseg.affine, sizeof(P));
+    MU_ASSERT("the affine has the position of the head",
+              hypot(hypot(P[3] - A[3], P[7] - A[7]), P[11] - A[11]) < 8.0);
+    MU_ASSERT("... and its zoom",
+              fabs(cbrt(fabs(P[0] * (P[5] * P[10] - P[6] * P[9]) -
+                             P[1] * (P[4] * P[10] - P[6] * P[8]) +
+                             P[2] * (P[4] * P[9] - P[5] * P[8]))) - 1.1) < 0.05);
+
+    /* y and iy: from a voxel of the image to the template and back */
+    for (i = 0; i < NI; i++)
+    {
+        const double p[3] = {iy[i], iy[NI + i], iy[2 * NI + i]};
+        const int c[3] = {(int)floor(p[0] + 0.5), (int)floor(p[1] + 0.5), (int)floor(p[2] + 0.5)};
+
+        if (label[i] < 1.5f || c[0] < 0 || c[1] < 0 || c[2] < 0 || c[0] >= TX || c[1] >= TY ||
+            c[2] >= TZ)
+            continue;
+        j = (size_t)c[0] + (size_t)TX * ((size_t)c[1] + (size_t)TY * c[2]);
+        for (k = 0; k < 3; k++)
+            q[k] = y[k * NT + j];
+        x = (int)(i % IX);
+        z = (int)(i / ((size_t)IX * IY));
+        err += sqrt((q[0] - x) * (q[0] - x) + (q[2] - z) * (q[2] - z) +
+                    pow(q[1] - (double)((i / IX) % IY), 2.0));
+        cnt += 1.0;
+        nneg += jac[j] <= 0.0f;
+    }
+    /* the nearest template voxel (4 mm) is 1.9 mm away on average, which is
+       half a voxel of the image */
+    MU_ASSERT("the two deformations belong together", cnt > 1000 && err / cnt < 0.75);
+    MU_ASSERT("... without a fold", nneg == 0);
+    for (i = 0, err = cnt = 0.0; i < NI; i++)
+        if (truth[i] == 1 && label[i] > 2.9f)
+        {
+            err += fabs(las[i] - 1.0);
+            cnt += 1.0;
+            sum[0] += cor[i];
+            sum[1] += cor[i] * (double)cor[i];
+            sum[2] += img[i];
+            sum[3] += img[i] * (double)img[i];
+        }
+    MU_ASSERT("the normalised image has white matter at 1", cnt > 100 && err / cnt < 0.05);
+    for (k = 0; k < 4; k++)
+        sum[k] /= cnt;
+    MU_ASSERT("the corrected image has the intensity of the image",
+              fabs(sum[0] / sum[2] - 1.0) < 0.15);
+    MU_ASSERT("... and flatter white matter",
+              sqrt(sum[1] - sum[0] * sum[0]) / sum[0] <
+                  0.5 * sqrt(sum[3] - sum[2] * sum[2]) / sum[2]);
+
+    /* the hemisphere maps: 1 mm voxels along the axes of the image */
+    MU_ASSERT("the hemisphere maps are there",
+              res.lh.map && res.rh.map && fabs(res.lh.step[0] * IVOX - 1.0) < 1e-12);
+    for (k = 0; k < 2; k++)
+    {
+        const CAT_SegmentHemi *h = k ? &res.rh : &res.lh;
+        double wm = 0.0, cx = 0.0;
+
+        if (!h->map)
+            continue;
+        i = 0;
+        for (z = 0; z < h->dims[2]; z++)
+            for (rc = 0; rc < h->dims[1]; rc++)
+                for (x = 0; x < h->dims[0]; x++, i++)
+                    if (h->map[i] > 2.5f)
+                    {
+                        const double vx = h->start[0] + h->step[0] * x;
+                        const double vy = h->start[1] + h->step[1] * rc;
+
+                        wm += 1.0 / 1000.0;
+                        cx += A[0] * (M[0] * vx + M[3]) + A[1] * (M[5] * vy + M[7]) + A[3];
+                    }
+        cx /= 1000.0 * wm;
+        MU_ASSERT("a hemisphere map has the white matter of its side",
+                  fabs(wm - res.part.wm_ml[k]) < 0.05 * wm);
+        MU_ASSERT("... on its side", k ? cx > 5.0 : cx < -5.0);
+    }
+
+    /* the same image stored with its axes as z, -x, y */
+    i = 0;
+    for (z = 0; z < IY; z++)
+        for (rc = 0; rc < IX; rc++)
+            for (x = 0; x < IZ; x++, i++)
+                pimg[i] = img[(size_t)(IX - 1 - rc) + (size_t)IX * ((size_t)z + (size_t)IY * x)];
+    memset(P, 0, sizeof(P));
+    P[1] = -M[0];
+    P[3] = M[3] + M[0] * (IX - 1);
+    P[6] = M[5];
+    P[7] = M[7];
+    P[8] = M[10];
+    P[11] = M[11];
+    P[15] = 1.0;
+    rc = CAT_Segment(pimg, pdims, P, NULL, &pr, NULL, &o, plabel, NULL, NULL, NULL, NULL, NULL,
+                     NULL, &ores);
+    MU_ASSERT("the image runs in another storage order", rc == 0);
+    if (!rc)
+    {
+        bad = 0;
+        i = 0;
+        for (z = 0; z < IY; z++)
+            for (rc = 0; rc < IX; rc++)
+                for (x = 0; x < IZ; x++, i++)
+                    bad += fabsf(plabel[i] - label[(size_t)(IX - 1 - rc) +
+                                                   (size_t)IX * ((size_t)z + (size_t)IY * x)]) >
+                           1e-4f;
+        MU_ASSERT("... and has the same label map", bad < 20);
+        CAT_SegmentResultFree(&ores);
+    }
+    CAT_SegmentResultFree(&res);
+done:
+    free(img);
+    free(pimg);
+    free(truth);
+    free(label);
+    free(cor);
+    free(las);
+    free(iy);
+    free(y);
+    free(jac);
+    free(plabel);
+    free(prob);
+    free(atlas);
     free_templates(tpl);
 }
 
@@ -1496,6 +1696,7 @@ main(void)
     MU_RUN_TEST(test_chain);
     MU_RUN_TEST(test_chain_without_atlas);
     MU_RUN_TEST(test_chain_mask);
+    MU_RUN_TEST(test_chain_grid);
     MU_RUN_TEST(test_io_writers);
     MU_RUN_TEST(test_io_names);
     MU_RUN_TEST(test_io_grid);
