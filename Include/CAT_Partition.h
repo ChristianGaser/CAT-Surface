@@ -301,6 +301,42 @@ extern "C"
                               double vox, double border, float **out, int odims[3],
                               double start[3], double step[3]);
 
+    /**
+     * \brief Resample a hemisphere map from another grid onto isotropic voxels
+     *        along the axes of an image, cropped to its content.
+     *
+     * CAT_PartitionResample() for a map that does not lie on the grid of the
+     * image but on one that a matrix relates to it, such as the working grid
+     * of the segmentation (CAT_SegmentGrid.h): the target lattice has voxels
+     * of vox mm whose outer edges are those of the image, and the output is
+     * the part of it around the voxels above 1, islands left out, with border
+     * mm to spare.  Quadratic B-spline, limited to the range of the map;
+     * outside the grid of the map the result is its smallest value.
+     *
+     * \param map       (in)  hemisphere map, x fastest; every voxel finite
+     * \param mdims     (in)  its dimensions, each at least 2, at most INT_MAX
+     *                        voxels in all
+     * \param i2m       (in)  row-major 4x4 matrix from a voxel of the image to
+     *                        one of the map (0-based)
+     * \param m2i       (in)  its inverse
+     * \param dims      (in)  dimensions of the image
+     * \param voxelsize (in)  voxel size of the image in mm (finite, > 0)
+     * \param vox       (in)  voxel size of the output in mm (finite, >= 0); 0:
+     *                        the grid of the image, not cropped
+     * \param border    (in)  margin around the content in mm (finite, >= 0)
+     * \param out       (out) the resampled map, allocated here; free() it
+     * \param odims     (out) its dimensions
+     * \param start     (out) position of its first voxel in voxels of the
+     *                        image, counted from 0
+     * \param step      (out) size of its voxels in voxels of the image
+     * \return as CAT_PartitionResample(); 2 also if the content lies outside
+     *         the image
+     */
+    int CAT_PartitionReslice(const float *map, const int mdims[3], const double i2m[16],
+                             const double m2i[16], const int dims[3], const double voxelsize[3],
+                             double vox, double border, float **out, int odims[3],
+                             double start[3], double step[3]);
+
 #ifdef __cplusplus
 }
 #endif

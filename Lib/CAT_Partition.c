@@ -902,6 +902,54 @@ part_grid(double p, int d, int edge)
     return (float)(2.0 * p / (d - 1) - 1.0);
 }
 
+/* The range of a hemisphere map, the number of its voxels above 1 and their
+   box.  Returns 1 for a voxel that is not finite -- one would spread over the
+   volume in the prefilter of the spline -- and 2 without a voxel above 1. */
+static int
+part_content(const float *map, const int d[3], float *smin, float *smax, size_t *nall, int lo[3],
+             int hi[3])
+{
+    int x, y, z, a;
+    size_t i = 0;
+
+    for (a = 0; a < 3; a++)
+    {
+        lo[a] = d[a];
+        hi[a] = -1;
+    }
+    *smin = *smax = map[0];
+    *nall = 0;
+    for (z = 0; z < d[2]; z++)
+    {
+        for (y = 0; y < d[1]; y++)
+        {
+            for (x = 0; x < d[0]; x++, i++)
+            {
+                const int p[3] = {x, y, z};
+                const float v = map[i];
+
+                if (!isfinite(v))
+                    return 1;
+                if (v < *smin)
+                    *smin = v;
+                if (v > *smax)
+                    *smax = v;
+                if (!(v > 1.0f))
+                    continue;
+                (*nall)++;
+                for (a = 0; a < 3; a++)
+                {
+                    if (p[a] < lo[a])
+                        lo[a] = p[a];
+                    if (p[a] > hi[a])
+                        hi[a] = p[a];
+                }
+            }
+        }
+    }
+    return (hi[0] < 0) ? 2 : 0;
+}
+
 /**
  * \brief Resample a hemisphere map onto isotropic voxels, cropped to its
  *        content.
@@ -961,53 +1009,14 @@ int CAT_PartitionResample(const float *map, const int dims[3], const double voxe
         if (dims[a] < 2 || !isfinite(voxelsize[a]) || !(voxelsize[a] > 0.0))
             return 1;
         d[a] = dims[a];
-        lo[a] = dims[a];
-        hi[a] = -1;
     }
     /* the cluster labelling of the islands indexes with int */
     if ((double)d[0] * (double)d[1] * (double)d[2] > (double)INT_MAX)
         return 1;
 
-    /* the content and the range of the source */
-    smin = smax = map[0];
-    i = 0;
-    for (z = 0; z < d[2]; z++)
-    {
-        for (y = 0; y < d[1]; y++)
-        {
-            for (x = 0; x < d[0]; x++, i++)
-            {
-                const float v = map[i];
-
-                /* one such voxel would spread over the volume in the
-                   prefilter of the spline */
-                if (!isfinite(v))
-                    return 1;
-                if (v < smin)
-                    smin = v;
-                if (v > smax)
-                    smax = v;
-                if (v > 1.0f)
-                {
-                    nall++;
-                    if (x < lo[0])
-                        lo[0] = x;
-                    if (x > hi[0])
-                        hi[0] = x;
-                    if (y < lo[1])
-                        lo[1] = y;
-                    if (y > hi[1])
-                        hi[1] = y;
-                    if (z < lo[2])
-                        lo[2] = z;
-                    if (z > hi[2])
-                        hi[2] = z;
-                }
-            }
-        }
-    }
-    if (hi[0] < 0)
-        return 2;
+    a = part_content(map, d, &smin, &smax, &nall, lo, hi);
+    if (a)
+        return a;
     box_without_islands(map, d, nall, lo, hi);
 
     /* The box on the target lattice: voxel j lies at origin + step * j.  It
@@ -1115,6 +1124,174 @@ int CAT_PartitionResample(const float *map, const int dims[3], const double voxe
     bspline_sample(src, sd, grid, np, res, 1, 1, 0, 0.0f);
     free(grid);
     free(pad);
+    for (i = 0; i < np; i++)
+    {
+        if (!(res[i] >= smin))
+            res[i] = smin;
+        else if (res[i] > smax)
+            res[i] = smax;
+    }
+    for (a = 0; a < 3; a++)
+    {
+        odims[a] = od[a];
+        start[a] = st0[a];
+        step[a] = sp[a];
+    }
+    *out = res;
+    return 0;
+}
+
+/**
+ * \brief Resample a hemisphere map from another grid onto isotropic voxels
+ *        along the axes of an image, cropped to its content.
+ *
+ * CAT_PartitionResample() for a map that does not lie on the grid of the
+ * image but on one that a matrix relates to it, such as the working grid of
+ * the segmentation (CAT_SegmentGrid.h): the target lattice has voxels of vox
+ * mm whose outer edges are those of the image, and the output is the part of
+ * it around the voxels above 1, islands left out, with border mm to spare.
+ * Quadratic B-spline, limited to the range of the map; outside the grid of the
+ * map the result is its smallest value.
+ *
+ * \param map       (in)  hemisphere map, x fastest; every voxel finite
+ * \param mdims     (in)  its dimensions, each at least 2, at most INT_MAX
+ *                        voxels in all
+ * \param i2m       (in)  row-major 4x4 matrix from a voxel of the image to
+ *                        one of the map (0-based)
+ * \param m2i       (in)  its inverse
+ * \param dims      (in)  dimensions of the image
+ * \param voxelsize (in)  voxel size of the image in mm (finite, > 0)
+ * \param vox       (in)  voxel size of the output in mm (finite, >= 0); 0: the
+ *                        grid of the image, not cropped
+ * \param border    (in)  margin around the content in mm (finite, >= 0)
+ * \param out       (out) the resampled map, allocated here; free() it
+ * \param odims     (out) its dimensions
+ * \param start     (out) position of its first voxel in voxels of the image,
+ *                        counted from 0
+ * \param step      (out) size of its voxels in voxels of the image
+ * \return as CAT_PartitionResample(); 2 also if the content lies outside the
+ *         image
+ */
+int CAT_PartitionReslice(const float *map, const int mdims[3], const double i2m[16],
+                         const double m2i[16], const int dims[3], const double voxelsize[3],
+                         double vox, double border, float **out, int odims[3], double start[3],
+                         double step[3])
+{
+    int lo[3], hi[3], d[3], od[3], x, y, z, a;
+    double st0[3], sp[3], cmin[3], cmax[3], total = 1.0;
+    size_t np, i, nall = 0;
+    float *grid, *res, smin, smax;
+
+    if (!map || !mdims || !i2m || !m2i || !dims || !voxelsize || !out || !odims || !start ||
+        !step || !isfinite(vox) || !(vox >= 0.0) || !isfinite(border) || !(border >= 0.0))
+        return 1;
+    for (a = 0; a < 16; a++)
+        if (!isfinite(i2m[a]) || !isfinite(m2i[a]))
+            return 1;
+    for (a = 0; a < 3; a++)
+    {
+        if (mdims[a] < 2 || dims[a] < 1 || !isfinite(voxelsize[a]) || !(voxelsize[a] > 0.0))
+            return 1;
+        d[a] = mdims[a];
+        cmin[a] = HUGE_VAL;
+        cmax[a] = -HUGE_VAL;
+    }
+    if ((double)d[0] * (double)d[1] * (double)d[2] > (double)INT_MAX)
+        return 1;
+
+    a = part_content(map, d, &smin, &smax, &nall, lo, hi);
+    if (a)
+        return a;
+    box_without_islands(map, d, nall, lo, hi);
+
+    /* where that content lies on the image: voxel by voxel, since the axes of
+       the two grids may be oblique to each other */
+    if (vox > 0.0)
+    {
+        for (z = lo[2]; z <= hi[2]; z++)
+        {
+            for (y = lo[1]; y <= hi[1]; y++)
+            {
+                const float *row = map + ((size_t)z * d[1] + y) * d[0];
+
+                for (x = lo[0]; x <= hi[0]; x++)
+                {
+                    if (!(row[x] > 1.0f))
+                        continue;
+                    for (a = 0; a < 3; a++)
+                    {
+                        const double p = m2i[4 * a] * x + m2i[4 * a + 1] * y +
+                                         m2i[4 * a + 2] * z + m2i[4 * a + 3];
+
+                        if (p < cmin[a])
+                            cmin[a] = p;
+                        if (p > cmax[a])
+                            cmax[a] = p;
+                    }
+                }
+            }
+        }
+    }
+    for (a = 0; a < 3; a++)
+    {
+        const double s = (vox > 0.0) ? vox / voxelsize[a] : 1.0;
+        const double origin = (s - 1.0) / 2.0;
+        const double full = dims[a] / s;
+        double nfull, j0 = 0.0, j1;
+
+        if (!isfinite(s) || !(s > 0.0) || !isfinite(full))
+            return 1;
+        nfull = ceil(full - PART_LATTICE_TOL * full);
+        if (!(nfull >= 1.0))
+            nfull = 1.0;
+        j1 = nfull - 1.0;
+        if (vox > 0.0)
+        {
+            j0 = floor((cmin[a] - border / voxelsize[a] - origin) / s);
+            j1 = ceil((cmax[a] + border / voxelsize[a] - origin) / s);
+            if (!(j0 <= nfull - 1.0) || !(j1 >= 0.0))
+                return 2;
+            if (j0 < 0.0)
+                j0 = 0.0;
+            if (j1 > nfull - 1.0)
+                j1 = nfull - 1.0;
+        }
+        if (j1 - j0 + 1.0 > (double)CAT_PART_RESAMPLE_MAX_DIM)
+            return 1;
+        od[a] = (int)(j1 - j0 + 1.0);
+        sp[a] = s;
+        st0[a] = origin + s * j0;
+        total *= (double)od[a];
+    }
+    if (total > (double)CAT_PART_RESAMPLE_MAX)
+        return 1;
+    np = (size_t)od[0] * od[1] * od[2];
+
+    grid = (float *)malloc(sizeof(float) * 3 * np);
+    res = (float *)malloc(sizeof(float) * np);
+    if (!grid || !res)
+    {
+        free(grid);
+        free(res);
+        return 3;
+    }
+    i = 0;
+    for (z = 0; z < od[2]; z++)
+    {
+        for (y = 0; y < od[1]; y++)
+        {
+            for (x = 0; x < od[0]; x++, i++)
+            {
+                const double q[3] = {st0[0] + sp[0] * x, st0[1] + sp[1] * y, st0[2] + sp[2] * z};
+
+                for (a = 0; a < 3; a++)
+                    grid[3 * i + a] = part_grid(i2m[4 * a] * q[0] + i2m[4 * a + 1] * q[1] +
+                                                i2m[4 * a + 2] * q[2] + i2m[4 * a + 3], d[a], 0);
+            }
+        }
+    }
+    bspline_sample(map, d, grid, np, res, 1, 1, 0, 0.0f);
+    free(grid);
     for (i = 0; i < np; i++)
     {
         if (!(res[i] >= smin))
