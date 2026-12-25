@@ -170,6 +170,9 @@ names them:
   surf/lh.<atlas>.<name>.annot
                              surface atlas
   report/CATseg_<name>.json  volumes and what every stage did
+  report/CATsurf_lh_<name>.json
+                             quality of the surfaces: Euler characteristic,
+                             glued sulci, shape of the thickness distribution
   report/CATlog_<name>.txt   every command and its output
 
 Options:
@@ -405,6 +408,10 @@ find_binaries()
     if [ $estimate_seg -eq 1 ] &&
        ! CAT_VolSegment -help 2>/dev/null | grep -q -- "-grid"; then
         die "$(command -v CAT_VolSegment) is too old: it has no -grid"
+    fi
+    if [ $estimate_surf -eq 1 ] &&
+       ! CAT_SurfEstimate -help 2>/dev/null | grep -q -- "-report"; then
+        die "$(command -v CAT_SurfEstimate) is too old: it has no -report"
     fi
     version=$(CAT_VolSegment -version 2>/dev/null || CAT_SurfEstimate -version 2>/dev/null)
     version=${version##* }
@@ -672,7 +679,7 @@ stop_children()
 # Exit status: 0, 1 failed, 2 surfaces but no sphere.
 surface_hemi()
 {
-    local h=$1 name=$2 mri=$3 surf=$4 log=$5 other atl
+    local h=$1 name=$2 mri=$3 surf=$4 report=$5 log=$6 other atl
     local cmd
 
     children=""
@@ -685,6 +692,7 @@ surface_hemi()
          -thickness "${surf}/${h}.thickness.${name}"
          -pbt "${surf}/${h}.pbt.${name}"
          -area "${surf}/${h}.area.${name}"
+         -report "${report}/CATsurf_${h}_${name}.json"
          -pre-fwhm "$pre_fwhm"
          -median-filter "$median_filter")
     if [ $save_pial_white -eq 1 ]; then
@@ -789,9 +797,9 @@ process_image()
 
         # both hemispheres at once, each with a log of its own
         t=$(date +%s)
-        surface_hemi lh "$name" "$mri" "$surf" "${log}.lh" &
+        surface_hemi lh "$name" "$mri" "$surf" "$report" "${log}.lh" &
         pid_lh=$!
-        surface_hemi rh "$name" "$mri" "$surf" "${log}.rh" &
+        surface_hemi rh "$name" "$mri" "$surf" "$report" "${log}.rh" &
         pid_rh=$!
         children="$pid_lh $pid_rh"
         wait $pid_lh
