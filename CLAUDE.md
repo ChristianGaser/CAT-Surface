@@ -3057,14 +3057,18 @@ RMSE in the brain against the known truth of simulated scans (t1sim, SNR 25, wor
 - The truth of ADNI_014 and IXI199 was made with T1Prep's segmentation at 30 mm, and its tissues
   have one intensity each: the test cannot show what a field does to real regional contrast.
 
-**T1Prep's hemisphere maps are stretched, this tool's are not.** T1Prep samples them with
-`align_corners` (the corner *centres* of the two lattices coincide) and writes a header for
+**T1Prep's hemisphere maps were stretched up to 0.9.7, this tool's never were.** T1Prep sampled
+them with `align_corners` (the corner *centres* of the two lattices coincide) under a header for
 which the outer *edges* coincide (`get_resampled_header()`). The maps, and with them all
-surfaces, are too large by (voxel size - 0.5) / field of view: 0.18% in plane and 0.39% along
+surfaces, were too large by (voxel size - 0.5) / field of view: 0.18% in plane and 0.39% along
 the 1.2 mm slices of IXI199, i.e. up to 0.35 mm at the edge of the field of view. Fitting the
 hemisphere maps to the tool's own native label map finds 0.20-0.21% and 0.35-0.39% for T1Prep and
-0.05-0.08% here, which is what the trilinear label map alone gives. It is a defect of T1Prep, not
-reproduced; on the thickness it amounts to less than 0.01 mm.
+0.05-0.08% here, which is what the trilinear label map alone gives. 0.9.8 keeps the header and
+corrects the sampling (`lattice_transform()`). On a scan simulated from IXI199, whose 0.5 mm truth
+is known, the scale error of the maps fell from 0.30-0.34 / 0.18-0.20 / 0.15-0.16% (x / y / z) to
+at most 0.10%, their shift from 0.13 mm to 0.003 mm and the label RMSE from 0.100 to 0.088. The
+surfaces of IXI199 lose 0.5-0.6% of their area and 0.005-0.013 mm of mean thickness, so results of
+0.9.8 and earlier versions should not be mixed. An image of 0.5 mm is not affected.
 
 ### Tissue maps in template space (`-mwp1`, `-mwp2`, `-rp1`, `-rp2`)
 
