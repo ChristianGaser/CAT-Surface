@@ -493,6 +493,36 @@ int CAT_UnifiedSegEx(const float *src, const int dims[3], const double mat[16],
                      CAT_UnifiedSegResult *res);
 
 /**
+ * \brief The affine registration of the unified segmentation alone.
+ *
+ * What CAT_UnifiedSegEx() does before it estimates the tissues: the
+ * registration to the templates by mutual information of intensity and class,
+ * the decision whether the image is skull-stripped (opts->skullstripped) and,
+ * for a brain alone, the second registration.  The result is that of
+ * CAT_UnifiedSegEx() with the same options.
+ *
+ * \param src       (in)  image on the input grid
+ * \param dims      (in)  input grid dimensions
+ * \param mat       (in)  input grid voxel-to-world matrix
+ * \param templates (in)  CAT_SHOOT_NTEMPLATES templates of CAT_USEG_NCLASSES
+ *                        volumes
+ * \param tdims     (in)  template dimensions
+ * \param tmat      (in)  template voxel-to-world matrix
+ * \param mask      (in)  optional (NULL): zero marks voxels without data
+ * \param affine    (in)  optional (NULL) input-to-template world mapping, used
+ *                        as opts->affine_mode says
+ * \param opts      (in)  settings; NULL uses CAT_UnifiedSegOptionsInit()
+ * \param res       (out) affine, affine_ll, skullstripped, head_coverage and
+ *                        the times are set, the rest is 0
+ * \return as CAT_UnifiedSegEx()
+ */
+int CAT_UnifiedSegAffine(const float *src, const int dims[3], const double mat[16],
+                         const float *const templates[CAT_SHOOT_NTEMPLATES],
+                         const int tdims[3], const double tmat[16],
+                         const unsigned char *mask, const double affine[16],
+                         const CAT_UnifiedSegOpts *opts, CAT_UnifiedSegResult *res);
+
+/**
  * \brief Write the parameters of a segmentation as JSON.
  *
  * The file holds what SPM stores in its *_seg8.mat -- the affine matrix, the

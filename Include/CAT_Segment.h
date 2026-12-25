@@ -80,7 +80,22 @@ extern "C"
      */
     typedef struct
     {
-        CAT_UnifiedSegOpts uniseg;   /**< the unified segmentation */
+        CAT_UnifiedSegOpts uniseg;   /**< the unified segmentation, with
+                                        T1Prep's setting: samp 2, biasfwhm
+                                        30, pve_mrf -1, regstr 1, and neither
+                                        a filter nor noise of its own */
+        double grid;               /**< voxel size in mm of the working grid in
+                                        template space on which the image is
+                                        segmented (0.5, as T1Prep; see
+                                        CAT_SegmentGridTemplate()), at most
+                                        that of the templates; 0: the grid of
+                                        the image */
+        int denoise;               /**< 1 (default): the SANLM filter at the
+                                        resolution of the image; the affine
+                                        registration sees the image without
+                                        it.  With 0 and grid 0 the unified
+                                        segmentation runs once, as
+                                        CAT_VolUnifiedSeg does */
         CAT_LasOptions las;        /**< the local normalisation; strength 0 is
                                         the global mapping through the tissue
                                         peaks alone */
@@ -169,6 +184,8 @@ extern "C"
                                         label map is a posterior mean, which
                                         reads a voxel that is CSF or WM as
                                         GM) */
+        int grid_dims[3];          /**< dimensions of the working grid; 0
+                                        without one */
         int part_done;             /**< the hemisphere maps were made */
         CAT_PartitionResult part;  /**< summary of the partition */
         CAT_SegmentHemi lh;        /**< left hemisphere map */
@@ -260,23 +277,36 @@ extern "C"
      *
      * The stages, in the order of CAT12 (cat_main1639.m):
      *
-     * 1. CAT_UnifiedSegEx(): bias correction, the six classes of the
+     * 1. The unified segmentation (CAT_UnifiedSegEx()) as T1Prep runs it, in
+     *    two passes: the affine registration on the image as it came
+     *    (CAT_UnifiedSegAffine()), the SANLM filter at the resolution of the
+     *    image (opts->denoise), and the segmentation of the filtered image on
+     *    a working grid in template space (opts->grid, 0.5 mm; see
+     *    CAT_SegmentGridTemplate()): bias correction, the six classes of the
      *    templates, a label map with partial volumes, cleaned up, and the
-     *    deformation to template space.
+     *    deformation.
      * 2. CAT_Las() on the bias-corrected image and that label map: tissue
      *    levels that vary over the image (opts->las; strength 0 is the
      *    global mapping).  It runs only if AMAP runs or the las output is
      *    asked for.
      * 3. CAT_SegmentAmap() on the locally normalised image (opts->amap): the
      *    final label map.  Without it the label map of stage 1 is final.
-     * 4. With an atlas: the atlases are brought onto the image through the
-     *    inverse deformation and CAT_Partition() splits the final label map
-     *    into the two hemisphere maps the surface tools start from, which
-     *    CAT_PartitionResample() puts on voxels of opts->vox mm.
+     * 4. With an atlas: the atlases are brought onto the working grid through
+     *    the inverse deformation and CAT_Partition() splits the final label
+     *    map into the two hemisphere maps the surface tools start from, which
+     *    CAT_PartitionReslice() puts on voxels of opts->vox mm along the axes
+     *    of the image.
      *
-     * Given the files the single tools write, the result is that of the
-     * chain CAT_VolUnifiedSeg, CAT_VolLas, CAT_VolPartition; AMAP differs
-     * from CAT_VolAmap as CAT_SegmentAmap() describes.
+     * Every output lies on the grid of the image (y and jac on that of the
+     * templates), whatever the working grid.  The label map and the fractions
+     * come back by trilinear sampling; the hemisphere maps are resampled from
+     * the working grid directly and lose nothing by it.
+     *
+     * With opts->grid 0 and opts->denoise 0 every stage runs once on the grid
+     * of the image, and the result is that of the chain CAT_VolUnifiedSeg,
+     * CAT_VolLas, CAT_VolPartition with the same options, given the files
+     * these tools write; AMAP differs from CAT_VolAmap as CAT_SegmentAmap()
+     * describes.
      *
      * Volumes are stored x fastest; matrices are 4x4, row-major, NIfTI
      * convention (0-based voxels to mm).
@@ -301,7 +331,9 @@ extern "C"
      *                        fractions of GM, WM and CSF times 255 -- from
      *                        the final label map with AMAP, the fractions of
      *                        the unified segmentation without
-     * \param corrected (out) optional (NULL), dims: bias-corrected image
+     * \param corrected (out) optional (NULL), dims: bias-corrected image: the
+     *                        filtered image times the bias field, on the
+     *                        voxels of the image
      * \param las       (out) optional (NULL), dims: locally normalised image
      *                        (background 0, CSF 1/3, GM 2/3, WM 1); 0 where
      *                        the mask is zero

@@ -5724,59 +5724,18 @@ deform_label(const State *S, const float *label, const double Aff[16],
     return ret;
 }
 
-/**
- * \brief Unified segmentation of one image with geodesic shooting.
- *
- * SPM's unified segmentation as CAT runs it, with the priors taken from a
- * shooting template series and deformed by geodesic shooting: the
- * Gaussians, the class weights and the bias field are estimated on voxels
- * opts->samp apart (cat_spm_preproc8.m) and alternate with Gauss-Newton
- * steps of the deformation, each of which is an EM step that matches the
- * templates to the class posteriors (CAT_VolShootFit()).  The class
- * posteriors of every voxel follow from the final parameters
- * (cat_spm_preproc_write8.m), the label map from a partial volume model.
- * The deformation that is returned comes by default from a second
- * registration, CAT_VolShoot() of the GM and WM of the label map onto
- * deform_templates with CAT's setting (opts->deform).
- *
- * \param src       (in)  image on the input grid
- * \param dims      (in)  input grid dimensions
- * \param mat       (in)  input grid voxel-to-world matrix
- * \param templates (in)  CAT_SHOOT_NTEMPLATES templates of CAT_USEG_NCLASSES
- *                        volumes
- * \param tdims     (in)  template dimensions
- * \param tmat      (in)  template voxel-to-world matrix
- * \param deform_templates (in) optional (NULL): CAT_SHOOT_NTEMPLATES
- *                        templates on the same grid with GM and WM as their
- *                        first volumes (CAT's Template_*_GS) for the second
- *                        registration; NULL: the GM and WM of templates
- * \param mask      (in)  optional (NULL): zero marks voxels without data
- * \param affine    (in)  optional (NULL) input-to-template world mapping
- * \param opts_in   (in)  settings; NULL uses CAT_UnifiedSegOptionsInit()
- * \param prob      (out) optional (NULL), CAT_USEG_NCLASSES volumes:
- *                        posteriors times 255
- * \param label     (out) optional (NULL): label map with partial volumes
- * \param pve       (out) optional (NULL), CAT_USEG_NCLASSES volumes: the
- *                        fraction of every class times 255
- * \param corrected (out) optional (NULL): bias-corrected image
- * \param bias      (out) optional (NULL): bias field
- * \param y         (out) optional (NULL), tdims x 3: deformation
- * \param iy        (out) optional (NULL), dims x 3: its inverse
- * \param jac       (out) optional (NULL), tdims: Jacobian determinants
- * \param res       (out) optional (NULL) parameters and summary
- * \return 0 on success, 1 on invalid input, 2 on memory failure, 3 if the
- *         estimation failed
- */
-int
-CAT_UnifiedSegEx(const float *src, const int dims[3], const double mat[16],
-                 const float *const templates[CAT_SHOOT_NTEMPLATES],
-                 const int tdims[3], const double tmat[16],
-                 const float *const deform_templates[CAT_SHOOT_NTEMPLATES],
-                 const unsigned char *mask, const double affine[16],
-                 const CAT_UnifiedSegOpts *opts_in, unsigned char *prob,
-                 float *label, unsigned char *pve, float *corrected,
-                 float *bias, float *y, float *iy, float *jac,
-                 CAT_UnifiedSegResult *res)
+/* CAT_UnifiedSegEx(); with affine_only it ends after the affine registration
+   and the decision whether the image is skull-stripped (CAT_UnifiedSegAffine()). */
+static int
+unified_seg(const float *src, const int dims[3], const double mat[16],
+            const float *const templates[CAT_SHOOT_NTEMPLATES],
+            const int tdims[3], const double tmat[16],
+            const float *const deform_templates[CAT_SHOOT_NTEMPLATES],
+            const unsigned char *mask, const double affine[16],
+            const CAT_UnifiedSegOpts *opts_in, unsigned char *prob,
+            float *label, unsigned char *pve, float *corrected,
+            float *bias, float *y, float *iy, float *jac,
+            int affine_only, CAT_UnifiedSegResult *res)
 {
     State S;
     Pve P;
@@ -5963,6 +5922,11 @@ CAT_UnifiedSegEx(const float *src, const int dims[3], const double mat[16],
         printf("Skull-stripped: %s (%.0f%% of the head of the templates holds data)\n",
                S.ss ? "yes" : "no", 100.0 * S.head_cov);
     if (S.o.verbose && again) printf("Registered again as a brain alone\n");
+    if (affine_only)
+    {
+        if (res) res->time_total = wall_time() - t0;
+        goto done;
+    }
 
     /* 3. the parameters of the image and the deformation */
     t1 = wall_time();
@@ -6135,6 +6099,99 @@ done:
     free(y2_own);
     free(iy2_own);
     return ret;
+}
+
+/**
+ * \brief Unified segmentation of one image with geodesic shooting.
+ *
+ * SPM's unified segmentation as CAT runs it, with the priors taken from a
+ * shooting template series and deformed by geodesic shooting: the
+ * Gaussians, the class weights and the bias field are estimated on voxels
+ * opts->samp apart (cat_spm_preproc8.m) and alternate with Gauss-Newton
+ * steps of the deformation, each of which is an EM step that matches the
+ * templates to the class posteriors (CAT_VolShootFit()).  The class
+ * posteriors of every voxel follow from the final parameters
+ * (cat_spm_preproc_write8.m), the label map from a partial volume model.
+ * The deformation that is returned comes by default from a second
+ * registration, CAT_VolShoot() of the GM and WM of the label map onto
+ * deform_templates with CAT's setting (opts->deform).
+ *
+ * \param src       (in)  image on the input grid
+ * \param dims      (in)  input grid dimensions
+ * \param mat       (in)  input grid voxel-to-world matrix
+ * \param templates (in)  CAT_SHOOT_NTEMPLATES templates of CAT_USEG_NCLASSES
+ *                        volumes
+ * \param tdims     (in)  template dimensions
+ * \param tmat      (in)  template voxel-to-world matrix
+ * \param deform_templates (in) optional (NULL): CAT_SHOOT_NTEMPLATES
+ *                        templates on the same grid with GM and WM as their
+ *                        first volumes (CAT's Template_*_GS) for the second
+ *                        registration; NULL: the GM and WM of templates
+ * \param mask      (in)  optional (NULL): zero marks voxels without data
+ * \param affine    (in)  optional (NULL) input-to-template world mapping
+ * \param opts_in   (in)  settings; NULL uses CAT_UnifiedSegOptionsInit()
+ * \param prob      (out) optional (NULL), CAT_USEG_NCLASSES volumes:
+ *                        posteriors times 255
+ * \param label     (out) optional (NULL): label map with partial volumes
+ * \param pve       (out) optional (NULL), CAT_USEG_NCLASSES volumes: the
+ *                        fraction of every class times 255
+ * \param corrected (out) optional (NULL): bias-corrected image
+ * \param bias      (out) optional (NULL): bias field
+ * \param y         (out) optional (NULL), tdims x 3: deformation
+ * \param iy        (out) optional (NULL), dims x 3: its inverse
+ * \param jac       (out) optional (NULL), tdims: Jacobian determinants
+ * \param res       (out) optional (NULL) parameters and summary
+ * \return 0 on success, 1 on invalid input, 2 on memory failure, 3 if the
+ *         estimation failed
+ */
+int
+CAT_UnifiedSegEx(const float *src, const int dims[3], const double mat[16],
+                 const float *const templates[CAT_SHOOT_NTEMPLATES],
+                 const int tdims[3], const double tmat[16],
+                 const float *const deform_templates[CAT_SHOOT_NTEMPLATES],
+                 const unsigned char *mask, const double affine[16],
+                 const CAT_UnifiedSegOpts *opts_in, unsigned char *prob,
+                 float *label, unsigned char *pve, float *corrected,
+                 float *bias, float *y, float *iy, float *jac,
+                 CAT_UnifiedSegResult *res)
+{
+    return unified_seg(src, dims, mat, templates, tdims, tmat, deform_templates, mask, affine,
+                       opts_in, prob, label, pve, corrected, bias, y, iy, jac, 0, res);
+}
+
+/**
+ * \brief The affine registration of the unified segmentation alone.
+ *
+ * What CAT_UnifiedSegEx() does before it estimates the tissues: the
+ * registration to the templates by mutual information of intensity and class,
+ * the decision whether the image is skull-stripped (opts->skullstripped) and,
+ * for a brain alone, the second registration.  The result is that of
+ * CAT_UnifiedSegEx() with the same options.
+ *
+ * \param src       (in)  image on the input grid
+ * \param dims      (in)  input grid dimensions
+ * \param mat       (in)  input grid voxel-to-world matrix
+ * \param templates (in)  CAT_SHOOT_NTEMPLATES templates of CAT_USEG_NCLASSES
+ *                        volumes
+ * \param tdims     (in)  template dimensions
+ * \param tmat      (in)  template voxel-to-world matrix
+ * \param mask      (in)  optional (NULL): zero marks voxels without data
+ * \param affine    (in)  optional (NULL) input-to-template world mapping, used
+ *                        as opts->affine_mode says
+ * \param opts      (in)  settings; NULL uses CAT_UnifiedSegOptionsInit()
+ * \param res       (out) affine, affine_ll, skullstripped, head_coverage and
+ *                        the times are set, the rest is 0
+ * \return as CAT_UnifiedSegEx()
+ */
+int
+CAT_UnifiedSegAffine(const float *src, const int dims[3], const double mat[16],
+                     const float *const templates[CAT_SHOOT_NTEMPLATES], const int tdims[3],
+                     const double tmat[16], const unsigned char *mask, const double affine[16],
+                     const CAT_UnifiedSegOpts *opts, CAT_UnifiedSegResult *res)
+{
+    if (!res) return 1;
+    return unified_seg(src, dims, mat, templates, tdims, tmat, NULL, mask, affine, opts, NULL, NULL,
+                       NULL, NULL, NULL, NULL, NULL, NULL, 1, res);
 }
 
 /**

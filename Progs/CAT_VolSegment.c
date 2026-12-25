@@ -52,7 +52,7 @@ static ArgvInfo argTable[] = {
     {"-prob", ARGV_STRING, (char *)1, (char *)&prob_file,
      "Fractions of GM, WM and CSF as one 4-D file."},
     {"-corrected", ARGV_STRING, (char *)1, (char *)&corrected_file,
-     "Bias-corrected image."},
+     "Bias-corrected image, denoised unless -no-sanlm is given."},
     {"-las", ARGV_STRING, (char *)1, (char *)&las_file,
      "Locally normalised image (background 0, CSF 1/3, GM 2/3, WM 1)."},
     {"-lh", ARGV_STRING, (char *)1, (char *)&lh_file,
@@ -95,14 +95,21 @@ static ArgvInfo argTable[] = {
     {NULL, ARGV_HELP, NULL, NULL, "Image:"},
     {"-skullstripped", ARGV_INT, (char *)1, (char *)&opts.uniseg.skullstripped,
      "Skull-stripped image: -1 decided from the image, 0 never, 1 always."},
-    {"-no-ornlm", ARGV_CONSTANT, (char *)0, (char *)&opts.uniseg.ornlm,
-     "Do not denoise the image first; for unmasked R1 or MP2RAGE images, whose\n\t\t\tbackground the filter takes for tissue."},
+    {"-no-sanlm", ARGV_CONSTANT, (char *)0, (char *)&opts.denoise,
+     "Do not denoise the image with the SANLM filter first."},
     {"-mask", ARGV_STRING, (char *)1, (char *)&mask_file,
      "Mask on the image grid: voxels where it is zero carry no data (lesions).\n\t\t\tThey take no part in any stage and keep the label of the priors."},
 
-    {NULL, ARGV_HELP, NULL, NULL, "Other:"},
+    {NULL, ARGV_HELP, NULL, NULL, "Grids:"},
+    {"-grid", ARGV_FLOAT, (char *)1, (char *)&opts.grid,
+     "Voxel size in mm of the grid in template space on which the image is segmented, "
+     "as T1Prep does; every output is brought back to the image. At least 0.1 and at "
+     "most the voxel size of the templates; 0: the grid of the image, which takes "
+     "less time and memory."},
     {"-vox", ARGV_FLOAT, (char *)1, (char *)&opts.vox,
      "Voxel size in mm of -lh and -rh, which are cropped to the hemisphere (at\n\t\t\tleast 0.1); 0: the grid of the image."},
+
+    {NULL, ARGV_HELP, NULL, NULL, "Other:"},
     {"-threads", ARGV_INT, (char *)1, (char *)&opts.uniseg.n_threads,
      "Number of threads of the unified segmentation, which takes nearly all of\n\t\t\tthe time; 0 or less: the library's default."},
     {"-verbose", ARGV_CONSTANT, (char *)1, (char *)&opts.verbose,
@@ -115,7 +122,9 @@ static const char description[] = "\
 Tissue segmentation of a T1-weighted image in one call, in the order CAT12\n\
 runs its stages:\n\
 \n\
-  1. unified segmentation with geodesic shooting (CAT_VolUnifiedSeg): bias\n\
+  1. unified segmentation with geodesic shooting (CAT_VolUnifiedSeg) as T1Prep\n\
+     runs it: affine registration of the image as it is, SANLM filter, and\n\
+     the segmentation on a 0.5 mm grid in template space (-grid): bias\n\
      correction, a label map with partial volumes and the deformation to\n\
      template space;\n\
   2. with -amap or -las: local adaptive segmentation (CAT_VolLas), tissue\n\
@@ -143,7 +152,9 @@ the affine registration alone.\n\
 The hemisphere maps go to CAT_VolThicknessPbt and CAT_VolMarchingCubes.\n\
 AMAP lowers the error of that thickness; it does not make the label map\n\
 more accurate against a known truth.  Stages 1, 2 and 4 have\n\
-all of their options in the tools named above.\n";
+all of their options in the tools named above, whose defaults differ from\n\
+those of stage 1 here (-samp 2 -biasfwhm 30 -pve-mrf -1 -regstr 1 -no-ornlm\n\
+-est-noise 0).\n";
 
 static const CAT_Usage usage = {synopsis, description, argTable};
 
@@ -177,6 +188,9 @@ int main(int argc, char *argv[])
     if (!isfinite(opts.vox) || opts.vox < 0.0 ||
         (opts.vox > 0.0 && opts.vox < CAT_SEGMENT_VOX_MIN))
         cat_usage_error(argv[0], &usage, "-vox must be 0 or at least 0.1");
+    if (!isfinite(opts.grid) || opts.grid < 0.0 ||
+        (opts.grid > 0.0 && opts.grid < CAT_SEGMENT_VOX_MIN))
+        cat_usage_error(argv[0], &usage, "-grid must be 0 or at least 0.1");
     if (opts.uniseg.skullstripped < -1 || opts.uniseg.skullstripped > 1)
         cat_usage_error(argv[0], &usage, "-skullstripped must be -1, 0 or 1");
     if (no_las)

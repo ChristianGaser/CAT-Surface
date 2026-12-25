@@ -17,6 +17,8 @@
 
 #include "CAT_Segment.h"
 #include "CAT_Amap.h"
+#include "CAT_Nlm.h"
+#include "CAT_SegmentGrid.h"
 #include "CAT_Vol.h"
 
 /* Wall-clock seconds, for the timings that are reported. */
@@ -52,6 +54,21 @@ void CAT_SegmentAmapOptionsInit(CAT_SegmentAmapOpts *opt)
 void CAT_SegmentOptionsInit(CAT_SegmentOpts *opt)
 {
     CAT_UnifiedSegOptionsInit(&opt->uniseg);
+    /* T1Prep's setting (UNIFIED_SETTINGS in unified_seg.py): every option in
+       which it differs from the defaults of the unified segmentation, and
+       those it names so that they cannot move */
+    opt->uniseg.samp = 2.0;
+    opt->uniseg.biasfwhm = 30.0;
+    opt->uniseg.sanlm = 0;
+    opt->uniseg.ornlm = 0;
+    opt->uniseg.est_noise = 0.0;
+    opt->uniseg.cleanup = 3;
+    opt->uniseg.pve_gm_vote = 1;
+    opt->uniseg.pve_mrf = -1.0;
+    opt->uniseg.shoot.regstr = 1.0;
+    opt->uniseg.shoot.step_control = 1;
+    opt->grid = 0.5;
+    opt->denoise = 1;
     CAT_LasOptionsInit(&opt->las);
     opt->amap = 0;
     CAT_SegmentAmapOptionsInit(&opt->amap_opts);
@@ -418,124 +435,38 @@ finish_hemi(float *map, const int dims[3], const double voxelsize[3], double vox
     return rc ? 6 : 0;
 }
 
-/**
- * \brief Segment a T1-weighted image: unified segmentation, local
- *        normalisation, AMAP and the partition into hemispheres.
- *
- * The atlases are sampled right after the unified segmentation, through the
- * positions in mm in single precision, as CAT_VolPartition reads them from
- * the file CAT_VolUnifiedSeg writes; the inverse deformation is not kept
- * beyond that unless the caller asks for it.
- *
- * \param src       (in)  image
- * \param dims      (in)  its dimensions
- * \param mat       (in)  its voxel-to-world matrix
- * \param voxelsize (in)  optional (NULL): voxel size in mm for the stages
- *                        after the first; NULL: the lengths of the columns
- *                        of mat
- * \param priors    (in)  templates and atlases
- * \param mask      (in)  optional (NULL) mask: zero where the image carries
- *                        no data (lesions).  Such voxels take no part in any
- *                        stage and keep the label the priors give them
- * \param opts      (in)  options; NULL: the defaults
- * \param label     (out) optional (NULL): the final label map
- * \param prob      (out) optional (NULL): fractions of GM, WM and CSF times
- *                        255
- * \param corrected (out) optional (NULL): bias-corrected image
- * \param las       (out) optional (NULL): locally normalised image; 0 where
- *                        the mask is zero
- * \param y         (out) optional (NULL): deformation, template to image
- * \param iy        (out) optional (NULL): inverse deformation
- * \param jac       (out) optional (NULL): Jacobian determinant
- * \param res       (out) summary and hemisphere maps; release with
- *                        CAT_SegmentResultFree().  After a failure it holds
- *                        nothing that has to be freed
- * \return 0 on success, 1 for invalid arguments (those of the local
- *         normalisation and the partition are only found by their stages,
- *         after the unified segmentation has run, as is a hemisphere map of
- *         more than CAT_PART_RESAMPLE_MAX voxels at opts->vox), 2 if memory
- *         ran out (for
- *         the buffers of this function, of the unified segmentation, of
- *         CAT_SegmentAmap() and of the resampling; CAT_Las(),
- *         CAT_Partition() and Amap() end the process instead), 3 if the
- *         unified segmentation failed, 4 if the local normalisation failed
- *         (a tissue has no samples), 5 if AMAP failed, 6 if the partition
- *         found no two hemispheres (the atlas names no left or no right side
- *         in aseg numbering, which is found before the unified segmentation
- *         runs, or none on the image; a side holds no tissue, or less than
- *         the atlas has deep nuclei there; the two sides are not connected;
- *         or nothing above CSF is left of a hemisphere map)
- */
-int CAT_Segment(const float *src, const int dims[3], const double mat[16],
-                const double voxelsize[3], const CAT_SegmentPriors *priors,
-                const unsigned char *mask, const CAT_SegmentOpts *opts, float *label,
-                unsigned char *prob, float *corrected, float *las, float *y, float *iy,
-                float *jac, CAT_SegmentResult *res)
+/* The stages of CAT_Segment() on one grid: src is the image as it is
+   segmented, vox its voxel size, o the checked options.  affine: optional
+   (NULL: estimated here), the registration as o->uniseg.affine_mode uses it;
+   bias: optional output, the bias field.  The hemisphere maps are resampled to
+   o->vox, 0: they stay on this grid. */
+static int
+segment_image(const float *src, const int dims[3], const double mat[16], const double vox[3],
+              const CAT_SegmentPriors *priors, const unsigned char *mask,
+              const double affine[16], const CAT_SegmentOpts *o, float *label,
+              unsigned char *prob, float *corrected, float *bias, float *las, float *y, float *iy,
+              float *jac, CAT_SegmentResult *res)
 {
-    CAT_SegmentOpts o;
     float *lab = NULL, *cor = NULL, *lasb = NULL, *iyb = NULL, *lh = NULL, *rh = NULL;
     unsigned char *pve6 = NULL;
     unsigned short *roles = NULL;
-    double vox[3], voxvol, t0, t1;
+    double voxvol, t0, t1;
     int k, rc, ret = 0, need_las, need_part, have_d;
     size_t n, i;
 
-    if (!res)
-        return 1;
-    memset(res, 0, sizeof(*res));
-    if (!src || !dims || !mat || !priors)
-        return 1;
-    for (k = 0; k < CAT_SHOOT_NTEMPLATES; k++)
-        if (!priors->templates[k])
-            return 1;
-    if (opts)
-        o = *opts;
-    else
-        CAT_SegmentOptionsInit(&o);
-    if (dims[0] < 2 || dims[1] < 2 || dims[2] < 2 || !isfinite(o.vox) || o.vox < 0.0 ||
-        (o.vox > 0.0 && o.vox < CAT_SEGMENT_VOX_MIN) || !isfinite(o.border) || o.border < 0.0)
-        return 1;
-    /* an atlas that cannot give two hemispheres: now, not after a minute */
-    if (priors->atlas)
-    {
-        if (priors->adims[0] < 1 || priors->adims[1] < 1 || priors->adims[2] < 1)
-            return 1;
-        if (!atlas_names_sides(priors->atlas, priors->adims))
-            return 6;
-    }
-    /* before the unified segmentation runs, not after it */
-    if (o.amap && (o.amap_opts.n_iters < 1 || o.amap_opts.sub < 1 || !(o.amap_opts.mrf >= 0.0) ||
-                   o.amap_opts.n_iters_icm < 0))
-        return 1;
-    for (k = 0; k < 3; k++)
-    {
-        vox[k] = voxelsize ? voxelsize[k]
-                           : sqrt(mat[k] * mat[k] + mat[4 + k] * mat[4 + k] +
-                                  mat[8 + k] * mat[8 + k]);
-        if (!(vox[k] > 0.0) || !isfinite(vox[k]))
-            return 1;
-    }
-    if (o.verbose)
-    {
-        if (!o.uniseg.verbose)
-            o.uniseg.verbose = 1;
-        o.las.verbose = 1;
-        o.amap_opts.verbose = 1;
-        o.part.verbose = 1;
-    }
     n = (size_t)dims[0] * dims[1] * dims[2];
     voxvol = vox[0] * vox[1] * vox[2] / 1000.0;
-    need_las = o.amap || las != NULL;
+    need_las = o->amap || las != NULL;
     need_part = priors->atlas != NULL;
     have_d = priors->deform_templates[0] != NULL;
     t0 = wall_time();
 
     lab = label ? label : (float *)malloc(sizeof(float) * n);
     cor = corrected ? corrected : (need_las ? (float *)malloc(sizeof(float) * n) : NULL);
-    if (prob && !o.amap)
+    if (prob && !o->amap)
         pve6 = (unsigned char *)malloc((size_t)CAT_USEG_NCLASSES * n);
     iyb = iy ? iy : (need_part ? (float *)malloc(sizeof(float) * 3 * n) : NULL);
-    if (!lab || (need_las && !cor) || (prob && !o.amap && !pve6) || (need_part && !iyb))
+    if (!lab || (need_las && !cor) || (prob && !o->amap && !pve6) || (need_part && !iyb))
     {
         ret = 2;
         goto done;
@@ -543,8 +474,8 @@ int CAT_Segment(const float *src, const int dims[3], const double mat[16],
 
     /* 1. unified segmentation */
     rc = CAT_UnifiedSegEx(src, dims, mat, priors->templates, priors->tdims, priors->tmat,
-                          have_d ? priors->deform_templates : NULL, mask, NULL, &o.uniseg, NULL,
-                          lab, pve6, cor, NULL, y, iyb, jac, &res->uniseg);
+                          have_d ? priors->deform_templates : NULL, mask, affine, &o->uniseg, NULL,
+                          lab, pve6, cor, bias, y, iyb, jac, &res->uniseg);
     t1 = wall_time();
     res->time_useg = t1 - t0;
     if (rc)
@@ -617,11 +548,11 @@ int CAT_Segment(const float *src, const int dims[3], const double mat[16],
             }
             for (i = 0; i < n; i++)
                 cm[i] = mask[i] ? cor[i] : (float)NAN;
-            rc = CAT_Las(cm, lab, NULL, dims, vox, &o.las, lasb, NULL, NULL, NULL, &res->las);
+            rc = CAT_Las(cm, lab, NULL, dims, vox, &o->las, lasb, NULL, NULL, NULL, &res->las);
             free(cm);
         }
         else
-            rc = CAT_Las(cor, lab, NULL, dims, vox, &o.las, lasb, NULL, NULL, NULL, &res->las);
+            rc = CAT_Las(cor, lab, NULL, dims, vox, &o->las, lasb, NULL, NULL, NULL, &res->las);
         res->time_las = wall_time() - t1;
         if (rc)
         {
@@ -637,10 +568,10 @@ int CAT_Segment(const float *src, const int dims[3], const double mat[16],
     }
 
     /* 3. AMAP */
-    if (o.amap)
+    if (o->amap)
     {
         t1 = wall_time();
-        rc = CAT_SegmentAmap(lasb, lab, dims, vox, &o.amap_opts, lab, prob, res->amap_mean,
+        rc = CAT_SegmentAmap(lasb, lab, dims, vox, &o->amap_opts, lab, prob, res->amap_mean,
                              &res->amap_changed_ml, &res->amap_limited_ml);
         res->time_amap = wall_time() - t1;
         if (rc)
@@ -657,7 +588,7 @@ int CAT_Segment(const float *src, const int dims[3], const double mat[16],
         free(lasb);
         lasb = NULL;
     }
-    if (o.amap)
+    if (o->amap)
     {
         /* AMAP's label holds two tissues at most, so it says the fractions.
            Where the limit kept the label of the unified segmentation that
@@ -682,9 +613,6 @@ int CAT_Segment(const float *src, const int dims[3], const double mat[16],
         res->volume[1] = res->uniseg.pve_volume[0];
         res->volume[2] = res->uniseg.pve_volume[1];
     }
-    if (o.verbose)
-        printf("Final segmentation: CSF %.1f  GM %.1f  WM %.1f ml\n", res->volume[0],
-               res->volume[1], res->volume[2]);
 
     /* 4. the hemisphere maps */
     if (need_part)
@@ -697,7 +625,7 @@ int CAT_Segment(const float *src, const int dims[3], const double mat[16],
             ret = 2;
             goto done;
         }
-        rc = CAT_Partition(lab, roles, dims, vox, &o.part, lh, rh, NULL, &res->part);
+        rc = CAT_Partition(lab, roles, dims, vox, &o->part, lh, rh, NULL, &res->part);
         if (rc)
         {
             ret = (rc == 2) ? 6 : 1;
@@ -705,11 +633,11 @@ int CAT_Segment(const float *src, const int dims[3], const double mat[16],
         }
         free(roles);
         roles = NULL;
-        ret = finish_hemi(lh, dims, vox, o.vox, o.border, &res->lh);
+        ret = finish_hemi(lh, dims, vox, o->vox, o->border, &res->lh);
         lh = NULL;
         if (!ret)
         {
-            ret = finish_hemi(rh, dims, vox, o.vox, o.border, &res->rh);
+            ret = finish_hemi(rh, dims, vox, o->vox, o->border, &res->rh);
             rh = NULL;
         }
         if (ret)
@@ -742,6 +670,480 @@ done:
         res->rh.map = NULL;
     }
     return ret;
+}
+
+/* The position q = M p of a point; M is a row-major 4x4 matrix */
+static void
+map_point(const double M[16], const double p[3], double q[3])
+{
+    int k;
+
+    for (k = 0; k < 3; k++)
+        q[k] = M[4 * k] * p[0] + M[4 * k + 1] * p[1] + M[4 * k + 2] * p[2] + M[4 * k + 3];
+}
+
+/* The volumes of a result in ml, times f */
+static void
+scale_volumes(CAT_SegmentResult *res, double f)
+{
+    int k;
+
+    for (k = 0; k < CAT_USEG_NCLASSES; k++)
+    {
+        res->uniseg.volume[k] *= f;
+        res->uniseg.pve_volume[k] *= f;
+    }
+    res->uniseg.pve_gm_volume *= f;
+    for (k = 0; k < 3; k++)
+    {
+        res->las.sample_ml[k] *= f;
+        res->volume[k] *= f;
+    }
+    res->las.region_ml *= f;
+    res->amap_changed_ml *= f;
+    res->amap_limited_ml *= f;
+    res->part.fill_ml *= f;
+    res->part.fill_gm_ml *= f;
+    res->part.ventricle_ml *= f;
+    res->part.guard_ml *= f;
+    res->part.exclude_ml *= f;
+    res->part.island_ml *= f;
+    for (k = 0; k < 2; k++)
+    {
+        res->part.wm_ml[k] *= f;
+        res->part.gm_ml[k] *= f;
+    }
+}
+
+/* A hemisphere map of the working grid onto voxels of vox mm along the axes
+   of the image; the return value is that of finish_hemi(). */
+static int
+reslice_hemi(CAT_SegmentHemi *h, const int gdims[3], const double i2g[16], const double g2i[16],
+             const int dims[3], const double voxelsize[3], double vox, double border)
+{
+    float *map = h->map;
+    int rc;
+
+    h->map = NULL;
+    rc = CAT_PartitionReslice(map, gdims, i2g, g2i, dims, voxelsize, vox, border, &h->map,
+                              h->dims, h->start, h->step);
+    free(map);
+    if (rc == 3)
+        return 2;
+    if (rc == 1)
+        return 1;
+    return rc ? 6 : 0;
+}
+
+/* The two-pass segmentation of T1Prep: the affine registration on the image
+   as it came, the SANLM filter at the resolution of the image, and the
+   segmentation of the filtered image with that affine -- on the working grid
+   in template space (o->grid > 0), from which every output is brought back to
+   the image, or on the grid of the image. */
+static int
+segment_two_pass(const float *src, const int dims[3], const double mat[16], const double vox[3],
+                 const CAT_SegmentPriors *priors, const unsigned char *mask,
+                 const CAT_SegmentOpts *opts, float *label, unsigned char *prob,
+                 float *corrected, float *las, float *y, float *iy, float *jac,
+                 CAT_SegmentResult *res)
+{
+    static const double eye[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    CAT_SegmentOpts o = *opts;
+    CAT_UnifiedSegOpts first = opts->uniseg;
+    CAT_UnifiedSegResult ra;
+    float *raw = NULL, *den = NULL, *img = NULL, *glabel = NULL, *gbias = NULL, *glas = NULL;
+    float *giy = NULL, *tmp = NULL;
+    unsigned char *rmask = NULL, *gmask = NULL, *gprob = NULL;
+    double rmat[16], gmat[16], gvox[3], r2g[16], g2r[16], i2g[16], g2i[16], det;
+    const double t0 = wall_time();
+    int perm[3], flip[3], rdims[3], gdims[3], k, rc, ret = 0;
+    const size_t n = (size_t)dims[0] * dims[1] * dims[2];
+    size_t ng, nt, i;
+
+    memset(&ra, 0, sizeof(ra));
+    /* in RAS storage order: the lattices of the registration and the filter
+       follow the stored voxels, and the result must not depend on them */
+    if (CAT_SegmentGridRas(mat, dims, perm, flip, rdims, rmat))
+        return 1;
+    raw = (float *)malloc(sizeof(float) * n);
+    den = (float *)malloc(sizeof(float) * n);
+    rmask = mask ? (unsigned char *)malloc(n) : NULL;
+    if (!raw || !den || (mask && !rmask))
+    {
+        ret = 2;
+        goto done;
+    }
+    CAT_SegmentGridReorder(src, dims, perm, flip, 0, sizeof(float), raw);
+    for (i = 0; i < n; i++)
+        if (!isfinite(raw[i]))
+            raw[i] = 0.0f;
+    if (mask)
+        CAT_SegmentGridReorder(mask, dims, perm, flip, 0, 1, rmask);
+
+    /* 1. the affine registration, from the image without any filter */
+    first.sanlm = 0;
+    first.ornlm = 0;
+    first.noise = 0.0;
+    rc = CAT_UnifiedSegAffine(raw, rdims, rmat, priors->templates, priors->tdims, priors->tmat,
+                              rmask, NULL, &first, &ra);
+    if (rc)
+    {
+        ret = (rc == 2) ? 2 : ((rc == 3) ? 3 : 1);
+        goto done;
+    }
+    o.uniseg.affine_mode = CAT_USEG_AFFINE_FIXED;
+    o.uniseg.skullstripped = ra.skullstripped; /* decided on the whole image */
+
+    /* 2. the filter; it must not create voxels with data */
+    memcpy(den, raw, sizeof(float) * n);
+    if (o.denoise)
+    {
+        const double t1 = wall_time();
+
+        sanlm(den, 3, 1, 0, 1.0, rdims);
+        if (o.verbose)
+            printf("SANLM filter: %.1f s\n", wall_time() - t1);
+    }
+
+    /* 3. without a working grid the filtered image is segmented as it lies */
+    if (!(o.grid > 0.0))
+    {
+        img = (float *)malloc(sizeof(float) * n);
+        if (!img)
+        {
+            ret = 2;
+            goto done;
+        }
+        for (i = 0; i < n; i++)
+            if (raw[i] == 0.0f)
+                den[i] = 0.0f;
+        CAT_SegmentGridReorder(den, dims, perm, flip, 1, sizeof(float), img);
+        free(raw);
+        free(den);
+        free(rmask);
+        raw = den = NULL;
+        rmask = NULL;
+        ret = segment_image(img, dims, mat, vox, priors, mask, ra.affine, &o, label, prob,
+                            corrected, NULL, las, y, iy, jac, res);
+        goto report;
+    }
+
+    /* 4. the working grid, and the image on it */
+    if (CAT_SegmentGridTemplate(priors->tdims, priors->tmat, o.grid, gdims, gmat, gvox) ||
+        CAT_SegmentGridMap(rmat, ra.affine, gmat, g2r, r2g) ||
+        CAT_SegmentGridMap(mat, ra.affine, gmat, g2i, i2g))
+    {
+        ret = 1;
+        goto done;
+    }
+    ng = (size_t)gdims[0] * gdims[1] * gdims[2];
+    nt = (size_t)priors->tdims[0] * priors->tdims[1] * priors->tdims[2];
+    img = (float *)malloc(sizeof(float) * ng);
+    if (!img)
+    {
+        ret = 2;
+        goto done;
+    }
+    if ((ret = CAT_SegmentGridImage(den, raw, rdims, g2r, gdims, img)))
+        goto done;
+    if (mask)
+    {
+        float *m = raw; /* no longer needed */
+
+        for (i = 0; i < n; i++)
+            m[i] = rmask[i] ? 1.0f : 0.0f;
+        tmp = (float *)malloc(sizeof(float) * ng);
+        gmask = (unsigned char *)malloc(ng);
+        if (!tmp || !gmask)
+        {
+            ret = 2;
+            goto done;
+        }
+        CAT_SegmentGridSample(m, rdims, g2r, CAT_GRID_NEAREST, gdims, tmp);
+        for (i = 0; i < ng; i++)
+            gmask[i] = tmp[i] > 0.5f;
+        free(tmp);
+        tmp = NULL;
+    }
+    free(raw);
+    free(rmask);
+    raw = NULL;
+    rmask = NULL;
+    if (!corrected)
+    {
+        free(den);
+        den = NULL;
+    }
+    if (o.verbose)
+        printf("Working grid: %d x %d x %d voxels of %.3f x %.3f x %.3f mm in template space; the "
+               "stages on it print volumes of that space\n",
+               gdims[0], gdims[1], gdims[2], gvox[0], gvox[1], gvox[2]);
+
+    /* 5. the stages on that grid */
+    o.vox = 0.0;
+    if ((label && !(glabel = (float *)malloc(sizeof(float) * ng))) ||
+        (prob && !(gprob = (unsigned char *)malloc(3 * ng))) ||
+        (corrected && !(gbias = (float *)malloc(sizeof(float) * ng))) ||
+        (las && !(glas = (float *)malloc(sizeof(float) * ng))) ||
+        (iy && !(giy = (float *)malloc(sizeof(float) * 3 * ng))))
+    {
+        ret = 2;
+        goto done;
+    }
+    ret = segment_image(img, gdims, gmat, gvox, priors, gmask, eye, &o, glabel, gprob, NULL, gbias,
+                        glas, y, giy, jac, res);
+    if (ret)
+        goto done;
+    free(img);
+    img = NULL;
+
+    /* 6. back to the image */
+    det = fabs(g2i[0] * (g2i[5] * g2i[10] - g2i[6] * g2i[9]) -
+               g2i[1] * (g2i[4] * g2i[10] - g2i[6] * g2i[8]) +
+               g2i[2] * (g2i[4] * g2i[9] - g2i[5] * g2i[8]));
+    scale_volumes(res, det * vox[0] * vox[1] * vox[2] / (gvox[0] * gvox[1] * gvox[2]));
+    if (label)
+        CAT_SegmentGridSample(glabel, gdims, i2g, CAT_GRID_LINEAR, dims, label);
+    if (las)
+        CAT_SegmentGridSample(glas, gdims, i2g, CAT_GRID_LINEAR, dims, las);
+    free(glabel);
+    free(glas);
+    glabel = glas = NULL;
+    if (corrected)
+    {
+        /* the filtered image itself, times the field: no interpolation but
+           that of a smooth field, which goes on beyond the grid as it ends */
+        tmp = (float *)malloc(sizeof(float) * n);
+        if (!tmp)
+        {
+            ret = 2;
+            goto done;
+        }
+        CAT_SegmentGridSample(gbias, gdims, i2g, CAT_GRID_CLAMP, dims, tmp);
+        free(gbias);
+        gbias = NULL;
+        CAT_SegmentGridReorder(den, dims, perm, flip, 1, sizeof(float), corrected);
+        for (i = 0; i < n; i++)
+            corrected[i] = (src[i] != 0.0f && isfinite(src[i])) ? corrected[i] * tmp[i] : 0.0f;
+        free(tmp);
+        tmp = NULL;
+    }
+    if (prob)
+    {
+        float *f = (float *)malloc(sizeof(float) * n);
+
+        tmp = (float *)malloc(sizeof(float) * ng);
+        if (!tmp || !f)
+        {
+            free(f);
+            ret = 2;
+            goto done;
+        }
+        for (k = 0; k < 3; k++)
+        {
+            for (i = 0; i < ng; i++)
+                tmp[i] = gprob[k * ng + i];
+            CAT_SegmentGridSample(tmp, gdims, i2g, CAT_GRID_LINEAR, dims, f);
+            for (i = 0; i < n; i++)
+                prob[k * n + i] = (unsigned char)(f[i] + 0.5f);
+        }
+        free(f);
+    }
+    if (iy)
+    {
+        float *f = iy;
+
+        for (k = 0; k < 3; k++, f += n)
+            CAT_SegmentGridSample(giy + k * ng, gdims, i2g, CAT_GRID_LINEAR, dims, f);
+        /* no position where the grid has none; 0 is a position */
+        for (i = 0; i < n; i++)
+        {
+            const double p[3] = {(double)(i % dims[0]), (double)((i / dims[0]) % dims[1]),
+                                 (double)(i / ((size_t)dims[0] * dims[1]))};
+            double q[3];
+
+            map_point(i2g, p, q);
+            if (q[0] < -1e-6 || q[1] < -1e-6 || q[2] < -1e-6 || q[0] > gdims[0] - 1 + 1e-6 ||
+                q[1] > gdims[1] - 1 + 1e-6 || q[2] > gdims[2] - 1 + 1e-6)
+                iy[i] = iy[n + i] = iy[2 * n + i] = (float)NAN;
+        }
+    }
+    if (y)
+        for (i = 0; i < nt; i++)
+        {
+            const double p[3] = {y[i], y[nt + i], y[2 * nt + i]};
+            double q[3];
+
+            map_point(g2i, p, q);
+            for (k = 0; k < 3; k++)
+                y[k * nt + i] = (float)q[k];
+        }
+    if (jac)
+    {
+        const double sign = (g2i[0] * (g2i[5] * g2i[10] - g2i[6] * g2i[9]) -
+                             g2i[1] * (g2i[4] * g2i[10] - g2i[6] * g2i[8]) +
+                             g2i[2] * (g2i[4] * g2i[9] - g2i[5] * g2i[8])) < 0.0 ? -1.0 : 1.0;
+
+        for (i = 0; i < nt; i++)
+            jac[i] = (float)(jac[i] * sign * det);
+    }
+    if (res->part_done)
+    {
+        const double t1 = wall_time();
+
+        ret = reslice_hemi(&res->lh, gdims, i2g, g2i, dims, vox, opts->vox, o.border);
+        if (!ret)
+            ret = reslice_hemi(&res->rh, gdims, i2g, g2i, dims, vox, opts->vox, o.border);
+        res->time_part += wall_time() - t1;
+    }
+    for (k = 0; k < 3; k++)
+        res->grid_dims[k] = gdims[k];
+
+report:
+    if (!ret)
+    {
+        /* the registration of the image, not the identity of the grid */
+        memcpy(res->uniseg.affine, ra.affine, sizeof(ra.affine));
+        res->uniseg.affine_ll = ra.affine_ll;
+        res->uniseg.head_coverage = ra.head_coverage;
+        res->uniseg.time_affine = ra.time_affine;
+        res->time_total = wall_time() - t0;
+        res->time_useg = res->time_total - res->time_las - res->time_amap - res->time_part;
+    }
+
+done:
+    free(raw);
+    free(den);
+    free(img);
+    free(glabel);
+    free(gbias);
+    free(glas);
+    free(giy);
+    free(tmp);
+    free(rmask);
+    free(gmask);
+    free(gprob);
+    if (ret)
+        CAT_SegmentResultFree(res);
+    return ret;
+}
+
+/**
+ * \brief Segment a T1-weighted image: unified segmentation, local
+ *        normalisation, AMAP and the partition into hemispheres.
+ *
+ * With a working grid (opts->grid) or the filter (opts->denoise) this is the
+ * two-pass segmentation of T1Prep (segment_two_pass()); without either, every
+ * stage runs once on the grid of the image (segment_image()).
+ *
+ * The atlases are sampled right after the unified segmentation, through the
+ * positions in mm in single precision, as CAT_VolPartition reads them from
+ * the file CAT_VolUnifiedSeg writes; the inverse deformation is not kept
+ * beyond that unless the caller asks for it.
+ *
+ * \param src       (in)  image
+ * \param dims      (in)  its dimensions
+ * \param mat       (in)  its voxel-to-world matrix
+ * \param voxelsize (in)  optional (NULL): voxel size in mm for the stages
+ *                        after the first; NULL: the lengths of the columns
+ *                        of mat
+ * \param priors    (in)  templates and atlases
+ * \param mask      (in)  optional (NULL) mask: zero where the image carries
+ *                        no data (lesions).  Such voxels take no part in any
+ *                        stage and keep the label the priors give them
+ * \param opts      (in)  options; NULL: the defaults
+ * \param label     (out) optional (NULL): the final label map
+ * \param prob      (out) optional (NULL): fractions of GM, WM and CSF times
+ *                        255
+ * \param corrected (out) optional (NULL): bias-corrected image, filtered with
+ *                        opts->denoise
+ * \param las       (out) optional (NULL): locally normalised image; 0 where
+ *                        the mask is zero
+ * \param y         (out) optional (NULL): deformation, template to image
+ * \param iy        (out) optional (NULL): inverse deformation
+ * \param jac       (out) optional (NULL): Jacobian determinant
+ * \param res       (out) summary and hemisphere maps; release with
+ *                        CAT_SegmentResultFree().  After a failure it holds
+ *                        nothing that has to be freed
+ * \return 0 on success, 1 for invalid arguments (those of the local
+ *         normalisation and the partition are only found by their stages,
+ *         after the unified segmentation has run, as is a hemisphere map of
+ *         more than CAT_PART_RESAMPLE_MAX voxels at opts->vox), 2 if memory
+ *         ran out (for
+ *         the buffers of this function, of the unified segmentation, of
+ *         CAT_SegmentAmap() and of the resampling; CAT_Las(),
+ *         CAT_Partition() and Amap() end the process instead), 3 if the
+ *         unified segmentation failed, 4 if the local normalisation failed
+ *         (a tissue has no samples), 5 if AMAP failed, 6 if the partition
+ *         found no two hemispheres (the atlas names no left or no right side
+ *         in aseg numbering, which is found before the unified segmentation
+ *         runs, or none on the image; a side holds no tissue, or less than
+ *         the atlas has deep nuclei there; the two sides are not connected;
+ *         or nothing above CSF is left of a hemisphere map)
+ */
+int CAT_Segment(const float *src, const int dims[3], const double mat[16],
+                const double voxelsize[3], const CAT_SegmentPriors *priors,
+                const unsigned char *mask, const CAT_SegmentOpts *opts, float *label,
+                unsigned char *prob, float *corrected, float *las, float *y, float *iy,
+                float *jac, CAT_SegmentResult *res)
+{
+    CAT_SegmentOpts o;
+    double vox[3];
+    int k;
+
+    if (!res)
+        return 1;
+    memset(res, 0, sizeof(*res));
+    if (!src || !dims || !mat || !priors)
+        return 1;
+    for (k = 0; k < CAT_SHOOT_NTEMPLATES; k++)
+        if (!priors->templates[k])
+            return 1;
+    if (opts)
+        o = *opts;
+    else
+        CAT_SegmentOptionsInit(&o);
+    if (dims[0] < 2 || dims[1] < 2 || dims[2] < 2 || !isfinite(o.vox) || o.vox < 0.0 ||
+        (o.vox > 0.0 && o.vox < CAT_SEGMENT_VOX_MIN) || !isfinite(o.border) || o.border < 0.0 ||
+        !isfinite(o.grid) || o.grid < 0.0 || (o.grid > 0.0 && o.grid < CAT_SEGMENT_VOX_MIN))
+        return 1;
+    /* an atlas that cannot give two hemispheres: now, not after a minute */
+    if (priors->atlas)
+    {
+        if (priors->adims[0] < 1 || priors->adims[1] < 1 || priors->adims[2] < 1)
+            return 1;
+        if (!atlas_names_sides(priors->atlas, priors->adims))
+            return 6;
+    }
+    /* before the unified segmentation runs, not after it */
+    if (o.amap && (o.amap_opts.n_iters < 1 || o.amap_opts.sub < 1 || !(o.amap_opts.mrf >= 0.0) ||
+                   o.amap_opts.n_iters_icm < 0))
+        return 1;
+    for (k = 0; k < 3; k++)
+    {
+        vox[k] = voxelsize ? voxelsize[k]
+                           : sqrt(mat[k] * mat[k] + mat[4 + k] * mat[4 + k] +
+                                  mat[8 + k] * mat[8 + k]);
+        if (!(vox[k] > 0.0) || !isfinite(vox[k]))
+            return 1;
+    }
+    if (o.verbose)
+    {
+        if (!o.uniseg.verbose)
+            o.uniseg.verbose = 1;
+        o.las.verbose = 1;
+        o.amap_opts.verbose = 1;
+        o.part.verbose = 1;
+    }
+    k = (o.grid > 0.0 || o.denoise)
+            ? segment_two_pass(src, dims, mat, vox, priors, mask, &o, label, prob, corrected, las,
+                               y, iy, jac, res)
+            : segment_image(src, dims, mat, vox, priors, mask, NULL, &o, label, prob, corrected,
+                            NULL, las, y, iy, jac, res);
+    if (!k && o.verbose)
+        printf("Final segmentation: CSF %.1f  GM %.1f  WM %.1f ml\n", res->volume[0],
+               res->volume[1], res->volume[2]);
+    return k;
 }
 
 /* How far outside the image, in voxels, a position still takes the value at
@@ -1016,6 +1418,8 @@ int CAT_SegmentWriteJson(const char *file, const CAT_SegmentResult *res,
             res->volume[0], res->volume[1], res->volume[2],
             res->volume[0] + res->volume[1] + res->volume[2]);
 
+    fprintf(fp, "  \"grid\": {\"mm\": %g, \"dims\": [%d, %d, %d], \"sanlm\": %d},\n", o.grid,
+            res->grid_dims[0], res->grid_dims[1], res->grid_dims[2], o.denoise);
     fprintf(fp, "  \"unified_seg\": {\"skullstripped\": %d, \"head_coverage\": %.4f, "
                 "\"log_likelihood\": %.6g,\n    ",
             res->uniseg.skullstripped, res->uniseg.head_coverage, res->uniseg.ll);
