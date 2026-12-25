@@ -5,10 +5,11 @@
 # Segmentation, cortical surfaces and thickness of T1-weighted images with the
 # CAT-Surface binaries of the system it runs on, without Python:
 #
-#   CAT_VolSegment     unified segmentation with geodesic shooting, local
-#                      adaptive segmentation (with --amap also AMAP), the
-#                      modulated warped GM/WM maps and the two hemisphere maps
-#                      on 0.5 mm voxels -- in the order CAT12 runs its stages;
+#   CAT_VolSegment     unified segmentation with geodesic shooting on a 0.5 mm
+#                      grid in template space, as T1Prep --unified-seg runs it
+#                      (with --amap also local adaptive segmentation and AMAP),
+#                      the modulated warped GM/WM maps and the two hemisphere
+#                      maps on 0.5 mm voxels;
 #   CAT_SurfEstimate   per hemisphere, both at once: PBT thickness with the
 #                      sulcal barrier, central, pial and white surfaces, the
 #                      folding-corrected thickness, area, spherical
@@ -141,9 +142,10 @@ $(synopsis)
 Segmentation, cortical surfaces and thickness of T1-weighted images with the
 CAT-Surface binaries of this system:
 
-  CAT_VolSegment     unified segmentation with geodesic shooting, local
-                     adaptive segmentation (with --amap also AMAP), modulated
-                     warped GM/WM and the hemisphere maps;
+  CAT_VolSegment     unified segmentation with geodesic shooting as T1Prep
+                     --unified-seg runs it (with --amap also local adaptive
+                     segmentation and AMAP), modulated warped GM/WM and the
+                     hemisphere maps;
   CAT_SurfEstimate   per hemisphere, both at once: PBT thickness, central,
                      pial and white surfaces, folding-corrected thickness,
                      area, spherical registration and surface atlases, as
@@ -158,7 +160,7 @@ Results go to mri/, surf/ and report/ in the output folder, named as T1Prep
 names them:
 
   mri/p0<name>.nii           label map (CSF 1, GM 2, WM 3, partial volumes)
-  mri/m<name>.nii            bias-corrected image
+  mri/m<name>.nii            denoised and bias-corrected image
   mri/mwp1<name>.nii         grey matter, warped and modulated (also mwp2)
   mri/rp1<name>.nii          grey matter, affine only (--rp; also rp2)
   mri/lh.seg.<name>.nii      hemisphere map, kept with --hemi (also rh)
@@ -175,9 +177,10 @@ Options:
   --multi <n>           Images processed at once: -1 from the cores and the
                         memory, 0 or 1 one after the other, n at most n
                         (also limited by the memory). [default: ${multi}]
-  --min-memory <GB>     Memory one job may need: about 3 GB for a 1 mm image,
-                        7 GB for a 0.5 mm one (segmentation; the two
-                        hemispheres take 3 GB together). [default: ${min_memory}]
+  --min-memory <GB>     Memory one job may need: about 6 GB for the
+                        segmentation, whose working grid has 0.5 mm voxels
+                        whatever the image; the two hemispheres take 3 GB
+                        together. [default: ${min_memory}]
   --threads <n>         Threads of each segmentation; 0: the cores divided by
                         the number of jobs. [default: ${threads}]
   --amap                Refine the label map by AMAP after LAS.
@@ -397,10 +400,11 @@ find_binaries()
             die "${tool} not found in ${bin_dir:-bin/${system} or the PATH}; give the binaries with --bin-dir"
     done
 
-    # -mwp1 came with CAT_SurfEstimate; older binaries would fail per image
-    if [ $estimate_seg -eq 1 ] && [ $save_mwp -eq 1 ] &&
-       ! CAT_VolSegment -help 2>/dev/null | grep -q -- "-mwp1"; then
-        die "$(command -v CAT_VolSegment) is too old: it has no -mwp1"
+    # an older binary would segment on the grid of the image with other
+    # settings, which gives another thickness, or fail for want of -mwp1
+    if [ $estimate_seg -eq 1 ] &&
+       ! CAT_VolSegment -help 2>/dev/null | grep -q -- "-grid"; then
+        die "$(command -v CAT_VolSegment) is too old: it has no -grid"
     fi
     version=$(CAT_VolSegment -version 2>/dev/null || CAT_SurfEstimate -version 2>/dev/null)
     version=${version##* }
