@@ -152,7 +152,7 @@ Below is a summary of the available command-line programs in CAT-Surface, each d
 | **CAT_VolLas**                  | Local adaptive segmentation (LAS): maps a bias-corrected T1 image onto the label scale through tissue levels that vary over the image, from the corrected image and label map of `CAT_VolUnifiedSeg`. `-simple` is CAT12's simple LAS. |
 | **CAT_VolPartition**            | Splits a label map into the two hemisphere maps the surface tools start from: the other hemisphere, cerebellum and brainstem become CSF, deep nuclei and lateral ventricles white matter. Atlases come through the `-iy` of `CAT_VolUnifiedSeg`; `-vox 0.5` writes the maps on 0.5 mm voxels for `CAT_VolThicknessPbt`. |
 | **CAT_VolSegment**              | Tissue segmentation of a T1 image in one call: the unified segmentation of `CAT_VolUnifiedSeg` as T1Prep `--unified-seg` runs it (affine registration, SANLM filter, segmentation on a 0.5 mm grid in template space; `-grid 0` stays on the grid of the image), with `-amap` local adaptive segmentation (`CAT_VolLas`) and AMAP on the normalised image, and with `-atlas`, the two hemisphere maps of `CAT_VolPartition` on 0.5 mm voxels (`-lh`, `-rh`) for `CAT_SurfEstimate`, or `CAT_VolThicknessPbt` and `CAT_VolMarchingCubes`. Few options; every stage has a tool of its own with all of them. |
-| **CAT_SurfEstimate**            | Cortical surfaces and thickness of one hemisphere in one call, from a hemisphere map of `CAT_VolSegment`, with the settings and in the order of T1Prep: PBT with the sulcal barrier, marching cubes, central, pial and white surfaces, folding-corrected thickness, area, spherical registration and surface atlases. Every step has a tool of its own with all of its options. |
+| **CAT_SurfEstimate**            | Cortical surfaces and thickness of one hemisphere in one call, from a hemisphere map of `CAT_VolSegment`, with the settings and in the order of T1Prep: PBT with the sulcal barrier, marching cubes, central, pial and white surfaces, folding-corrected thickness, area, spherical registration and surface atlases. `-report` writes the quality measures T1Prep reports, `-initial-surf` starts from a given surface instead of marching cubes. Every step has a tool of its own with all of its options. |
 
 ### Thin structures and the sheetness family
 
@@ -286,7 +286,10 @@ processor from `bin/<system>` beside its own folder (`MacOS`, `MacOSIntel`,
 `Linux`, `LinuxARM64`, `Windows`), else from the PATH or `--bin-dir`; the
 templates and atlases come from `data/` beside its folder, where it downloads
 them on the first run, or from `--data-dir`. It runs in the bash 3.2 of macOS,
-on Linux, and in Git Bash, MSYS2 or Cygwin on Windows.
+on Linux, and in Git Bash, MSYS2 or Cygwin on Windows. Besides the log and the
+volumes, `report/` gets the quality measures of the surfaces of each
+hemisphere: Euler characteristic, glued sulci, the shape of the thickness
+distribution and what became of the sphere.
 
 ```bash
 scripts/CAT_Preprocess --out-dir results --multi -1 sub-*.nii.gz

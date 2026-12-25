@@ -102,8 +102,8 @@ Defaults live in the C source of truth (`Include/CAT_WarpDemons.h` +
 
 For PBT, `cat_surf.cli.vol_thickness_pbt` reproduces `CAT_VolThicknessPbt` bit for bit: it
 applies the blood-vessel correction first (`blood_vessel_correction=False` is `-no-bvc`). The
-array API `cat_surf.vol_thickness_pbt` does **not** -- T1Prep runs its own vessel correction
-before calling it, so a second one inside would apply it twice. Every other PBT keyword,
+array API `cat_surf.vol_thickness_pbt` does **not**: a caller that corrects the label map
+itself would apply it twice. Every other PBT keyword,
 `oriented_filter` included, is a sentinel that keeps the `CAT_PbtOptionsInit()` default.
 
 LAS and the partition have both layers: `cat_surf.vol_las`, `vol_las_simple`,
@@ -127,6 +127,15 @@ file itself (the binaries also find `t1.nii` for `t1`), and what the library pri
 smoke test reads the option tables of `Progs/CAT_VolLas.c` and `Progs/CAT_VolPartition.c`,
 so a new option of either tool fails it until the mirror has it. `CAT_VolSegment`,
 `CAT_SegmentAmap()` and the `-las` options of `CAT_VolUnifiedSeg` have no binding yet.
+
+The surface chain has both layers too (`cat_surf/_chain.pyx`): `cat_surf.surf_estimate`,
+`surf_estimate_defaults`, `surf_estimate_barrier_reference`, the quality measures
+`glued_sulci` and `thickness_shape`, and `cat_surf.cli.surf_estimate`, **which is what T1Prep
+calls** -- a change of its keywords, step names or returned dict breaks T1Prep. `step(name,
+seconds)` is called at the begin (`seconds` None) and the end of every step; an exception it
+raises stops the chain and is passed on. A step that fails raises `SurfEstimateError` with
+`step` and `result`, what was complete before it; the mirror and the binary write those files
+and remove the ones of an earlier run that were not made again.
 
 `cat_surf/_*.c` are Cython build artifacts, gitignored and regenerated from the `.pyx` at
 build time — never commit them. Building needs Cython (`pip install cython`, or just build
@@ -465,7 +474,7 @@ cortex to go with it, which is what severed blades look like in the mean.
 
 `CAT_VolMarchingCubes` no longer exposes the offset knobs (removed in `7b8abd6`); they are set
 through `CAT_PpmSulciOpts` or the `sheet_offset`, `sheet_offset_gyri` and `sulci_skeleton`
-keywords of `cat_surf.vol_marching_cubes`. T1Prep passes those keywords, so they must stay
+keywords of `cat_surf.vol_marching_cubes`. T1Prep up to 0.9.7 passes those keywords, so they must stay
 in the Python API. The option names below are the ones used when this was measured.
 
 A global isovalue shift cannot fix glued sulci without breaking thin gyri, because it moves
@@ -487,7 +496,7 @@ Balanced, and two orders of magnitude more surgical.
 
 The defaults in `CAT_PpmSulciOptionsInit()` are what both front-ends use unless told
 otherwise: `sheet_strength` 1.0, `offset` 0.2, `sigma_factor` 0.75, `cutoff` 0.2,
-`sheet_skeleton` off -- the values T1Prep passes explicitly. (Before the response was
+`sheet_skeleton` off -- the values `CAT_SurfEstimate()` uses for T1Prep. (Before the response was
 anchored they were `sheet_strength` 30, `offset` 0.6, `sigma_factor` 0.9, `cutoff` 0.4.)
 `sheet_skeleton` off is a deliberate trade against the flank argument below — the unthinned
 map does push the flanks the wrong way, but across subjects the stronger correction won.
@@ -1242,11 +1251,11 @@ of 0.570 (good hemispheres 0.85-0.88): occipital 0.893, cingulate 0.843, insula 
 status 1, nothing written, before the relaxation, which like the fold removal keeps the degree. It
 checks again at the end. `cat_surf.surf_to_sphere` raises `cat_surf.SphereMapError` (a
 `RuntimeError` with `degree`, `folded`, `coverage`) at the same points; `cat_surf.sphere_map_check`
-returns the measures. T1Prep (`_inflate_to_sphere`) skips the registration, the atlas labels, the
-fMRIPrep cortex mask and the fsLR spheres of such a hemisphere with a warning instead of retrying,
+returns the measures. `CAT_SurfEstimate()` skips the registration and the atlas labels of such a
+hemisphere, T1Prep also the fMRIPrep cortex mask and the fsLR spheres, with a warning,
 and reports the degree as `sphere_map_<hemi>`. `tests/test_sphere_flow.c` flows a thick bowl
 (degree 0 seen from its centroid) to a fold-free sphere; the fallback inside `surf_to_sphere()` is
-not reached by any synthetic mesh.
+reached by a mesh of about 1000 vertices (see *The surface chain*).
 
 ## Head-motion correction (`CAT_VolRealign`, an mcflirt replacement)
 
@@ -1797,8 +1806,10 @@ The label (0, CSF 1, GM 2, WM 3) is the brain posterior times the expected label
 volume model: a brain voxel is pure CSF, GM or WM or a mixture of two with any fraction, pure with
 prior `p_a^2` and mixed with `2 p_a p_b` from the deformed templates. The pure means are refined
 by EM on the model. A first version re-estimated the means from voxels it called pure -- a
-truncated selection that pushed the WM mean up by 5-50% and labelled WM as 2.7. Three choices that
-were measured:
+truncated selection that pushed the WM mean up by 5-50% and labelled WM as 2.7. A refined mean
+that comes closer to *another tissue* by half the smallest tissue distance rejects the refinement
+(`pve_means_drift()`); CSF and WM may move outwards as far as they like (see sbg52 under *The
+unified segmentation of T1Prep, on its working grid*). Three choices that were measured:
 
 - **Pure CSF is not CSF's largest Gaussian.** With two CSF Gaussians the larger one usually holds
   the CSF/GM partial volumes (HR075: 245 against 141 for the dark one), and the EM refinement was
@@ -3009,11 +3020,14 @@ infant BUSS02 left out; everything here with `biasfwhm` 30):
 T1Prep's is, and the MAE against CAT26 rose.
 
 **sbg52 failed at `biasfwhm` 30** (MAE 0.397 against T1Prep, GM 551 ml against 615) although the two
-fits are the same to 0.003 in log-likelihood. `pve_setup()` drops the whole EM refinement of the
-pure intensities once one of them has moved by more than half the smallest tissue distance; CSF
+fits are the same to 0.003 in log-likelihood. `pve_setup()` dropped the whole EM refinement of the
+pure intensities once one of them had moved by more than half the smallest tissue distance; CSF
 moves from 54 to 39 there, just over that limit in one program and just under it in the other. The
-limit is meant to keep a tissue from drifting into its neighbour, but it also counts a move away
-from it, as this one is. At 45 mm both accept the refinement (GM 621 and 632 ml). Open.
+limit is meant to keep a tissue from drifting into its neighbour, but it also counted a move away
+from it, as this one is. Now only moves towards another tissue count (`pve_means_drift()`;
+`test_csf_moves_outwards`). At 30 mm the MAE of sbg52 falls from 0.397 to 0.081 mm against T1Prep
+and from 0.718 to 0.387 mm against CAT26 (0.339 at 45 mm); at the 45 mm in use the label maps of
+all eleven scans tried are bit-identical, so the tables here, made before the fix, hold.
 
 ### Why `biasfwhm` is 45
 
@@ -3411,56 +3425,72 @@ code too.
 
 ## The surface chain (`CAT_SurfEstimate`, `Include/CAT_SurfaceChain.h`)
 
-`CAT_SurfEstimate` runs, from one hemisphere label map, the steps of T1Prep's
-`surface_estimation.py` with thickness method 3 (pure PBT, T1Prep's default): PBT with the
+`CAT_SurfEstimate` makes the surfaces and thickness of one hemisphere from its label map. The
+steps, their order and settings were those of T1Prep's `surface_estimation.py`; **since December
+2026 T1Prep calls this chain** (`cat_surf.cli.surf_estimate`) instead of the single functions, so
+there is one implementation and it is here. The steps: PBT with the
 sulcal barrier, marching cubes, reduction, `surf_deform`, the intersection repair, the
 thickness sampled along the normal, pial and white surfaces and their average as the central
-surface, the folding correction, the vertex area, the sphere (`stop_at` 6, `-relax`, fold
-removal), Spherical Demons (`-unfold`) and the atlases resampled through it. It is a thin
+surface, the folding correction, the vertex area, the quality measures, the sphere (`stop_at` 6,
+`-relax`, fold removal), Spherical Demons (`-unfold`) and the atlases resampled through it. It is a thin
 wrapper around `CAT_SurfEstimate()` of `Lib/CAT_SurfaceChain.c` (the library is not named
 after the tool, see *Architecture rules*, rule 5); its options are what T1Prep varies
 (`-pre-fwhm`, `-median-filter`, `-amap`, `-no-vessel`, `-no-pial-white`,
-`-no-correct-folding`), every other setting is T1Prep's and fixed -- whoever needs another chains the single tools.
-`-contra` takes the other hemisphere's label map and gates both by the mean of their barrier
-references, as T1Prep does by default (`CAT_SurfEstimateBarrierReference()`).
+`-no-correct-folding`), every other setting is fixed -- whoever needs another chains the single
+tools. `-contra` takes the other hemisphere's label map and gates both by the mean of their barrier
+references, as T1Prep does by default (`CAT_SurfEstimateBarrierReference()`). `-initial-surf`
+starts the deformation from a given surface instead of marching cubes (T1Prep's
+`--initial-surface`, for longitudinal data).
 
-**It is T1Prep bit for bit, when the label map is float32.** On IXI199 (0.5 mm maps of a
-T1Prep run, copied to float32), T1Prep 0.9.7 against the tool, both on the same libCAT: all
+**If a step fails, what was complete before it is kept** and written, and the exit status is 1; a
+caller's `step` callback can stop the chain the same way. Every output in the result belongs to
+the central surface in it.
+
+**It is T1Prep's former chain bit for bit, when the label map is float32.** On IXI199 (0.5 mm maps
+of a T1Prep run, copied to float32), T1Prep 0.9.7 against the tool, both on the same libCAT: all
 20 outputs -- central, pial, white, sphere and registered sphere (points and faces),
 thickness, PBT and area, and the DK40 and a2009s atlases, for both hemispheres -- are
-identical in every value. Run times are similar (lh 84 against 92 s, rh 96 against 102 s,
-under load). What that needed:
+identical in every value. So are T1Prep's outputs before and after its switch to the chain, with
+`--initial-surface`, `--save-pial-white 0` and `--fmriprep 1` too. Run times are similar (lh 84
+against 92 s, rh 96 against 102 s, under load). What that needed:
 
 - **Every step starts from a mesh built afresh from the points of the step before**
   (`fresh_mesh()`), as T1Prep's steps do through their file round trip: new polygons,
   neighbours and normals, no bintree. Whether reusing the mesh in memory would change the
   result was not tested; the round trip was copied so that nothing had to be argued.
-- **Values T1Prep passes through a file are rounded where it does**: the PBT thickness at the
+- **Values T1Prep passed through a file are rounded where it did**: the PBT thickness at the
   vertices is written as a float32 curvature file before the pial/white placement and the
   folding correction read it back, so `res->pbt` is float-representable.
 - The reduction target is `rint(0.25 * n)` (Python's `round()` is half-even); the sampling
   along the normal repeats the binding's arithmetic (`sample_waverage()`).
 
-**T1Prep's own label maps are int16, and then T1Prep is not reproducible by anything.** Its
-`_save_like()` writes the GMT and PPM volumes with the header of the label map, and nibabel
-takes the data type from the header, so they are scaled back to int16 (a PPM step of about
-1.5e-5) before marching cubes and the deformation read them. The tool reads the int16 label
-map exactly as T1Prep does (its outputs from the int16 map and from a float32 copy have the
-same values), so on T1Prep's IXI199 maps the whole difference is that quantization, and it is
+**T1Prep's label maps are int16, and there its surfaces changed once with the switch.** Up to
+0.9.7 `_save_like()` wrote the GMT and PPM volumes with the header of the label map, and nibabel
+takes the data type from the header, so they were scaled back to int16 (a PPM step of about
+1.5e-5) before marching cubes and the deformation read them. The chain keeps them in float32
+(its outputs from the int16 label map and from a float32 copy have the same values). On IXI199
+the whole difference is that quantization, and it is
 chaotic rather than small: the same vertex count but another vertex order; at the nearest
 vertex the central surfaces lie 0.002-0.003 mm apart on average, 0.45-0.64% of the vertices
 by more than 0.1 mm and up to 0.94 mm (pial: 1.0-1.4%, up to 1.57 mm); the mean thickness
 agrees to 1e-4 mm; the unregistered rh sphere is rotated by about 1 deg (median), the
 registered spheres agree to 0.08 deg (median) and the atlases at 99.2-99.6% of the vertices.
-The fix belongs in T1Prep (`hdr = img.header.copy(); hdr.set_data_dtype(np.float32)`).
 
-What the tool leaves out:
+**The quality measures** (`Include/CAT_SurfaceQA.h`, `-report`): `CAT_SurfGluedSulci()` counts the
+vertices of the central surface that lie within 0.75 mm of another part of it with opposing
+normals, more than two edges away; `CAT_ThicknessShape()` gives the skewness of the thickness
+from 1 mm up and the share of vertices above 1.6x the median. They were T1Prep's
+`glued_sulci.py` and `thickness_qa.py`, which are gone; on 28 hemispheres the values are the same.
+The JSON file also holds the vertices, Euler characteristic, area, barrier references and the
+measures of the spherical map; what was not made is null.
 
-- **T1Prep's Python `suppress_vessels_for_surface()`**, the ridge suppression after the C
-  vessel correction: it changed 0 voxels on all 7 hemispheres tried (IXI199 and the averaged
-  scan and yv98 of `~/Dropbox/T1`, both sides each, and a simulated ds000113 scan).
-- The glued-sulci QA, the fsLR/MSM spheres and the fMRIPrep outputs; the thickness methods
-  other than PBT (`CAT_SurfDistance`).
+What stays in T1Prep: the fsLR/MSM spheres and the fMRIPrep outputs, file names, BIDS sidecars
+and the log. Dropped there with the switch:
+
+- **`suppress_vessels_for_surface()`**, the ridge suppression in Python after the C vessel
+  correction: it changed 0 voxels on all 37 hemisphere maps tried.
+- **The thickness methods 1 and 2** (`CAT_SurfDistance`). `--thickness-method 3` is still accepted,
+  because the Nipype interfaces of T1Prep pass it by default; 1 and 2 are an error.
 
 **A coarse mesh does not inflate to a sphere.** `surf_to_sphere()` fails on meshes of about
 1000 vertices whatever their size: tetrahedral spheres of 1280 triangles give 49% flipped
@@ -3481,7 +3511,9 @@ It follows the shell script T1Prep had before 2026-05 (`get_OS()` and `paralleli
 from `bin/{MacOS,MacOSIntel,Linux,LinuxARM64,Windows}` beside its folder, else the PATH or
 `--bin-dir`; data laid out as the CAT-Templates repository; T1Prep's option names. Called with the
 same arguments it writes the same bytes as the two tools called directly (IXI199; the GIfTI
-metadata holds the output path).
+metadata holds the output path). The quality measures go to `report/CATsurf_{lh,rh}_<name>.json`; a
+`CAT_SurfEstimate` without `-report` is refused at the start, so older binaries in `bin/` have to be
+rebuilt.
 
 The templates and atlases come from [CAT-Templates](https://github.com/ChristianGaser/CAT-Templates), which
 T1Prep uses too. `scripts/CAT_DownloadTemplates` pins a release of it (`release`, `manifest_sha256`)
