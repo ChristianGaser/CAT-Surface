@@ -826,6 +826,96 @@ cdef extern from "CAT_SphereUntangle.h":
 
 
 # ---------------------------------------------------------------------------
+# CAT_SurfaceQA.h — quality measures of a central surface and its thickness
+# ---------------------------------------------------------------------------
+cdef extern from "CAT_SurfaceQA.h":
+    double CAT_GLUED_RADIUS
+    double CAT_GLUED_NORMAL_DOT
+    int    CAT_GLUED_HOPS
+    double CAT_THICKNESS_LOWER_CUT
+    double CAT_THICKNESS_HIGH_FACTOR
+
+    ctypedef struct CAT_GluedSulciStats:
+        int    n_vertices
+        int    glued_vertices
+        double glued_fraction
+        long   contact_pairs
+        double area
+
+    ctypedef struct CAT_ThicknessShapeStats:
+        int    n_vertices
+        double median
+        double upper_skewness
+        double high_fraction
+
+    int  CAT_SurfGluedSulci(const polygons_struct *poly, double radius,
+                            double normal_dot, int hops, unsigned char *glued,
+                            CAT_GluedSulciStats *stats)
+    int  CAT_ThicknessShape(const double *values, int n, double lower_cut,
+                            double high_factor, CAT_ThicknessShapeStats *shape)
+
+
+# ---------------------------------------------------------------------------
+# CAT_SurfaceChain.h — surfaces and thickness of one hemisphere as one chain
+# ---------------------------------------------------------------------------
+cdef extern from "CAT_SurfaceChain.h":
+    ctypedef int (*CAT_SurfEstimateStepFn)(const char *name, double seconds,
+                                           void *data) noexcept
+
+    ctypedef struct CAT_SurfEstimateOptions:
+        int    vessel
+        int    median_filter
+        double pre_fwhm
+        double correct_thickness
+        double barrier_ref_contra
+        polygons_struct *initial
+        int    pial_white
+        int    correct_folding
+        int    sphere
+        int    keep_volumes
+        CAT_SurfEstimateStepFn step
+        void  *step_data
+        int    verbose
+
+    ctypedef struct CAT_SurfEstimateResult:
+        object_struct *central
+        object_struct *pial
+        object_struct *white
+        object_struct *sphere
+        object_struct *sphere_reg
+        int     n_points
+        double *pbt
+        double *thickness
+        double *area
+        float  *gmt
+        float  *ppm
+        double  barrier_ref
+        double  barrier_ref_shared
+        int     euler
+        int     sphere_failed
+        CAT_SphereMapStats sphere_map
+        int     sphere_folds_kept
+        double  area_total
+        int     qa_done
+        CAT_GluedSulciStats glued
+        CAT_ThicknessShapeStats shape
+
+    void   CAT_SurfEstimateOptionsInit(CAT_SurfEstimateOptions *opts)
+    double CAT_SurfEstimateBarrierReference(const float *label, int dims[3],
+                                            double voxelsize[3],
+                                            const CAT_SurfEstimateOptions *opts)
+    int    CAT_SurfEstimate(float *label, nifti_image *nii,
+                            polygons_struct *tpl_central,
+                            polygons_struct *tpl_sphere,
+                            const CAT_SurfEstimateOptions *opts,
+                            CAT_SurfEstimateResult *res)
+    int    CAT_SurfEstimateWriteJson(const char *file,
+                                     const CAT_SurfEstimateResult *res,
+                                     const char *label)
+    void   CAT_SurfEstimateResultFree(CAT_SurfEstimateResult *res)
+
+
+# ---------------------------------------------------------------------------
 # CAT_Realign.h — Head-motion correction (mcflirt replacement, CAT_VolRealign)
 # ---------------------------------------------------------------------------
 cdef extern from "CAT_Realign.h":

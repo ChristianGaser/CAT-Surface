@@ -142,6 +142,16 @@ from cat_surf._vol2surf import vol2surf
 # --- Spherical Demons spherical surface registration ---
 from cat_surf._spherical_demon import spherical_demon
 
+# --- Surface chain of one hemisphere and its quality measures ---
+from cat_surf._chain import (
+    surf_estimate,
+    surf_estimate_defaults,
+    surf_estimate_barrier_reference,
+    SurfEstimateError,
+    glued_sulci,
+    thickness_shape,
+)
+
 
 def surf2roi_multi(units):
     """Resample annotations and compute per-ROI means for multiple units.
@@ -411,4 +421,11 @@ __all__ = [
     # DARTEL surface warp
     # Spherical Demons surface registration
     "spherical_demon",
+    # Surface chain of one hemisphere
+    "surf_estimate",
+    "surf_estimate_defaults",
+    "surf_estimate_barrier_reference",
+    "SurfEstimateError",
+    "glued_sulci",
+    "thickness_shape",
 ]

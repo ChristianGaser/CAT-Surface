@@ -60,7 +60,7 @@ def test_api_surface():
     # Importing the package pulls in every extension module; name them
     # explicitly so a failure says which one broke.
     for mod in ("_io", "_surf", "_vol", "_convert", "_volume", "_bbreg",
-                "_vol2surf", "_spherical_demon"):
+                "_vol2surf", "_spherical_demon", "_chain"):
         try:
             __import__(f"cat_surf.{mod}")
             ok = True
@@ -3025,6 +3025,293 @@ def test_cli_vol_partition():
               not os.path.exists(path("x.nii")))
 
 
+def _shell(radius_white, radius_pial, n):
+    """Spherical shell of grey matter around white matter on 0.5 mm voxels,
+    with one voxel of partial volume at the borders: (label map, affine)."""
+    c = (np.arange(n) - (n - 1) / 2.0) * 0.5
+    r = np.sqrt(c[:, None, None] ** 2 + c[None, :, None] ** 2 + c[None, None, :] ** 2)
+    label = (1.0 + np.clip((radius_pial - r) / 0.5 + 0.5, 0.0, 1.0) +
+             np.clip((radius_white - r) / 0.5 + 0.5, 0.0, 1.0))
+    affine = np.diag([0.5, 0.5, 0.5, 1.0])
+    affine[:3, 3] = c[0]
+    return label.astype(np.float32), affine
+
+
+def test_surface_qa():
+    section("glued_sulci / thickness_shape")
+    v, f = _icosphere(4, 10.0)
+    one = cat_surf.glued_sulci(v, f)
+    check("a sphere touches itself nowhere",
+          one["glued_vertices"] == 0 and one["contact_pairs"] == 0 and
+          one["n_vertices"] == len(v) and abs(one["area"] / (400 * np.pi) - 1.0) < 0.01,
+          str(one))
+
+    # two spheres 0.4 mm apart: their near caps face each other
+    vv = np.vstack([v, v + [20.4, 0.0, 0.0]])
+    ff = np.vstack([f, f + len(v)]).astype(np.int32)
+    two = cat_surf.glued_sulci(vv, ff, mask=True)
+    check("two surfaces that nearly touch are glued at the contact only",
+          0 < two["glued_vertices"] < 0.05 * len(vv) and
+          two["mask"].sum() == two["glued_vertices"] and
+          np.all(np.abs(vv[two["mask"], 0] - 10.2) < 0.4) and
+          two["glued_fraction"] == two["glued_vertices"] / len(vv), str(two))
+    check("a smaller radius finds nothing",
+          cat_surf.glued_sulci(vv, ff, radius=0.3)["glued_vertices"] == 0)
+    check("a radius of 0 raises ValueError",
+          _raises(lambda: cat_surf.glued_sulci(v, f, radius=0.0), ValueError))
+
+    x = np.array([0.2, 2.0, 2.0, 2.5, 3.0, 3.5, 6.0, np.nan])
+    s = cat_surf.thickness_shape(x)
+    y = x[(x >= 1.0) & np.isfinite(x)]
+    skew = ((y - y.mean()) ** 3).mean() / ((y - y.mean()) ** 2).mean() ** 1.5
+    check("median, upper skewness and high fraction",
+          s["n_vertices"] == 7 and s["median"] == 2.5 and
+          abs(s["upper_skewness"] - skew) < 1e-12 and
+          abs(s["high_fraction"] - 1.0 / 7.0) < 1e-15, str(s))
+    check("what is not defined is None",
+          cat_surf.thickness_shape([])["median"] is None and
+          cat_surf.thickness_shape([2.0, 3.0])["upper_skewness"] is None and
+          cat_surf.thickness_shape([np.nan])["high_fraction"] is None)
+
+
+def test_surf_estimate():
+    section("surf_estimate: the chain as arrays")
+    label, affine = _shell(18.0, 21.0, 104)
+    before = label.copy()
+    steps = []
+    res = cat_surf.surf_estimate((label, affine),
+                                 step=lambda name, sec: steps.append((name, sec)))
+    names = ["projection-based thickness", "marching cubes", "mesh reduction",
+             "deformation", "thickness on the surface", "pial and white surfaces",
+             "folding correction", "vertex area", "surface QA", "spherical map"]
+    check("every step begins and ends, in order",
+          [n for n, _ in steps] == [n for n in names for _ in (0, 1)] and
+          all((sec is None) == (i % 2 == 0) for i, (_, sec) in enumerate(steps)),
+          str(steps))
+    check("the label map is not changed", np.array_equal(label, before))
+
+    def radius(key):
+        return np.linalg.norm(res[key][0], axis=1).mean()
+    check("white, central and pial surface at their borders",
+          abs(radius("white") - 18.0) < 0.2 and abs(radius("central") - 19.5) < 0.2 and
+          abs(radius("pial") - 21.0) < 0.2,
+          f"{radius('white'):.2f} {radius('central'):.2f} {radius('pial'):.2f}")
+    n = res["n_vertices"]
+    check("one vertex set, one value per vertex",
+          all(len(res[k][0]) == n for k in ("central", "pial", "white", "sphere")) and
+          all(res[k].shape == (n,) for k in ("thickness", "pbt", "area")))
+    check("a thickness near 3 mm, genus 0, nothing glued, a spherical map",
+          2.7 < res["pbt"].mean() < 3.1 and res["euler"] == 2 and
+          res["glued_sulci"]["glued_vertices"] == 0 and not res["sphere_failed"] and
+          abs(res["sphere_map"]["degree"] - 1.0) < 1e-3)
+    check("the measures are those of the functions",
+          res["glued_sulci"] == cat_surf.glued_sulci(*res["central"]) and
+          res["thickness_shape"] == cat_surf.thickness_shape(
+              res["thickness"].astype(np.float32)))
+    check("what was not asked for is None",
+          res["sphere_reg"] is None and res["gmt"] is None and
+          res["barrier_reference_shared"] is None and res["barrier_reference"] > 2.0)
+
+
+def test_surf_estimate_options():
+    section("surf_estimate: options, initial surface and stopping")
+    label, affine = _shell(6.0, 9.0, 64)
+    vol = (label, affine)
+    fast = dict(pial_white=False, sphere=False, volumes=True)
+    own = cat_surf.surf_estimate(vol, **fast)
+    ref = cat_surf.surf_estimate_barrier_reference(vol)
+    check("the reference of the label map is the one the chain reports",
+          abs(own["barrier_reference"] - ref) < 1e-6)
+    both = cat_surf.surf_estimate(vol, contra=vol, **fast)
+    given = cat_surf.surf_estimate(vol, barrier_ref_contra=ref, **fast)
+    check("two equal hemispheres share their reference and nothing changes",
+          both["barrier_reference_shared"] == given["barrier_reference_shared"] and
+          abs(both["barrier_reference_shared"] - ref) < 1e-12 and
+          np.array_equal(own["gmt"], both["gmt"]) and
+          np.array_equal(own["central"][0], both["central"][0]))
+    check("volumes on the grid of the label map",
+          own["gmt"].shape == own["ppm"].shape == label.shape and
+          own["ppm"].min() >= 0.0 and own["ppm"].max() <= 1.0)
+    check("no pial or white surface and no sphere",
+          own["pial"] is None and own["white"] is None and own["sphere"] is None and
+          own["sphere_map"] is None and not own["sphere_failed"])
+
+    first = cat_surf.surf_estimate(vol, initial=own["central"], **fast)
+    check("an initial surface keeps its mesh",
+          np.array_equal(first["central"][1], own["central"][1]) and
+          np.abs(first["central"][0] - own["central"][0]).max() < 0.3)
+
+    seen = []
+
+    def stop(name, seconds):
+        seen.append(name)
+        if name == "deformation" and seconds is None:
+            raise KeyboardInterrupt("enough")
+    check("an exception of the step callback stops the chain and is passed on",
+          _raises(lambda: cat_surf.surf_estimate(vol, step=stop, **fast),
+                  KeyboardInterrupt) and seen[-1] == "deformation")
+
+    for name, keywords in (
+            ("a negative median_filter", dict(median_filter=-1)),
+            ("a pre_fwhm that is not finite", dict(pre_fwhm=np.nan)),
+            ("contra and barrier_ref_contra", dict(contra=vol, barrier_ref_contra=ref)),
+            ("a template without its sphere", dict(template=(own["central"], None))),
+            ("a template without the sphere of the subject",
+             dict(template=(own["central"], own["central"]), sphere=False)),
+            ("an initial surface that is none", dict(initial=own["central"][0]))):
+        check(f"{name} raises ValueError",
+              _raises(lambda: cat_surf.surf_estimate(vol, **keywords), ValueError))
+
+
+def test_surf_estimate_defaults():
+    section("surf_estimate: defaults and options cannot drift")
+    import inspect
+
+    d = cat_surf.surf_estimate_defaults()
+    check("surf_estimate_defaults() holds the values of "
+          "CAT_SurfEstimateOptionsInit()",
+          d == dict(vessel=True, median_filter=1, pre_fwhm=2.0,
+                    correct_thickness=-0.05, pial_white=True,
+                    correct_folding=True, sphere=True), str(d))
+    params = inspect.signature(cat_surf.surf_estimate).parameters
+    check("every default is a keyword of surf_estimate that is None",
+          all(k in params and params[k].default is None for k in d))
+    params = inspect.signature(cli.surf_estimate).parameters
+    fixed = [k for k, p in params.items() if k != "label_file" and
+             p.default not in (None, False)]
+    check("cli.surf_estimate: no default of its own", not fixed, str(fixed))
+    source = _binary_options("CAT_SurfEstimate")
+    if source is None:
+        print("  skip Progs/CAT_SurfEstimate.c is not here: its options are "
+              "not compared")
+        return
+    names = {"annot": "annots", "template": "template_files"}
+    want = set()
+    for name, kind in source[0].items():
+        key = names.get(name, name.replace("-", "_"))
+        if name.startswith("no-"):
+            key = key[3:]
+        want.add(key + ("_file" if kind == "STRING" and name not in names else ""))
+    have = set(params) - {"label_file", "step"}
+    check("cli.surf_estimate has the options of CAT_SurfEstimate",
+          want == have, f"binary only {sorted(want - have)}, "
+          f"mirror only {sorted(have - want)}")
+
+
+def test_cli_surf_estimate():
+    section("cli.surf_estimate: the files CAT_SurfEstimate writes")
+    label, affine = _shell(18.0, 21.0, 104)
+    with tempfile.TemporaryDirectory() as tmp:
+        def path(name):
+            return os.path.join(tmp, name)
+
+        def outputs(prefix, keys, ext=""):
+            return {k + "_file": path(prefix + k + ext) for k in keys}
+
+        lab = path("lh.seg.nii")
+        _write_nifti(lab, label, affine)
+        meshes, values = ("central", "pial", "white", "sphere"), ("thickness", "pbt", "area")
+        info = cli.surf_estimate(lab, **outputs("a.", meshes, ".gii"), **outputs("a.", values),
+                                 gmt_file=path("gmt.nii"), report_file=path("a.json"))
+        res = cat_surf.surf_estimate((label, affine), volumes=True)
+        check("surfaces, values and volume are those of the array API",
+              all(np.array_equal(a, b) for k in meshes for a, b in
+                  zip(cat_surf.read_surface(path(f"a.{k}.gii")), res[k])) and
+              all(np.array_equal(cat_surf.read_values(path("a." + k)),
+                                 res[k].astype(np.float32)) for k in values) and
+              np.array_equal(_read_nifti(path("gmt.nii"))["data"], res["gmt"]))
+        check("the dict holds the measures and no array",
+              info["euler"] == 2 and info["removed"] == [] and
+              info["glued_sulci"] == res["glued_sulci"] and "central" not in info and
+              "gmt" not in info)
+        import json
+        with open(path("a.json")) as f:
+            report = json.load(f)
+        check("the report is that of -report",
+              report["n_vertices"] == res["n_vertices"] and report["label"] == lab and
+              report["glued_sulci"]["vertices"] == 0 and
+              report["sphere"]["made"] is True and report["sphere"]["registered"] is False,
+              str(report))
+
+        # the registration, to the surface itself, with an atlas of two labels
+        z = res["central"][0][:, 2]
+        table = [("low", 10, 20, 30), ("high", 40, 50, 60)]
+        code = [r + 256 * g + 65536 * b for _, r, g, b in table]
+        _write_annot(path("tpl.annot"), np.where(z > 0.0, code[1], code[0]), table)
+        cli.surf_estimate(lab, annots=[(path("tpl.annot"), path("b.annot"))],
+                          sphere_reg_file=path("b.reg.gii"),
+                          template_files=(path("a.central.gii"), path("a.sphere.gii")))
+        pair = (res["central"], res["sphere"])
+        reg = cat_surf.spherical_demon(*pair, *pair, unfold=True)
+        check("the registered sphere is that of spherical_demon",
+              np.array_equal(cat_surf.read_surface(path("b.reg.gii"))[0], reg[0]))
+        cli.surf_resample_annot(path("a.central.gii"), path("a.sphere.gii"),
+                                path("b.reg.gii"), path("tpl.annot"), path("c.annot"))
+        with open(path("b.annot"), "rb") as b, open(path("c.annot"), "rb") as c:
+            check("the atlas is that of surf_resample_annot", b.read() == c.read())
+
+        # a step that fails late: the results before it are kept
+        points, faces = cat_surf.read_surface(path("a.sphere.gii"))
+        points = points.copy()
+        points[100] = np.nan
+        cat_surf.write_surface(path("bad.sphere.gii"), points, faces)
+        for name in ("d.reg.gii", "d.annot"):
+            with open(path(name), "w") as f:
+                f.write("of an earlier run")
+        error = None
+        try:
+            cli.surf_estimate(lab, central_file=path("d.central.gii"), pial_white=False,
+                              sphere_file=path("d.sphere.gii"),
+                              sphere_reg_file=path("d.reg.gii"),
+                              annots=[(path("tpl.annot"), path("d.annot"))],
+                              template_files=(path("a.central.gii"), path("bad.sphere.gii")),
+                              report_file=path("d.json"))
+        except cat_surf.SurfEstimateError as e:
+            error = e
+        check("a failing registration raises SurfEstimateError with the step "
+              "and the results before it",
+              error is not None and error.step == "spherical registration" and
+              error.result["central"] is not None and error.result["sphere"] is not None and
+              error.result["sphere_reg"] is None, str(error))
+        with open(path("d.json")) as f:
+            report = json.load(f)
+        check("... whose files are written, and those of an earlier run removed",
+              os.path.exists(path("d.central.gii")) and os.path.exists(path("d.sphere.gii")) and
+              not os.path.exists(path("d.reg.gii")) and not os.path.exists(path("d.annot")) and
+              report["sphere"]["made"] is True and report["sphere"]["registered"] is False)
+
+        # a mesh too coarse to be inflated: no sphere, everything else
+        small, small_affine = _shell(6.0, 9.0, 64)
+        _write_nifti(path("small.nii"), small, small_affine)
+        info = cli.surf_estimate(path("small.nii"), central_file=path("a.central.gii"),
+                                 pial_white=False, sphere_file=path("a.sphere.gii"))
+        check("without a spherical map the other files are written, and the "
+              "sphere of the earlier run is removed",
+              info["sphere_failed"] and info["sphere_map"]["degree"] < 0.5 and
+              info["removed"] == [path("a.sphere.gii")] and
+              not os.path.exists(path("a.sphere.gii")) and
+              len(cat_surf.read_surface(path("a.central.gii"))[0]) == info["n_vertices"])
+
+        for name, call, errors in (
+                ("no output", lambda: cli.surf_estimate(lab), (ValueError,)),
+                ("an atlas without a template",
+                 lambda: cli.surf_estimate(lab, annots=[("a", path("x"))]), (ValueError,)),
+                ("a pial surface with pial_white=False",
+                 lambda: cli.surf_estimate(lab, pial_file=path("x"), pial_white=False),
+                 (ValueError,)),
+                ("a missing label map",
+                 lambda: cli.surf_estimate(path("none.nii"), central_file=path("x")),
+                 (OSError,)),
+                ("an output in a missing folder",
+                 lambda: cli.surf_estimate(lab, central_file=path("none/x")), (OSError,)),
+                ("an atlas of another template",
+                 lambda: cli.surf_estimate(lab, annots=[(path("tpl.annot"), path("x"))],
+                                           template_files=(path("a.central.gii"),) * 2),
+                 (ValueError,))):
+            check(f"{name} raises {errors[0].__name__} and writes nothing",
+                  _raises(call, *errors) and not os.path.exists(path("x")))
+
+
 def main():
     print(f"cat_surf {cat_surf.__version__} — binding smoke test")
     for test in (test_api_surface, test_sheetness, test_oriented_filters,
@@ -3046,7 +3333,9 @@ def main():
                  test_las_partition_defaults, test_vol_las, test_vol_las_simple,
                  test_atlas_to_image, test_vol_partition,
                  test_vol_partition_resample, test_cli_vol_las,
-                 test_cli_vol_partition):
+                 test_cli_vol_partition, test_surface_qa,
+                 test_surf_estimate_defaults, test_surf_estimate,
+                 test_surf_estimate_options, test_cli_surf_estimate):
         try:
             test()
         except Exception:  # pragma: no cover

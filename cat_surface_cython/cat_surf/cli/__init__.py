@@ -27,6 +27,7 @@ The binary ``CAT_<X>`` maps to ``cat_surf.cli.<x>`` where ``<x>`` is
     CAT_SurfCurvature                 -> surf_curvature
     CAT_SurfDeform                    -> surf_deform
     CAT_SurfDistance                  -> surf_distance
+    CAT_SurfEstimate                  -> surf_estimate
     CAT_SurfInfo                      -> surf_info
     CAT_SurfReduce                    -> surf_reduce
     CAT_SurfFixSelfIntersect          -> surf_fix_self_intersect
@@ -56,6 +57,7 @@ The binary ``CAT_<X>`` maps to ``cat_surf.cli.<x>`` where ``<x>`` is
 from __future__ import annotations
 
 import os
+import tempfile
 import warnings
 import numpy as np
 
@@ -114,6 +116,12 @@ from cat_surf import (
     sulcus_depth as _sulcus_depth,
     surf_ratio as _surf_ratio,
     surf_fractal_dimension as _surf_fractal_dimension,
+    surf_estimate as _surf_estimate,
+    SurfEstimateError,
+)
+from cat_surf._chain import (
+    _annotation_length,
+    _check_output,
 )
 from cat_surf._vol import (
     _nifti_read_float,
@@ -246,6 +254,185 @@ def surf_info(surface_file, check_intersections=True, verbose=False):
     else:
         info["gifti_darrays"] = None
 
+    return info
+
+
+# ---------------------------------------------------------------------------
+# Surface chain of one hemisphere
+# ---------------------------------------------------------------------------
+
+def surf_estimate(label_file, central_file=None, pial_file=None,
+                  white_file=None, thickness_file=None, pbt_file=None,
+                  area_file=None, sphere_file=None, sphere_reg_file=None,
+                  annots=None, gmt_file=None, ppm_file=None, report_file=None,
+                  contra_file=None, initial_surf_file=None,
+                  template_files=None, pre_fwhm=None, median_filter=None,
+                  amap=False, vessel=None, pial_white=None,
+                  correct_folding=None, step=None, verbose=False):
+    """Mirror of ``CAT_SurfEstimate``.
+
+    Cortical surfaces and thickness of one hemisphere in one call, with the
+    settings and in the order of T1Prep: projection-based thickness, marching
+    cubes and reduction, deformation, pial and white surfaces, folding
+    correction, and with a sphere, registration or atlas asked for, the
+    spherical map and its registration.
+
+    Parameters
+    ----------
+    label_file : str
+        Label map of one hemisphere (CSF 1, GM 2, WM 3), such as ``lh_file``
+        of :func:`vol_partition` with ``vox=0.5``.
+    central_file, pial_file, white_file : str, optional
+        ``-central``, ``-pial``, ``-white``: the surfaces.
+    thickness_file, pbt_file, area_file : str, optional
+        ``-thickness`` (corrected for folding), ``-pbt`` (before that
+        correction) and ``-area``: one value per vertex.
+    sphere_file, sphere_reg_file : str, optional
+        ``-sphere`` and ``-sphere-reg`` (needs ``template_files``).
+    annots : sequence of (str, str), optional
+        ``-annot``, once per pair (atlas on the template, output): atlases
+        resampled onto the central surface (needs ``template_files``).
+    gmt_file, ppm_file : str, optional
+        ``-gmt`` and ``-ppm``: thickness volume and percentage position map of
+        PBT.
+    report_file : str, optional
+        ``-report``: JSON file with the quality measures.
+    contra_file : str, optional
+        ``-contra``: label map of the other hemisphere, to gate both by the
+        mean of their reference thickness.
+    initial_surf_file : str, optional
+        ``-initial-surf``: surface to start from instead of marching cubes.
+    template_files : (str, str), optional
+        ``-template``: central surface and sphere of the registration
+        template.
+    pre_fwhm, median_filter : optional
+        ``-pre-fwhm`` and ``-median-filter``; None for the library defaults
+        (:func:`cat_surf.surf_estimate_defaults`).
+    amap : bool
+        ``-amap``: the label map was refined by AMAP.
+    vessel, pial_white, correct_folding : bool, optional
+        False for ``-no-vessel``, ``-no-pial-white``, ``-no-correct-folding``.
+    step : callable, optional
+        Called at the begin and the end of every step
+        (:func:`cat_surf.surf_estimate`).
+    verbose : bool
+        ``-verbose``.
+
+    Returns
+    -------
+    dict
+        The entries of :func:`cat_surf.surf_estimate` that are no surface,
+        values or volume, and ``removed``: files of an earlier run that this
+        one could not make and removed.  ``sphere_failed`` is the binary's
+        exit status 2: no sphere, registration or atlas was written.
+
+    Raises
+    ------
+    cat_surf.SurfEstimateError
+        If a step fails.  As with the binary, what was complete before it is
+        written, and the files of the missing outputs are removed.
+    """
+    annots = [(a, b) for a, b in (annots or ())]
+    surfaces = {"central": central_file, "pial": pial_file,
+                "white": white_file, "sphere": sphere_file,
+                "sphere_reg": sphere_reg_file}
+    values = {"thickness": thickness_file, "pbt": pbt_file, "area": area_file}
+    volumes = {"gmt": gmt_file, "ppm": ppm_file}
+    outputs = [*surfaces.values(), *values.values(), *volumes.values(),
+               report_file, *(b for _, b in annots)]
+    if all(path is None for path in outputs):
+        raise ValueError("No output requested.")
+    if (pial_white is not None and not pial_white and
+            (pial_file is not None or white_file is not None)):
+        raise ValueError("pial_file and white_file exclude pial_white=False.")
+    registration = sphere_reg_file is not None or bool(annots)
+    if registration and template_files is None:
+        raise ValueError("sphere_reg_file and annots need template_files.")
+    if template_files is not None and not registration:
+        raise ValueError("template_files is only used by sphere_reg_file and "
+                         "annots.")
+
+    # every output and input before minutes of work and not after them
+    for path in (*surfaces.values(), *values.values(), report_file,
+                 *(b for _, b in annots)):
+        if path is not None:
+            _check_output(path)
+    _check_outputs(*volumes.values())
+    label_file = os.fspath(label_file)
+    for path in (label_file, contra_file, initial_surf_file,
+                 *(template_files or ())):
+        if path is not None and not os.path.isfile(path):
+            raise FileNotFoundError(f"no such file: {path}")
+    initial = (None if initial_surf_file is None
+               else read_surface(os.fspath(initial_surf_file)))
+    template = None
+    if template_files is not None:
+        tpl_central, tpl_sphere = map(os.fspath, template_files)
+        template = (read_surface(tpl_central), read_surface(tpl_sphere))
+    for atlas, _ in annots:
+        n = _annotation_length(atlas)
+        if n != len(template[1][0]):
+            raise ValueError(f"{atlas} has {n} labels, but the template has "
+                             f"{len(template[1][0])} vertices")
+
+    failure = None
+    try:
+        res = _surf_estimate(
+            label_file,
+            contra=None if contra_file is None else os.fspath(contra_file),
+            initial=initial, template=template, vessel=vessel,
+            median_filter=median_filter, pre_fwhm=pre_fwhm,
+            correct_thickness=0.0 if amap else None, pial_white=pial_white,
+            correct_folding=correct_folding,
+            sphere=sphere_file is not None or registration,
+            volumes=any(path is not None for path in volumes.values()),
+            step=step, verbose=verbose,
+            _report=None if report_file is None else (report_file, label_file))
+    except SurfEstimateError as exc:
+        if exc.result["central"] is None:
+            raise
+        failure, res = exc, exc.result
+
+    removed = []
+
+    def wanted(path, made):
+        """Whether to write an output.  Without it the file of an earlier run
+        is removed: it would not belong to the surface that is written."""
+        if path is not None and made is None and os.path.exists(path):
+            os.remove(path)
+            removed.append(os.fspath(path))
+        return path is not None and made is not None
+
+    for key, path in surfaces.items():
+        if wanted(path, res[key]):
+            write_surface(os.fspath(path), *res[key])
+    for key, path in values.items():
+        if wanted(path, res[key]):
+            write_values(os.fspath(path), res[key])
+    hdr = None
+    for key, path in volumes.items():
+        if wanted(path, res[key]):
+            if hdr is None:
+                hdr = _nifti_read_float(label_file)[1]
+                hdr.derived()
+            hdr.write(path, res[key])
+    todo = [(a, b) for a, b in annots if wanted(b, res["sphere_reg"])]
+    if todo:
+        with tempfile.TemporaryDirectory() as tmp:
+            # the atlases are resampled from files
+            sphere_reg = sphere_reg_file
+            if sphere_reg is None:
+                sphere_reg = os.path.join(tmp, "sphere.reg.gii")
+                write_surface(sphere_reg, *res["sphere_reg"])
+            for atlas, path in todo:
+                _resample_annot(tpl_central, tpl_sphere, os.fspath(sphere_reg),
+                                os.fspath(atlas), os.fspath(path))
+
+    if failure is not None:
+        raise failure
+    arrays = (*surfaces, *values, *volumes)
+    info = {key: value for key, value in res.items() if key not in arrays}
+    info["removed"] = removed
     return info
 
 
@@ -1781,6 +1968,7 @@ __all__ = [
     "surf_correct_thickness_folding",
     "surf_deform",
     "surf_distance",
+    "surf_estimate",
     "surf_fractal_dimension",
     "surf_info",
     "surf_ratio",

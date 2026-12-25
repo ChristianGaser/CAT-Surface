@@ -119,6 +119,10 @@ smoothed = cat_surf.smooth_heatkernel(vertices, faces, area, fwhm=20.0)
 | `surf_to_pial_white` | Estimate pial + white surfaces from a central surface; the pial surface is placed by profile search (`pial_profile`), `remove_intersect` repairs both | `CAT_Surf2PialWhite` |
 | `central_to_pial` | Generate a pial surface from central + thickness | — |
 | `spherical_demon` | Spherical Demons spherical registration | `CAT_SurfSphericalDemon` |
+| `surf_estimate` | All of the above in one call, as T1Prep runs them: from the label map of one hemisphere to central, pial and white surface, thickness, area, sphere, registered sphere and quality measures (`surf_estimate_defaults()` reports the C defaults). A step that fails raises `SurfEstimateError`, which holds the results before it | `CAT_SurfEstimate` |
+| `surf_estimate_barrier_reference` | Reference thickness of the sulcal barrier of a hemisphere, to gate both sides alike | `CAT_SurfEstimate -contra` |
+| `glued_sulci` | Share of the surface that lies on another part of itself: sulci whose banks were not separated | `CAT_SurfEstimate -report` |
+| `thickness_shape` | Upper tail of a thickness map: skewness and share of implausibly thick vertices | `CAT_SurfEstimate -report` |
 
 ### Volume operations
 
@@ -426,6 +430,12 @@ cli.surf2pial_white("central.gii", "thickness.txt", "labels.nii",
 # CAT_SurfDistance -mean surf1.gii surf2.gii out.txt
 cli.surf_distance("surf1.gii", "surf2.gii", "out.txt", mode="mean")
 
+# CAT_SurfEstimate -contra rh.seg.nii -central lh.central.gii \
+#     -thickness lh.thickness -report lh.json lh.seg.nii
+cli.surf_estimate("lh.seg.nii", contra_file="rh.seg.nii",
+                  central_file="lh.central.gii",
+                  thickness_file="lh.thickness", report_file="lh.json")
+
 # CAT_VolSanlm in.nii out.nii -strength 1.0
 cli.vol_sanlm("in.nii", "out.nii", strength=1.0)
 
@@ -451,6 +461,7 @@ The full mapping:
 | `CAT_SurfCorrectThicknessFolding` | `surf_correct_thickness_folding` |
 | `CAT_SurfDeform` | `surf_deform` |
 | `CAT_SurfDistance` | `surf_distance` |
+| `CAT_SurfEstimate` | `surf_estimate` (outputs behind `central_file`, `pial_file`, `thickness_file`, `report_file`, ... as the binary's `-central`, `-pial`, `-thickness`, `-report`) |
 | `CAT_SurfInfo` | `surf_info` |
 | `CAT_SurfReduce` | `surf_reduce` |
 | `CAT_SurfFixSelfIntersect` | `surf_fix_self_intersect` |
