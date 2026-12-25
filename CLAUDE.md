@@ -2938,9 +2938,10 @@ position (`CAT_SegmentIOReadInverseDeformation()`), whether two files share a gr
 output name before any work (`CAT_SegmentIOCheckOutput()`), the `-vox` header and the
 deformation file. `CAT_VolShoot` still has a series reader of its own.
 
-One run of IXI199 (1 mm) takes 40 s on the MacBook Air M5 with the default threads and a
-load of about 3 from other jobs: unified segmentation 37 s, LAS 0.9 s, AMAP 1.8 s, partition
-and resampling 0.6 s. Under a higher load three images took 54-79 s, AMAP 7 s at 0.75 mm.
+One segmentation takes 140-280 s with 4-5 threads on the MacBook Air M5 while other jobs run, and
+up to 6.2 GB, whatever the image: every stage runs on the 0.5 mm working grid (no timing on an idle
+machine yet). With `-grid 0` and the old settings IXI199 (1 mm) took 40 s: unified segmentation
+37 s, LAS 0.9 s, AMAP 1.8 s, partition and resampling 0.6 s.
 
 ### The unified segmentation of T1Prep, on its working grid (`-grid`)
 
@@ -2953,7 +2954,7 @@ and resampling 0.6 s. Under a higher load three images took 54-79 s, AMAP 7 s at
 3. the filtered image on a grid in template space (`grid`, 0.5 mm; `Include/CAT_SegmentGrid.h`)
    by quadratic B-spline, voxels whose nearest original voxel is 0 staying 0;
 4. every stage on that grid, with the affine fixed to the identity and T1Prep's settings:
-   `samp` 2, `biasfwhm` 30, no filter and no noise of the library, `cleanup` 3, `pve_mrf` -1,
+   `samp` 2, `biasfwhm` 45, no filter and no noise of the library, `cleanup` 3, `pve_mrf` -1,
    `regstr` 1;
 5. everything back: label map, fractions, LAS image and `iy` trilinearly, the corrected image
    as filtered image times bias field, the hemisphere maps from the working grid straight onto
@@ -2967,7 +2968,7 @@ to RAS order first, so the result does not depend on the storage order (asserted
 **Why: the settings and the grid were the whole difference to T1Prep.** With the library
 defaults on the grid of the image the thickness differed from T1Prep's by up to 0.3 mm on
 the same surface chain (`CAT_SurfEstimate` on T1Prep's own maps: MAE 0.003 mm). Where it came
-from (GM / WM of the label map in ml, RMSE against T1Prep's in tissue):
+from (GM / WM of the label map in ml, RMSE against T1Prep's in tissue; T1Prep had `biasfwhm` 30 then):
 
 | ADNI_014_S_0328 | GM / WM | RMSE |
 | --- | --- | --- |
@@ -2990,7 +2991,57 @@ from (GM / WM of the label map in ml, RMSE against T1Prep's in tissue):
   CSF (26 ml on IXI199, 0.05 ml of it with a label above 1.5), which no surface sees; hence the
   CSF volume here is higher.
 
-@@TABLE@@
+Thickness on 13 scans (both hemispheres, sampled at T1Prep's central surface, mm; ADHD200 and the
+infant BUSS02 left out; everything here with `biasfwhm` 30):
+
+| | bias | MAE | r | regional r / MAE |
+| --- | --- | --- | --- | --- |
+| before - T1Prep | +0.156 | 0.257 | 0.845 | 0.913 / 0.192 |
+| **now - T1Prep** | -0.002 | 0.107 | 0.955 | 0.970 / 0.067 |
+| ... without sbg52 | +0.029 | 0.083 | 0.969 | 0.987 / 0.041 |
+| before - CAT26 | -0.110 | 0.304 | 0.754 | 0.801 / 0.214 |
+| now - CAT26 | -0.270 | 0.358 | 0.743 | 0.813 / 0.309 |
+| T1Prep - CAT26 | -0.268 | 0.347 | 0.746 | 0.822 / 0.301 |
+| before - FreeSurfer 8 (8 scans) | -0.100 | 0.461 | 0.548 | 0.828 / 0.203 |
+| now - FreeSurfer 8 | -0.211 | 0.452 | 0.564 | 0.826 / 0.236 |
+
+**Closer to T1Prep is not closer to the references**: the cortex got 0.11-0.16 mm thinner, as
+T1Prep's is, and the MAE against CAT26 rose.
+
+**sbg52 failed at `biasfwhm` 30** (MAE 0.397 against T1Prep, GM 551 ml against 615) although the two
+fits are the same to 0.003 in log-likelihood. `pve_setup()` drops the whole EM refinement of the
+pure intensities once one of them has moved by more than half the smallest tissue distance; CSF
+moves from 54 to 39 there, just over that limit in one program and just under it in the other. The
+limit is meant to keep a tissue from drifting into its neighbour, but it also counts a move away
+from it, as this one is. At 45 mm both accept the refinement (GM 621 and 632 ml). Open.
+
+### Why `biasfwhm` is 45
+
+T1Prep had 30, for 7 T images; both use 45 since December 2026, the library default stays 60. Label
+RMSE in the brain against the known truth of simulated scans (t1sim, SNR 25, working grid 0.75 mm):
+
+| anatomy, bias field | 20 | 30 | 45 | 60 |
+| --- | --- | --- | --- | --- |
+| HR075, none | 0.199 | 0.195 | 0.192 | **0.192** |
+| HR075, 45% very local (strength 4) | 0.201 | **0.196** | 0.197 | 0.205 |
+| HR075, 90% very local | 0.204 | **0.200** | 0.212 | 0.249 |
+| ADNI_014, 30% smooth (strength 2) | | 0.150 | 0.136 | **0.131** |
+| ADNI_014, 30% measured (A) | | 0.156 | 0.138 | **0.124** |
+| ADNI_014, 45% very local | | 0.149 | **0.133** | 0.144 |
+| IXI199, 30% smooth | | 0.154 | **0.136** | 0.137 |
+| IXI199, 30% measured (A) | | 0.156 | **0.141** | 0.141 |
+| IXI199, 45% very local | | 0.155 | **0.144** | 0.152 |
+
+- 20 mm is worse than 30 in every case tried. 45 is best or within 0.014 of the best everywhere.
+- **On real scans the choice hardly matters.** MAE of the thickness at 30 / 45 / 60: 0.334 / 0.312 /
+  0.311 against CAT26 (6 scans), 0.442 / 0.434 / 0.436 against FreeSurfer 8 (5 scans), and most of
+  the gain is one atrophic brain (ADNI_014: 0.412 / 0.312 / 0.310, WM 571 / 533 / 533 ml, CAT26 487).
+- **The 7 T scan does not confirm it.** Against CAT26 the MAE falls (0.401 -> 0.377) but the regional
+  r does too (0.803 -> 0.754, 60 mm 0.756), beyond the 0.03 set as the limit beforehand; without
+  the entorhinal cortex it rises (0.860 -> 0.887). That scan looks like an MP2RAGE uniform image,
+  whose receive field is divided out already, so a 7 T MPRAGE is still to be tested.
+- The truth of ADNI_014 and IXI199 was made with T1Prep's segmentation at 30 mm, and its tissues
+  have one intensity each: the test cannot show what a field does to real regional contrast.
 
 **T1Prep's hemisphere maps are stretched, this tool's are not.** T1Prep samples them with
 `align_corners` (the corner *centres* of the two lattices coincide) and writes a header for

@@ -58,7 +58,7 @@ void CAT_SegmentOptionsInit(CAT_SegmentOpts *opt)
        which it differs from the defaults of the unified segmentation, and
        those it names so that they cannot move */
     opt->uniseg.samp = 2.0;
-    opt->uniseg.biasfwhm = 30.0;
+    opt->uniseg.biasfwhm = 45.0;
     opt->uniseg.sanlm = 0;
     opt->uniseg.ornlm = 0;
     opt->uniseg.est_noise = 0.0;
