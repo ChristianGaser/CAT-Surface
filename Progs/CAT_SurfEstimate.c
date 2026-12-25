@@ -41,7 +41,9 @@ static char *sphere_file = NULL;
 static char *sphere_reg_file = NULL;
 static char *gmt_file = NULL;
 static char *ppm_file = NULL;
+static char *report_file = NULL;
 static char *contra_file = NULL;
+static char *initial_file = NULL;
 static char *template_files[2] = {NULL, NULL};
 static char *annot_in[MAX_ANNOT];
 static char *annot_out[MAX_ANNOT];
@@ -108,12 +110,19 @@ static ArgvInfo argTable[] = {
      "Thickness volume of PBT."},
     {"-ppm", ARGV_STRING, (char *)1, (char *)&ppm_file,
      "Percentage position map of PBT, the volume the surfaces are made from."},
+    {"-report", ARGV_STRING, (char *)1, (char *)&report_file,
+     "JSON file with vertices, area, Euler characteristic, glued sulci, shape "
+     "of the thickness distribution and the check of the spherical map."},
 
     {NULL, ARGV_HELP, NULL, NULL, "Inputs:"},
     {"-contra", ARGV_STRING, (char *)1, (char *)&contra_file,
      "Label map of the other hemisphere: both are gated by the mean of their "
      "reference thickness in the sulcal barrier of PBT, as T1Prep does. "
      "Without it this hemisphere is gated by its own."},
+    {"-initial-surf", ARGV_STRING, (char *)1, (char *)&initial_file,
+     "Surface to start from instead of marching cubes, such as the central "
+     "surface of another time point: same space as the label map, taken "
+     "without a reduction."},
     {"-template", ARGV_STRING, (char *)2, (char *)template_files,
      "Central surface and sphere of the registration template (T1Prep: "
      "templates_surfaces_32k/lh.central.freesurfer.gii and "
@@ -141,29 +150,29 @@ static const char synopsis[] = "[options] <hemisphere_label.nii>";
 
 static const char description[] = "\
 Cortical surfaces and thickness of one hemisphere in one call, with the\n\
-settings and in the order of T1Prep (thickness method 3, the default):\n\
+settings and in the order of T1Prep, which runs the same code:\n\
 \n\
   1. projection-based thickness with the sulcal barrier (CAT_VolThicknessPbt),\n\
      after the blood-vessel correction of the label map;\n\
   2. marching cubes on its percentage position map with topology correction\n\
      (CAT_VolMarchingCubes), reduced to a quarter of the triangles\n\
-     (CAT_SurfReduce);\n\
+     (CAT_SurfReduce) -- or the surface given by -initial-surf;\n\
   3. deformation of the central surface (CAT_SurfDeform) and repair of its\n\
      self-intersections (CAT_SurfFixSelfIntersect);\n\
   4. the thickness sampled along the normal (CAT_Vol2Surf -weighted-avg);\n\
   5. pial and white surfaces (CAT_Surf2PialWhite); their average becomes the\n\
      central surface (CAT_SurfAverage), repaired again;\n\
   6. folding correction of the thickness (CAT_SurfCorrectThicknessFolding);\n\
-  7. vertex area (CAT_SurfArea);\n\
+  7. vertex area (CAT_SurfArea) and the quality measures of -report: how much\n\
+     of the central surface touches itself (glued sulci) and how far the\n\
+     thickness distribution reaches up;\n\
   8. when a sphere, a registration or an atlas is asked for: the spherical map\n\
      with metric relaxation and fold removal (CAT_Surf2Sphere -relax), its\n\
      registration to the template (CAT_SurfSphericalDemon -unfold) and the\n\
      atlases resampled through it (CAT_SurfResample -label).\n\
 \n\
 The input is the label map of one hemisphere (CSF 1, GM 2, WM 3, partial\n\
-volumes in between) as CAT_VolSegment -lh / -rh or T1Prep write it.  T1Prep\n\
-also suppresses tubular vessel residue in Python before PBT; that step is\n\
-not part of this tool.\n\
+volumes in between) as CAT_VolSegment -lh / -rh or T1Prep write it.\n\
 \n\
     %s -contra rh.seg.nii -central lh.central.gii \\\n\
         -pial lh.pial.gii -white lh.white.gii -thickness lh.thickness \\\n\
@@ -175,8 +184,10 @@ not part of this tool.\n\
 If the inflation gives no spherical map (seen on brains with large lesions\n\
 or failed segmentations), every other output is written, the sphere, the\n\
 registration and the atlases are not -- files of those names from an\n\
-earlier run are removed -- and the exit status is 2.  Every step has all of\n\
-its options in the tool named above.\n";
+earlier run are removed -- and the exit status is 2.  If a later step fails\n\
+once there is a central surface, what is complete is written, files of the\n\
+missing outputs are removed, and the exit status is 1.  Every step has all\n\
+of its options in the tool named above.\n";
 
 static const CAT_Usage usage = {synopsis, description, argTable};
 
@@ -199,9 +210,28 @@ read_mesh(const char *file)
     return obj;
 }
 
+/* An output of an earlier run that this one could not make: it would not
+   belong to the surface that was written. */
+static void
+remove_stale(const char *file)
+{
+    if (file && access(file, F_OK) == 0)
+    {
+        fprintf(stderr, "%s: removing %s of an earlier run\n", prog, file);
+        remove(file);
+    }
+}
+
+/* The writers do nothing without a file name.  Without the output, which a
+   failed chain leaves out, they remove the file of an earlier run. */
 static int
 write_mesh(const char *file, object_struct *obj)
 {
+    if (!file || !obj)
+    {
+        remove_stale(file);
+        return 0;
+    }
     if (output_graphics_any_format((char *)file, ASCII_FORMAT, 1, &obj,
                                    NULL) != OK)
     {
@@ -214,6 +244,11 @@ write_mesh(const char *file, object_struct *obj)
 static int
 write_values(const char *file, int n, double *values)
 {
+    if (!file || !values)
+    {
+        remove_stale(file);
+        return 0;
+    }
     if (output_values_any_format((char *)file, n, values, TYPE_DOUBLE) != OK)
     {
         fprintf(stderr, "%s: cannot write %s\n", prog, file);
@@ -225,10 +260,16 @@ write_values(const char *file, int n, double *values)
 static int
 write_volume(const char *file, float *vol, nifti_image *nii)
 {
-    nifti_image *hdr = nifti_copy_nim_info(nii);
+    nifti_image *hdr;
     int dims[3], ok;
     double vx[3];
 
+    if (!file || !vol)
+    {
+        remove_stale(file);
+        return 0;
+    }
+    hdr = nifti_copy_nim_info(nii);
     if (!hdr)
         return 1;
     CAT_SegmentIODerivedHeader(hdr);
@@ -267,22 +308,11 @@ write_annot(const char *file, int n, int *labels, int n_table, ATABLE *atable)
     return 0;
 }
 
-/* T1Prep removes them: they would not belong to this surface */
-static void
-remove_stale(const char *file)
-{
-    if (file && access(file, F_OK) == 0)
-    {
-        fprintf(stderr, "%s: removing %s of an earlier run\n", prog, file);
-        remove(file);
-    }
-}
-
 int main(int argc, char *argv[])
 {
     CAT_SurfEstimateResult res;
     nifti_image *nii = NULL;
-    object_struct *tpl_central = NULL, *tpl_sphere = NULL;
+    object_struct *tpl_central = NULL, *tpl_sphere = NULL, *initial = NULL;
     int *labels_in[MAX_ANNOT], n_labels_in[MAX_ANNOT], n_table[MAX_ANNOT];
     ATABLE *atable[MAX_ANNOT];
     float *label = NULL;
@@ -294,11 +324,11 @@ int main(int argc, char *argv[])
 
     if (!central_file && !pial_file && !white_file && !thickness_file &&
         !pbt_file && !area_file && !sphere_file && !sphere_reg_file &&
-        n_annot == 0 && !gmt_file && !ppm_file)
+        n_annot == 0 && !gmt_file && !ppm_file && !report_file)
         cat_usage_error(argv[0], &usage,
                         "at least one output is required (-central, -pial, "
                         "-white, -thickness, -pbt, -area, -sphere, -sphere-reg, "
-                        "-annot, -gmt or -ppm)");
+                        "-annot, -gmt, -ppm or -report)");
     if (no_pial_white && (pial_file || white_file))
         cat_usage_error(argv[0], &usage, "-pial and -white exclude -no-pial-white");
     if ((sphere_reg_file || n_annot > 0) && !template_files[0])
@@ -324,7 +354,8 @@ int main(int argc, char *argv[])
     {
         const char *const surfaces[] = {central_file, pial_file, white_file,
                                         thickness_file, pbt_file, area_file,
-                                        sphere_file, sphere_reg_file};
+                                        sphere_file, sphere_reg_file,
+                                        report_file};
         const char *const volumes[] = {gmt_file, ppm_file};
 
         for (k = 0; k < (int)(sizeof(surfaces) / sizeof(surfaces[0])); k++)
@@ -338,7 +369,14 @@ int main(int argc, char *argv[])
                 exit(EXIT_FAILURE);
     }
 
-    /* template and atlases, also before the work */
+    /* initial surface, template and atlases, also before the work */
+    if (initial_file)
+    {
+        initial = read_mesh(initial_file);
+        if (!initial)
+            exit(EXIT_FAILURE);
+        opts.initial = get_polygons_ptr(initial);
+    }
     if (template_files[0])
     {
         tpl_central = read_mesh(template_files[0]);
@@ -418,43 +456,38 @@ int main(int argc, char *argv[])
                           &opts, &res);
     if (rc != 0)
     {
-        fprintf(stderr, "%s: surface estimation failed (%d)\n", prog, rc);
-        exit(EXIT_FAILURE);
+        fprintf(stderr, "%s: surface estimation failed (%d)%s\n", prog, rc,
+                res.central ? "; what was complete before is written" : "");
+        if (!res.central)
+            exit(EXIT_FAILURE);
+        err = 1;
     }
 
-    if (central_file)
-        err |= write_mesh(central_file, res.central);
-    if (pial_file)
-        err |= write_mesh(pial_file, res.pial);
-    if (white_file)
-        err |= write_mesh(white_file, res.white);
-    if (thickness_file)
-        err |= write_values(thickness_file, res.n_points, res.thickness);
-    if (pbt_file)
-        err |= write_values(pbt_file, res.n_points, res.pbt);
-    if (area_file)
-        err |= write_values(area_file, res.n_points, res.area);
-    if (gmt_file)
-        err |= write_volume(gmt_file, res.gmt, nii);
-    if (ppm_file)
-        err |= write_volume(ppm_file, res.ppm, nii);
-
-    no_sphere = need_sphere && !res.sphere;
-    if (no_sphere)
+    err |= write_mesh(central_file, res.central);
+    err |= write_mesh(pial_file, res.pial);
+    err |= write_mesh(white_file, res.white);
+    err |= write_values(thickness_file, res.n_points, res.thickness);
+    err |= write_values(pbt_file, res.n_points, res.pbt);
+    err |= write_values(area_file, res.n_points, res.area);
+    err |= write_volume(gmt_file, res.gmt, nii);
+    err |= write_volume(ppm_file, res.ppm, nii);
+    if (report_file && CAT_SurfEstimateWriteJson(report_file, &res, argv[1]) != 0)
     {
+        fprintf(stderr, "%s: cannot write %s\n", prog, report_file);
+        err = 1;
+    }
+
+    no_sphere = res.sphere_failed;
+    if (no_sphere)
         fprintf(stderr, "%s: no spherical map: no sphere, registration or "
                 "atlas written\n", prog);
-        remove_stale(sphere_file);
-        remove_stale(sphere_reg_file);
+    err |= write_mesh(sphere_file, res.sphere);
+    err |= write_mesh(sphere_reg_file, res.sphere_reg);
+    if (!res.sphere_reg)
         for (k = 0; k < n_annot; k++)
             remove_stale(annot_out[k]);
-    }
     else
     {
-        if (sphere_file)
-            err |= write_mesh(sphere_file, res.sphere);
-        if (sphere_reg_file)
-            err |= write_mesh(sphere_reg_file, res.sphere_reg);
         for (k = 0; k < n_annot; k++)
         {
             int *out = (int *)malloc(sizeof(int) * (size_t)res.n_points);
@@ -475,7 +508,7 @@ int main(int argc, char *argv[])
         }
     }
 
-    if (opts.verbose)
+    if (opts.verbose && rc == 0)
         printf("%s: %d vertices, Euler characteristic %d, total area %.1f "
                "mm^2%s\n", prog, res.n_points, res.euler, res.area_total,
                res.sphere_folds_kept ? ", the sphere keeps its folds" : "");
@@ -486,6 +519,8 @@ int main(int argc, char *argv[])
         free(atable[k]);
     }
     CAT_SurfEstimateResultFree(&res);
+    if (initial)
+        delete_object(initial);
     if (tpl_central)
         delete_object(tpl_central);
     if (tpl_sphere)
