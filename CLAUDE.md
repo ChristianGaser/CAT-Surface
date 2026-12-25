@@ -2916,15 +2916,18 @@ wrapper around `CAT_Segment()`, and its options are deliberately few: the output
 `-prob`, `-corrected`, `-las`, `-lh`, `-rh`, `-y`, `-iy`, `-mwp1`, `-mwp2`, `-rp1`, `-rp2`,
 `-report`, `-params`), the atlases
 (`-atlas`, `-guard`, `-deform-template`), `-no-las`, `-amap`, `-skullstripped`,
-`-no-ornlm`, `-mask`, `-vox`, `-threads`, `-verbose`. Everything else stays at the library
-defaults of the stages; whoever needs another setting chains the single tools.
+`-no-sanlm`, `-mask`, `-grid`, `-vox`, `-threads`, `-verbose`. The unified segmentation runs
+with T1Prep's settings and on T1Prep's working grid (next section), the other stages with
+their library defaults; whoever needs another setting chains the single tools.
 
-**Without AMAP it is the chain of the single tools bit for bit.** On IXI199 the label map,
+**With `grid` 0, `denoise` 0 and without AMAP it is the chain of the single tools bit for
+bit**, given the same options. On IXI199 the label map,
 corrected image, `iy` and LAS image equal the files of `CAT_VolUnifiedSeg` and `CAT_VolLas`
 byte for byte, and `-lh` / `-rh` those of `CAT_VolPartition -vox 0.5 -iy -guard` on that
-label map. The atlases are sampled through the positions in mm in single precision, as the
-tools pass them in a file. `tests/test_segment.c` asserts the same for the library calls on
-the head phantom of `tests/useg_phantom.h` (shared with `test_unifiedseg.c`).
+label map (checked with the library defaults the tool had before the working grid). The
+atlases are sampled through the positions in mm in single precision, as the tools pass them
+in a file. `tests/test_segment.c` asserts the same for the library calls on the head phantom
+of `tests/useg_phantom.h` (shared with `test_unifiedseg.c`).
 
 The file helpers the segmentation tools share are in `Lib/CAT_SegmentIO.c`, and all four
 tools (`CAT_VolSegment`, `CAT_VolUnifiedSeg`, `CAT_VolLas`, `CAT_VolPartition`) and the two
@@ -2938,6 +2941,65 @@ deformation file. `CAT_VolShoot` still has a series reader of its own.
 One run of IXI199 (1 mm) takes 40 s on the MacBook Air M5 with the default threads and a
 load of about 3 from other jobs: unified segmentation 37 s, LAS 0.9 s, AMAP 1.8 s, partition
 and resampling 0.6 s. Under a higher load three images took 54-79 s, AMAP 7 s at 0.75 mm.
+
+### The unified segmentation of T1Prep, on its working grid (`-grid`)
+
+`CAT_Segment()` runs the unified segmentation as T1Prep `--unified-seg` does, in two passes
+(`segment_two_pass()`):
+
+1. the affine registration and the decision whether the image is skull-stripped, on the
+   image as it came (`CAT_UnifiedSegAffine()`);
+2. SANLM at the resolution of the image (`denoise`, `-no-sanlm`);
+3. the filtered image on a grid in template space (`grid`, 0.5 mm; `Include/CAT_SegmentGrid.h`)
+   by quadratic B-spline, voxels whose nearest original voxel is 0 staying 0;
+4. every stage on that grid, with the affine fixed to the identity and T1Prep's settings:
+   `samp` 2, `biasfwhm` 30, no filter and no noise of the library, `cleanup` 3, `pve_mrf` -1,
+   `regstr` 1;
+5. everything back: label map, fractions, LAS image and `iy` trilinearly, the corrected image
+   as filtered image times bias field, the hemisphere maps from the working grid straight onto
+   the `-vox` lattice of the image (`CAT_PartitionReslice()`), volumes by the determinant.
+
+The grid follows from the templates alone (`CAT_SegmentGridTemplate()`: three times as many
+voxels between the same corner centres, axes towards RAS), so no further template file is
+needed; for CAT's 1.5 mm series it is T1Prep's 339 x 411 x 339 voxels. The image is brought
+to RAS order first, so the result does not depend on the storage order (asserted).
+
+**Why: the settings and the grid were the whole difference to T1Prep.** With the library
+defaults on the grid of the image the thickness differed from T1Prep's by up to 0.3 mm on
+the same surface chain (`CAT_SurfEstimate` on T1Prep's own maps: MAE 0.003 mm). Where it came
+from (GM / WM of the label map in ml, RMSE against T1Prep's in tissue):
+
+| ADNI_014_S_0328 | GM / WM | RMSE |
+| --- | --- | --- |
+| T1Prep | 513 / 571 | |
+| library defaults, grid of the image | 553 / 515 | 0.183 |
+| ... `biasfwhm` 30 alone | 525 / 564 | 0.140 |
+| ... `regstr` 1 alone | 544 / 529 | 0.166 |
+| ... SANLM instead of ORNLM and noise | 565 / 496 | 0.211 |
+| all of T1Prep's settings but `biasfwhm` | 554 / 511 | 0.197 |
+| all of T1Prep's settings | 524 / 563 | 0.116 |
+| **and the working grid (now)** | 513 / 571 | 0.034 |
+
+- **`biasfwhm` is the one setting that decides**; the others cancel each other here.
+- The grid is not a refinement: on the ADHD200 motion scan the settings alone made the
+  thickness worse (bias +0.44 mm against T1Prep, +0.33 with the defaults, +0.05 with the grid).
+- **LAS is not involved.** T1Prep's LAS reaches its label map only through the vessel
+  correction. Its Python steps after the segmentation -- dura removal and vessel correction --
+  change the mean thickness by 0.024 mm on ADHD200 and 0.009 mm on Schneider sub-03, the two of
+  seven images where they remove most white matter, so they were not ported. Its brain mask only takes a rim of
+  CSF (26 ml on IXI199, 0.05 ml of it with a label above 1.5), which no surface sees; hence the
+  CSF volume here is higher.
+
+@@TABLE@@
+
+**T1Prep's hemisphere maps are stretched, this tool's are not.** T1Prep samples them with
+`align_corners` (the corner *centres* of the two lattices coincide) and writes a header for
+which the outer *edges* coincide (`get_resampled_header()`). The maps, and with them all
+surfaces, are too large by (voxel size - 0.5) / field of view: 0.18% in plane and 0.39% along
+the 1.2 mm slices of IXI199, i.e. up to 0.35 mm at the edge of the field of view. Fitting the
+hemisphere maps to the tool's own native label map finds 0.20-0.21% and 0.35-0.39% for T1Prep and
+0.05-0.08% here, which is what the trilinear label map alone gives. It is a defect of T1Prep, not
+reproduced; on the thickness it amounts to less than 0.01 mm.
 
 ### Tissue maps in template space (`-mwp1`, `-mwp2`, `-rp1`, `-rp2`)
 
@@ -3389,9 +3451,10 @@ Things that are easy to break:
   command). A subshell's `jobs` is empty, so the PIDs are tracked by hand. Test an interrupt with
   `set -m` and `kill -INT -- -<pgid>`, as a terminal sends it: a plain `kill -INT` to a script
   started with `&` from a non-interactive shell is ignored on entry and cannot be trapped.
-- **Memory.** Peak RSS on the MacBook Air M5: segmentation 2.55 GB at 1 mm (IXI199), 7.0 GB at
-  0.5 mm (yv98); one hemisphere 1.4 GB. `--min-memory` 8 GB per job therefore covers 0.5 mm input;
-  `--multi -1` takes the smaller of half the cores and the memory divided by it.
+- **Memory.** Peak RSS on the MacBook Air M5: segmentation 5.2-6.2 GB whatever the image, because
+  every stage runs on the 0.5 mm working grid (with `-grid 0`: 2.55 GB at 1 mm, 7.0 GB at 0.5 mm);
+  one hemisphere 1.4 GB. `--min-memory` is 8 GB per job; `--multi -1` takes the smaller of half
+  the cores and the memory divided by it.
 - Exit status 2 of `CAT_SurfEstimate` (no spherical map) is a warning, not a failure; the
   hemisphere maps are removed after the surfaces unless `--hemi` is given or the surfaces failed
   (then they are kept for a rerun with `--no-seg`).
