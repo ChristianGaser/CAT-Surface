@@ -89,10 +89,14 @@ estimate_distances(const float *src, float *src_copy, float *dist_CSF,
     float *sheet = NULL;
     float *sheet_nrm = NULL;
 
-    /* Copy source and initialize distances */
+    /* Copy source and initialize distances.  Labels below CSF mark what lies
+       outside of the brain mask and are taken as CSF: the orientation field
+       below scales itself by the strongest edges of the whole volume, so the
+       edge of that mask -- and with it the box around the brain -- would
+       otherwise change the filtered labels everywhere. */
     for (i = 0; i < nvox; i++)
     {
-        src_copy[i] = src[i];
+        src_copy[i] = (src[i] < (float)CSF) ? (float)CSF : src[i];
         dist_CSF[i] = 0.0f;
         dist_WM[i] = 0.0f;
     }
@@ -363,7 +367,8 @@ void CAT_PbtOptionsInit(CAT_PbtOptions *opts)
  * map blends the original PPM with a locally median-filtered PPM so that only
  * likely topology-artifact regions receive strong filtering.
  *
- * \param src            (in)  input PVE label image (CSF=1, GM=2, WM=3)
+ * \param src            (in)  input PVE label image (CSF=1, GM=2, WM=3); labels
+ *                             below CSF, outside of the brain mask, count as CSF
  * \param GMT_out        (out) output gray matter thickness map
  * \param PPM_out        (out) output percentage position map
  * \param dist_CSF_out   (out) optional output CSF distance map, or NULL

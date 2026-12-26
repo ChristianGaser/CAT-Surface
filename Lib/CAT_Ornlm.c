@@ -443,12 +443,12 @@ ornlm_classic_worker(void *pArguments)
 /**
  * \brief The classic estimator: ornlm() as it was before CAT_Ornlm().
  *
- * This block is the former code and must stay as it is.  Its results feed
- * projection_based_thickness(), which amplifies rounding differences, and
- * they depend on the shape of every float expression: sharing the sums with
- * the estimator below changed 0.2% of the voxels by 1e-8 under GCC -O3 on
- * aarch64, where contraction to fused multiply-adds differed between the two
- * forms.  Changed are only integers: the mirrored index is held inside the
+ * This block is the former code and must stay as it is, for what it reproduces
+ * (CAT_VolOrnlm -classic, CAT_VolAmap -h-ornlm).  Its results depend on the
+ * shape of every float expression: sharing the sums with the estimator below
+ * changed 0.2% of the voxels by 1e-8 under GCC -O3 on aarch64, where
+ * contraction to fused multiply-adds differed between the two forms.  Changed
+ * are only integers: the mirrored index is held inside the
  * volume, the slabs are at least 2 f slices thick, the block counts no
  * longer wrap at 255 and the threads come from cat_parallel_run().
  *
@@ -1401,8 +1401,8 @@ int CAT_Ornlm(float *ima, const int *dims, int v, int f, float h,
 /**
  * \brief Classic optimized blockwise non-local means filter for 3D images.
  *
- * The estimator from before CAT_Ornlm(), kept for the callers that were tuned
- * with it (projection_based_thickness(), CAT_VolAmap): absolute float weights
+ * The estimator from before CAT_Ornlm(), kept for the caller that was tuned
+ * with it (CAT_VolAmap -h-ornlm): absolute float weights
  * exp(-d / h^2), which underflow to 0 and filter almost nothing at an h far
  * below the patch distances, and the estimate sqrt(max(0, m2 - 2 sigma^2)),
  * which sets low intensities and NaN to 0 and loses the sign.  The image is

@@ -134,7 +134,8 @@ extern "C"
      * soft weight in [0,1] blends the original PPM with a locally median-filtered
      * PPM, so stronger suspected artifacts receive more median-filter influence.
      *
-     * @param src         Input PVE label image (CSF=1, GM=2, WM=3 with partial volumes).
+     * @param src         Input PVE label image (CSF=1, GM=2, WM=3 with partial volumes);
+     *                    labels below CSF, outside of the brain mask, count as CSF.
      * @param GMT_out     Output: Gray matter thickness map (caller must allocate nvox floats).
      * @param PPM_out     Output: Percentage position map (0=WM boundary, 1=CSF boundary).
      * @param dist_CSF_out Optional output: CSF distance map (can be NULL).
@@ -163,7 +164,7 @@ extern "C"
      * in a 3D volume, typically used in medical imaging for brain tissue analysis.
      * It requires PVE label images and distance maps for WM and CSF.
      *
-     * @param SEG      PVE label image with labels for CSF (1), GM (2), and WM (3).
+     * @param SEG      Label image with rounded labels for CSF (1), GM (2), and WM (3); not changed.
      * @param WMD      White Matter distance map.
      * @param CSFD     Cerebrospinal Fluid distance map.
      * @param GMT      Output thickness image.
