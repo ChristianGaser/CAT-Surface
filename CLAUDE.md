@@ -323,6 +323,28 @@ sentinel to 1, and halved an explicit value twice under `-fast`. Results from
 `CAT_VolThicknessPbt` without `-n-avgs` before this fix used a single distance level (the
 reference on ADHD200 lh: 4.93 mm with one level, 4.85 mm with the default five).
 
+**Open issue: the thickness depends on the box around the hemisphere, through the classic ORNLM
+filter.** Background around the brain should not matter, but one voxel of it on either side in x or y
+moves the mean GMT of the band (label 1.5-2.5). 0.5 mm maps of 20 hemispheres (10 scans),
+`CAT_VolThicknessPbt` with its defaults, everything but the pre-filter unchanged:
+
+| pre-filter | padded in | mean shift | largest | above 0.02 mm |
+| --- | --- | --- | --- | --- |
+| classic `ornlm()` | x | 0.052 mm | 0.123 mm (IXI199 rh: 2.906 -> 2.783) | 12 of 20 |
+| classic `ornlm()` | y | 0.047 mm | 0.104 mm (HR075 lh) | 16 of 20 |
+| only: exactly 1 becomes the next float below 1 | x | 0.001 mm | 0.002 mm | 0 of 20 |
+
+The shift goes either way and differs between the two hemispheres of a brain (ADNI_005 +0.068 /
+-0.070), so it enters lh-rh differences too. Two voxels of padding change nothing much (IXI199 rh:
++0.002): the blocks of the filter sit on every second voxel from the corner of the volume, and
+which CSF voxels fall from exactly 1 to below 1, where `pmax()` no longer reads them, follows that
+grid. Why the mean moves by so much in one hemisphere and hardly in another is not explained.
+Through T1Prep the final thickness of IXI199 rh moves by 0.055 mm where its GMT moves by 0.107. A
+label map that differs in a few voxels at the edge of the brain moves the box in the same way, so
+any comparison of single hemispheres carries this. The step in the last row (see *ORNLM denoising*)
+would remove it; it raises the GMT of IXI199 by 0.06-0.08 mm, so `correct_thickness` has to be tuned
+again.
+
 Three things that do **not** work, all measured rather than assumed:
 
 - **Smoothing the arrival time before differentiating.** Intuition says a derivative operator
@@ -1742,10 +1764,75 @@ the separable basis (the dense DCT system of 12^3 coefficients cost a 24 MB matr
 1.7 Gflop Cholesky per update). The CG result reproduced the dense one to all printed digits.
 
 Accuracy is the same: mean Dice 0.863 (spline) vs 0.865 (DCT), single images differing by up to
-0.03 either way; the spline needs half the CG iterations. **Halving the knot spacing level by
-level, as N4 does, was implemented and removed**: 0.861 against 0.862, better on two images and
-worse on two. N4's histogram sharpening has no place here -- the mixture model already supplies
-the bias-free target.
+0.03 either way; the spline needs half the CG iterations. N4's histogram sharpening has no place
+here -- the mixture model already supplies the bias-free target. Its coarse-to-fine schedule is
+the next section.
+
+### The bias field from coarse to fine (`bias_levels`)
+
+With `bias_levels` n the knots of the spline start 2^n times as far apart as `biasfwhm` asks for,
+and the spacing is halved at the start of each of the next n shooting levels: the field is
+carried over to the finer spline by least squares, and the estimation runs eight more passes.
+The prior is the usual one on the whole field, so the last level minimises the same function as
+the direct fit; what differs is the path, and with it the optimum. 40 more iterations on the
+finest level do not lead back (label RMSE 0.1291 -> 0.1289, direct 0.138). The DCT ignores it.
+**Default 2, with a `biasfwhm` of 45 mm**, in `CAT_UnifiedSegOptionsInit()` and so in
+`CAT_VolUnifiedSeg` and the binding, and in `CAT_SegmentOptionsInit()`. The library had 60 mm and
+the direct fit until cat-surf 1.2.6. T1Prep names every setting whose default
+changes here (`UNIFIED_SETTINGS`), so that its results do not move with the library: a new default
+has to be named there too, and its cat-surf requirement raised. `bias_levels` 2 and `pve_gm_tol`
+0.32 are named since after 0.9.8, which needs cat-surf 1.2.7.
+
+A first test (mean Dice 0.861 against 0.862, 60 mm) had it removed. Six simulated scans with known
+truth (t1sim), mean label RMSE in the brain:
+
+| `biasfwhm` | direct | coarse to fine |
+| --- | --- | --- |
+| 45 mm | 0.1634 | **0.1607** |
+| 30 mm | 0.1711 | 0.1642 |
+| 20 mm | 0.1747 | 0.1671 |
+
+Most of the gain is the atrophic anatomy (ADNI_014 at 45 mm: 0.138 -> 0.129). Ten real scans through
+T1Prep, MAE of the thickness in mm:
+
+| | 45, direct | **45, coarse to fine** | 30, direct | 30, coarse to fine | 20, coarse to fine |
+| --- | --- | --- | --- | --- | --- |
+| CAT26 (10 scans) | 0.338 | **0.335** | 0.361 | 0.363 | 0.388 |
+| FreeSurfer 8 (7 scans) | 0.451 | **0.448** | 0.453 | 0.451 | 0.466 |
+
+- **On real scans the gain at 45 mm is not measurable.** The MAE over 18 scans (the motion scan, the
+  infant and the hydrocephalus included) is 0.359 / 0.358 against CAT26, and over nine scans 0.451 /
+  0.449 against FreeSurfer 8. A few scans move by 0.02-0.03 mm in either direction, and that is
+  mostly not the bias field: the label map moves the crop box of a hemisphere by a voxel, and PBT
+  depends on the box (*Open issue* under *PBT is deterministic now*). In the 18 hemispheres whose
+  box is the same in both runs coarse to fine is 0.002 mm closer to CAT26 (0.3186 -> 0.3165, SD of
+  the difference 0.006; better in 12, worse in 5); in the 18 others the difference is +0.003 with
+  an SD of 0.015. The table above carries that noise too, and its runs penalised the change of the
+  field on the finer levels instead of the whole field (label maps 0.005-0.008 apart). The case
+  for the schedule is the known truth of the simulated scans; the real ones say that it does no
+  harm.
+- **It does not make a smaller FWHM usable.** What it saves at 20 and 30 mm on the simulated scans
+  does not carry over to real ones, whose tissues have regional contrast of their own.
+- A prior 30 or 100 times stronger on the finer levels only makes the field stiffer: 30 mm with a
+  factor of 30 has 0.1604 on average, but the scan with a strong local field goes from 0.198 to
+  0.221, and to 0.288 with a factor of 100.
+- **On the grid of the image it is a tie, except for the motion scan.** `CAT_VolUnifiedSeg` with the
+  defaults, the seven scans whose CAT `p0` is still there (that of HR075 was overwritten), Dice of
+  CSF / GM / WM and label RMSE:
+
+  | | Dice | RMSE | ... without ADHD200 | ADHD200 |
+  | --- | --- | --- | --- | --- |
+  | 60 mm, direct (the default until 1.2.6) | 0.738 / 0.898 / 0.945 | 0.303 | 0.275 | 0.470 |
+  | 60 mm, coarse to fine | 0.733 / 0.894 / 0.943 | 0.313 | 0.274 | 0.545 |
+  | 45 mm, direct | 0.738 / 0.898 / 0.946 | 0.301 | 0.276 | 0.446 |
+  | **45 mm, coarse to fine** | 0.739 / 0.898 / 0.945 | 0.305 | 0.274 | 0.491 |
+
+  The volumes move more than that where there is no `p0` to judge them by: ADNI_AD has 583 / 481 ml
+  of GM / WM with the old default, 630 / 435 with 45 mm and 552 / 535 with 45 mm from coarse to
+  fine; Schneider sub-03 goes from 675 / 505 to 694 / 488 ml.
+- The overall brightness of the corrected image is not fixed by the model and varies more: white
+  matter ends at 0.905-0.988 of the original (direct 0.947-0.987) on the simulated scans at 45 mm.
+  The field is as even, and every later step normalises.
 
 ### Noise for the estimation (`noise`), SANLM first (`sanlm`)
 
@@ -1871,11 +1958,11 @@ of the way, so the rule has not changed any of them.)
 (`params["pve_gm_*"]` in Python, `"pve": {"gm_fit", "gm_spatial", ...}` in the JSON file).
 
 **It rejects a model, it does not refine one.** If the two differ by more than `pve_gm_tol`
-(0.35) of the way from pure CSF to pure WM, the estimate replaces the value of the model; the
+(0.3) of the way from pure CSF to pure WM, the estimate replaces the value of the model; the
 intensities of CSF and WM and the variance stay. 0 only reports, a negative value skips the
-estimate. The 20 images and the simulated HR075 at their own resolution, library defaults
-(model, estimate as a share of the intensity of WM; difference as a share of the way from CSF
-to WM):
+estimate. The 20 images and the simulated HR075 at their own resolution, library defaults,
+measured before the vote below existed (model, estimate as a share of the intensity of WM;
+difference as a share of the way from CSF to WM):
 
 | | model | estimate | difference |
 | --- | --- | --- | --- |
@@ -1886,16 +1973,34 @@ to WM):
 | sbg52, OASIS1 | 0.574, 0.628 | 0.678, 0.742 | +0.15 |
 | the other 15 | | | -0.00 to +0.10 |
 
-Only 4397 is over the tolerance, and the label maps of the other 20 are bit-identical to those
-without the check. The same holds on T1Prep's 0.5 mm grid (seven images: 4397 +0.46, the others
-+0.00 to +0.05). **One image is all the evidence for the tolerance**; it sits between 0.27 and
-0.46.
+**The tolerance was 0.35 until cat-surf 1.2.6, and with `biasfwhm` 45 it missed 4397.** Difference
+that is left after the vote, 19 images, bias field fitted directly:
+
+| | T1Prep's setting (0.5 mm, 45 mm) | library defaults of then (grid of the image, 60 mm) |
+| --- | --- | --- |
+| **4397** | **+0.348** (30 mm: +0.354) | 0 (corrected by the vote) |
+| motion scan (ADHD200) | +0.180 | **+0.295** |
+| R1 map (Aarhus) | +0.149 | +0.164 |
+| sbg52 | +0.075 | +0.118 |
+| the other 15 | 0 to +0.060 | -0.001 to +0.062 |
+
+At 0.32, the middle of 0.295 and 0.348, only 4397 is corrected with either setting, and the other
+label maps do not change. **There is little room on either side**: the motion scan's model is right
+and its spatial estimate wrong, and a correction there (tolerance 0.29, library defaults) takes
+the Dice of GM against CAT's `p0` from 0.827 to 0.655. One image is all the evidence for the upper
+side. With the bias field from coarse to fine the motion scan stays clear of it in
+`CAT_VolSegment` (0.178), where 4397 is corrected by the vote already, and with the defaults of the
+library, 45 mm from coarse to fine: 0.282, against 0.502 for 4397, which the tolerance corrects
+there, and at most 0.15 for the other 17. At 60 mm from coarse to fine it reaches 0.316.
 
 On 4397 the label changes in 9% of the voxels (23% on the 0.5 mm grid). Through T1Prep:
 CSF / GM / WM 305 / 418 / 514 ml -> 485 / 341 / 408 (CAT26: 526 / 336 / 255), absolute Euler
 number of the two hemispheres 2588 -> 686, glued vertices 2.0% -> 0.5-1.0%. **The thickness does
 not recover**: median 1.41 -> 1.30 mm against 2.06 mm in CAT26 -- T1Prep's networks give 1.45 mm
-on that scan too, so that is not the segmentation alone.
+on that scan too, so that is not the segmentation alone. That was with `biasfwhm` 30. At 45 mm,
+without (tolerance 0.35) and with the correction: 348 / 388 / 466 -> 463 / 353 / 379 ml,
+thickness 0.69 -> 0.65 mm below CAT26's, r with it 0.42 -> 0.64 (regions 0.57 -> 0.75), glued
+vertices 0.8% -> 0.3-0.6%, vertices above 1.6x the median 8-9% -> 1-3%.
 
 Measured and not done:
 
@@ -2471,7 +2576,8 @@ filter the result moves less -- it lowers the labels through its Rician term, an
 its effect on the thickness is that CSF voxels of exactly 1 fall below 1: that alone reproduces
 the phantom and two thirds of the change on real hemispheres (+0.07 mm left of +0.22). Replacing
 the filter by that step would be simpler and faster but moves real thickness by 0.05-0.09 mm, so
-`correct_thickness` would have to be tuned again; not done.
+`correct_thickness` would have to be tuned again; not done. It would also end the dependence on the
+box around the hemisphere (*Open issue* under *PBT is deterministic now*), the better reason for it.
 
 **It is the former code, not a mode of the new one, and has to stay that.** CAT12 runs both
 through the same functions with a flag. Done that way here, the result was the same bit for
@@ -2966,7 +3072,8 @@ machine yet). With `-grid 0` and the old settings IXI199 (1 mm) took 40 s: unifi
    by quadratic B-spline, voxels whose nearest original voxel is 0 staying 0;
 4. every stage on that grid, with the affine fixed to the identity and T1Prep's settings:
    `samp` 2, `biasfwhm` 45, no filter and no noise of the library, `cleanup` 3, `pve_mrf` -1,
-   `regstr` 1;
+   `regstr` 1, and with the bias field from coarse to fine (`bias_levels` 2), which T1Prep
+   has after 0.9.8;
 5. everything back: label map, fractions, LAS image and `iy` trilinearly, the corrected image
    as filtered image times bias field, the hemisphere maps from the working grid straight onto
    the `-vox` lattice of the image (`CAT_PartitionReslice()`), volumes by the determinant.
@@ -2979,7 +3086,8 @@ to RAS order first, so the result does not depend on the storage order (asserted
 **Why: the settings and the grid were the whole difference to T1Prep.** With the library
 defaults on the grid of the image the thickness differed from T1Prep's by up to 0.3 mm on
 the same surface chain (`CAT_SurfEstimate` on T1Prep's own maps: MAE 0.003 mm). Where it came
-from (GM / WM of the label map in ml, RMSE against T1Prep's in tissue; T1Prep had `biasfwhm` 30 then):
+from (GM / WM of the label map in ml, RMSE against T1Prep's in tissue; `biasfwhm` was 30 in T1Prep
+and 60 in the library then):
 
 | ADNI_014_S_0328 | GM / WM | RMSE |
 | --- | --- | --- |
@@ -3031,8 +3139,9 @@ all eleven scans tried are bit-identical, so the tables here, made before the fi
 
 ### Why `biasfwhm` is 45
 
-T1Prep had 30, for 7 T images; both use 45 since December 2026, the library default stays 60. Label
-RMSE in the brain against the known truth of simulated scans (t1sim, SNR 25, working grid 0.75 mm):
+T1Prep had 30, for 7 T images; both use 45 since December 2026, and the library default followed
+from 60. Label RMSE in the brain against the known truth of simulated scans (t1sim, SNR 25,
+working grid 0.75 mm):
 
 | anatomy, bias field | 20 | 30 | 45 | 60 |
 | --- | --- | --- | --- | --- |
@@ -3046,7 +3155,11 @@ RMSE in the brain against the known truth of simulated scans (t1sim, SNR 25, wor
 | IXI199, 30% measured (A) | | 0.156 | **0.141** | 0.141 |
 | IXI199, 45% very local | | 0.155 | **0.144** | 0.152 |
 
-- 20 mm is worse than 30 in every case tried. 45 is best or within 0.014 of the best everywhere.
+All of this is with the field fitted directly; *The bias field from coarse to fine* repeats it
+with the schedule, and 45 stays.
+
+- 20 mm is worse than 30 in every case tried. 45 is best or within 0.014 of the best everywhere;
+  what it costs against 60 is where the field is smooth (0.005 and 0.014 on ADNI_014).
 - **On real scans the choice hardly matters.** MAE of the thickness at 30 / 45 / 60: 0.334 / 0.312 /
   0.311 against CAT26 (6 scans), 0.442 / 0.434 / 0.436 against FreeSurfer 8 (5 scans), and most of
   the gain is one atrophic brain (ADNI_014: 0.412 / 0.312 / 0.310, WM 571 / 533 / 533 ml, CAT26 487).
