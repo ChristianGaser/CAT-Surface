@@ -41,7 +41,7 @@ bin_dir=""              # binaries; empty: bin/<system>, else the PATH
 data_dir=""             # templates and atlases; empty: data/ beside scripts/,
                         # where missing files are downloaded
 multi=-1                # parallel jobs: -1 from cores and memory, 0 or 1 serial
-min_memory=8            # GB one job may need, for -1
+min_memory=6            # GB one job may need, for -1
 threads=0               # threads of the segmentation; 0: cores / jobs
 estimate_seg=1          # segmentation (else the hemisphere maps must exist)
 estimate_surf=1         # surfaces and thickness
