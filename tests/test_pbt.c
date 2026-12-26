@@ -6,6 +6,7 @@
 
 #define THICKNESS 3.0 /* mm */
 #define VOXEL 0.5     /* mm */
+#define MASK 5.0      /* voxels */
 
 /* Label from the signed distance to a border in voxels: a ramp of one voxel. */
 static double
@@ -16,8 +17,8 @@ ramp(double d)
 
 /* A shell of grey matter around a ball of white matter, both borders with
    partial volumes; fold > 0 gives the ball bumps of that amplitude in voxels.
-   A few voxels in one corner have label 0, as the background of a hemisphere
-   map of T1Prep or CAT_VolSegment has. */
+   Beyond MASK voxels of CSF the label is 0, as outside of the brain mask in a
+   hemisphere map of T1Prep or CAT_VolSegment. */
 static float *
 shell(const int d[3], double radius, double fold)
 {
@@ -38,10 +39,10 @@ shell(const int d[3], double radius, double fold)
                                               sin(cy * pi / 12.0) * sin(cz * pi / 12.0);
 
                 p[x + d[0] * (y + d[1] * z)] =
-                    (float)(1.0 + ramp(w - r) + ramp(w + THICKNESS / VOXEL - r));
+                    r > w + THICKNESS / VOXEL + MASK
+                        ? 0.0f
+                        : (float)(1.0 + ramp(w - r) + ramp(w + THICKNESS / VOXEL - r));
             }
-    for (x = 0; x < 8; x++)
-        p[x] = 0.0f;
     return p;
 }
 
@@ -152,9 +153,38 @@ test_known_thickness(void)
     free(lab);
 }
 
+/* Outside of the brain mask a label map holds 0 or CSF; the two are the same.
+   The scale of the orientation field, taken from the strongest edges of the
+   volume, used to see the edge of the mask, which moved the thickness of a
+   hemisphere by up to 0.007 mm with a voxel of padding in z. */
+static void
+test_outside_is_csf(void)
+{
+    int d[3] = {68, 68, 68}, i, n = 0;
+    float *lab = shell(d, 20.0, 3.0);
+    double zero, csf;
+
+    MU_ASSERT("alloc", lab != NULL);
+    if (!lab)
+        return;
+    zero = mean_gmt(lab, d, 1);
+    for (i = 0; i < d[0] * d[1] * d[2]; i++)
+        if (lab[i] < 1.0f)
+        {
+            lab[i] = 1.0f;
+            n++;
+        }
+    csf = mean_gmt(lab, d, 1);
+    printf("  %d voxels outside, label 0: %.5f mm, label 1: %.5f mm\n", n, zero, csf);
+    MU_ASSERT("there is an outside", n > 1000);
+    MU_ASSERT("label 0 is CSF", zero > 1.0 && zero == csf);
+    free(lab);
+}
+
 int main(void)
 {
     MU_RUN_TEST(test_padding);
+    MU_RUN_TEST(test_outside_is_csf);
     MU_RUN_TEST(test_known_thickness);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
