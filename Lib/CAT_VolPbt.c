@@ -15,7 +15,6 @@
 #include "CAT_VolPbt.h"
 #include "CAT_Vol.h"
 #include "CAT_Math.h"
-#include "CAT_Nlm.h"
 #include "CAT_Sheetness.h"
 
 /* Tissue class thresholds (from CAT_Vol.h) */
@@ -1196,7 +1195,7 @@ pmax(const float *GMT, const float *PPM, const float *SEG, const float *ND, cons
     for (i = 0; i < sA; i++)
     {
         if ((GMT[i] < FLT_MAX) && (maximum < GMT[i]) &&           /* thickness/WMD of neighbours should be larger */
-            (SEG[i] >= 1.0) && (SEGI > 1.2 && SEGI <= 2.75) &&   /* projection range */
+            (SEG[i] > CSF) && (SEGI > 1.2 && SEGI <= 2.75) &&    /* never from CSF; projection range */
             (((PPM[i] - ND[i] * 1.2) <= WMD)) &&                  /* upper boundary - maximum distance */
             (((PPM[i] - ND[i] * 0.5) > WMD) || (SEG[i] < 1.5)) && /* lower boundary - minimum distance - corrected values outside */
             ((((SEGI * MAX(1.0, MIN(1.2, SEGI - 1.5))) >= SEG[i])) || (SEG[i] < 1.5)))
@@ -1210,7 +1209,7 @@ pmax(const float *GMT, const float *PPM, const float *SEG, const float *ND, cons
     for (i = 0; i < sA; i++)
     {
         if ((GMT[i] < FLT_MAX) && ((maximum - 1) < GMT[i]) &&
-            (SEG[i] >= 1.0) && (SEGI > 1.2 && SEGI <= 2.75) &&
+            (SEG[i] > CSF) && (SEGI > 1.2 && SEGI <= 2.75) &&
             (((PPM[i] - ND[i] * 1.2) <= WMD)) &&
             (((PPM[i] - ND[i] * 0.5) > WMD) || (SEG[i] < 1.5)) &&
             ((((SEGI * MAX(1.0, MIN(1.2, SEGI - 1.5))) >= SEG[i])) || (SEG[i] < 1.5)))
@@ -1231,10 +1230,19 @@ pmax(const float *GMT, const float *PPM, const float *SEG, const float *ND, cons
  * For every GM voxel the thickness is propagated from the WM distance map
  * along the direction of steepest descent in a forward and a backward sweep
  * over the 14-voxel half neighbourhood, and then refined in a post-processing
- * pass. SEG is first replaced by the minimum of itself and an ORNLM-filtered
- * copy. Requires WM and CSF voxels to be present.
+ * pass. Only GM voxels hand their value on: the WM distance of a CSF voxel
+ * reaches past the GM/CSF border. Requires WM and CSF voxels to be present.
  *
- * \param SEG       (in/out) PVE label image, CSF 1, GM 2, WM 3; filtered in-place
+ * SEG used to be replaced by the minimum of itself and an ORNLM-filtered copy.
+ * On the rounded labels every caller passes, that filter did not denoise: its
+ * Rician term took all CSF voxels just below 1 (which excluded them here, as
+ * the condition in pmax() does now), and its rounding differences of 1e-7
+ * between GM voxels decided the comparison of neighbours in pmax(), in a
+ * pattern of two voxels from the corner of the volume.  The thickness then
+ * depended on the size of the box around the brain, by up to 0.12 mm in the
+ * mean of a hemisphere.
+ *
+ * \param SEG       (in)     label image, CSF 1, GM 2, WM 3; not changed
  * \param WMD       (in)     white-matter distance map
  * \param CSFD      (in)     CSF distance map
  * \param GMT       (out)    thickness image (allocated here if NULL, but then
@@ -1271,14 +1279,6 @@ void projection_based_thickness(float *SEG, float *WMD, float *CSFD, float *GMT,
             exit(EXIT_FAILURE);
         }
     }
-
-    /* We use GMT as temporary variable to get ORNLM-filtered SEG */
-    for (i = 0; i < nvox; i++)
-        GMT[i] = SEG[i];
-    ornlm(GMT, 3, 1, 0.005, 0.005, dims);
-    /* Finally use minimum of original and filtered output */
-    for (i = 0; i < nvox; i++)
-        SEG[i] = MIN(GMT[i], SEG[i]);
 
     // Initial distance checks and assignment
     for (i = 0; i < nvox; i++)
