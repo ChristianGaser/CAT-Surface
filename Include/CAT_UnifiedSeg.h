@@ -66,11 +66,20 @@ typedef struct
     double samp;        /**< distance of the voxels the parameters are estimated
                              from, in mm (3) */
     int bias_model;     /**< CAT_USEG_BIAS_* (SPLINE) */
-    double biasfwhm;    /**< smoothness of the bias field as a FWHM in mm (60);
+    double biasfwhm;    /**< smoothness of the bias field as a FWHM in mm (45);
                              a spline has knots 0.75 times this apart; <= 0:
                              no bias correction; below 2 samp it is refused,
                              since the lattice cannot resolve it */
     double biasreg;     /**< regularisation of the bias field (1e-3) */
+    int bias_levels;    /**< the bias field is estimated coarse to fine: the
+                             knots of the spline start 2^bias_levels times as
+                             far apart as biasfwhm says and move together by
+                             a factor of 2 at each of the next levels of the
+                             shooting (at most CAT_SHOOT_NTEMPLATES - 1).
+                             2 (default) suits the 45 mm of biasfwhm; at 60
+                             mm it gains nothing.  0: the final spline from
+                             the start.  The DCT is always estimated at once,
+                             as in SPM */
     double tol;         /**< stopping criterion of the EM steps, as a
                              log-likelihood change per voxel (1e-4) */
     double wp_reg;      /**< holds the class weights near 1/6: pseudo-counts
@@ -205,7 +214,7 @@ typedef struct
                              matter.  If the two differ by more than this
                              share of the way from pure CSF to pure white
                              matter, the model failed and the estimate
-                             replaces its value (0.35).  0: this test never
+                             replaces its value (0.32).  0: this test never
                              replaces it -- pve_gm_vote still takes the middle
                              of its three estimates, so only with pve_gm_vote
                              0 as well is the estimate reported and nothing

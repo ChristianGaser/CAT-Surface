@@ -113,6 +113,9 @@ static ArgvInfo argTable[] = {
      "correction."},
     {"-biasreg", ARGV_FLOAT, (char *)1, (char *)&opts.biasreg,
      "Regularisation of the bias field."},
+    {"-bias-levels", ARGV_INT, (char *)1, (char *)&opts.bias_levels,
+     "Estimate the spline coarse to fine: how often its knot spacing is halved,\n"
+     "once per level of the shooting (0-4; 0: the final spline from the start)."},
     {"-wp-reg", ARGV_FLOAT, (char *)1, (char *)&opts.wp_reg,
      "Holds the class weights near 1/6, as a multiple of the prior mass of a class;\n\t\t\t0: free as in SPM, large: fixed."},
     {"-tol", ARGV_FLOAT, (char *)1, (char *)&opts.tol,

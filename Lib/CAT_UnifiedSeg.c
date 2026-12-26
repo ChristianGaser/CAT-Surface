@@ -1391,6 +1391,7 @@ typedef struct
     int nb[3], nbt;     /* basis functions per axis and in total */
     double *B[3];       /* d[i] x nb[i] */
     double *T, *C;      /* coefficients and the diagonal of their prior */
+    int div;            /* knot intervals of the final spline per interval now */
     double llrb;        /* log prior of the bias + sum of its logs */
     int dims[3];        /* the image the lattice is taken from */
     double vx[3], biasfwhm, biasreg;
@@ -1462,7 +1463,9 @@ bias_basis(int model, int N, int K, int npos, int step, double *B)
  * B-spline with knot spacing h is close to a Gaussian of FWHM 1.36 h, so
  * h = 0.75 FWHM describes fields as smooth as the DCT does, and independent
  * coefficients with the precision biasreg * h^3 (the volume one of them
- * stands for) have the prior that SPM gives a constant field. */
+ * stands for) have the prior that SPM gives a constant field.  Its knots are
+ * L->div times as far apart until lattice_refine() has halved them often
+ * enough; it calls this again, so what was there is replaced. */
 static int
 lattice_basis(Lattice *L)
 {
@@ -1483,15 +1486,18 @@ lattice_basis(Lattice *L)
             double len = L->vx[k] * (L->dims[k] - 1), q = ceil(len / (0.75 * L->biasfwhm));
             /* no more knot intervals than lattice points */
             int ns = (q < 1.0) ? 1 : (q > L->d[k]) ? L->d[k] : (int)q;
+            ns = (ns + L->div - 1) / L->div;
             L->nb[k] = ns + 3;
             h[k] = len / ns;
         }
     }
     L->nbt = L->nb[0] * L->nb[1] * L->nb[2];
+    free(L->C);
     L->C = (double *)malloc(sizeof(double) * L->nbt);
     if (!L->C) return 2;
     for (k = 0; k < 3; k++)
     {
+        free(L->B[k]);
         L->B[k] = (double *)malloc(sizeof(double) * (size_t)L->d[k] * L->nb[k]);
         if (!L->B[k]) return 2;
         bias_basis(L->model, L->dims[k], L->nb[k], L->d[k], L->sk[k], L->B[k]);
@@ -1740,7 +1746,7 @@ static int
 lattice_build(Lattice *L, const float *est, const float *clean, const unsigned char *mask,
               const int dims[3], const double vx[3], const double Tvox[16], double zmin,
               const int tdims[3], const double box[3], double samp, int model, double biasfwhm,
-              double biasreg, int nthreads)
+              double biasreg, int bias_levels, int nthreads)
 {
     size_t nxy = (size_t)dims[0] * dims[1], i;
     int x, y, z, k, ret;
@@ -1749,6 +1755,7 @@ lattice_build(Lattice *L, const float *est, const float *clean, const unsigned c
     L->model = model;
     L->biasfwhm = biasfwhm;
     L->biasreg = biasreg;
+    L->div = (model == CAT_USEG_BIAS_SPLINE && biasfwhm > 0) ? 1 << bias_levels : 1;
     for (k = 0; k < 3; k++)
     {
         L->dims[k] = dims[k];
@@ -1811,6 +1818,115 @@ lattice_build(Lattice *L, const float *est, const float *clean, const unsigned c
         if (!L->T) return 2;
     }
     return lattice_bias(L, nthreads);
+}
+
+/* The matrix (nf x nc) that maps the coefficients of a spline of nc functions
+ * along an axis of N voxels to those of the spline of nf functions closest to
+ * it at the voxels, by least squares; NULL without memory. */
+static double *
+spline_projection(int N, int nc, int nf)
+{
+    double *Bc = (double *)malloc(sizeof(double) * (size_t)N * nc);
+    double *Bf = (double *)malloc(sizeof(double) * (size_t)N * nf);
+    double *A = (double *)calloc((size_t)nf * nf, sizeof(double));
+    double *P = (double *)calloc((size_t)nf * nc, sizeof(double));
+    int i, j, k, p;
+
+    if (!Bc || !Bf || !A || !P)
+    {
+        free(P);
+        P = NULL;
+        goto done;
+    }
+    bias_basis(CAT_USEG_BIAS_SPLINE, N, nc, N, 1, Bc);
+    bias_basis(CAT_USEG_BIAS_SPLINE, N, nf, N, 1, Bf);
+    for (p = 0; p < N; p++)
+        for (i = 0; i < nf; i++)
+        {
+            double b = Bf[(size_t)p * nf + i];
+            for (j = 0; j < nf; j++) A[i * nf + j] += b * Bf[(size_t)p * nf + j];
+            for (j = 0; j < nc; j++) P[i * nc + j] += b * Bc[(size_t)p * nc + j];
+        }
+    /* an axis of fewer voxels than functions does not determine them all */
+    for (i = 0; i < nf; i++) A[i * nf + i] += 1e-10 * N;
+    /* A = L L', then L L' P = Bf' Bc for every column */
+    for (i = 0; i < nf; i++)
+        for (j = 0; j <= i; j++)
+        {
+            double q = A[i * nf + j];
+            for (k = 0; k < j; k++) q -= A[i * nf + k] * A[j * nf + k];
+            A[i * nf + j] = (i == j) ? sqrt(q) : q / A[j * nf + j];
+        }
+    for (j = 0; j < nc; j++)
+    {
+        for (i = 0; i < nf; i++)
+        {
+            double q = P[i * nc + j];
+            for (k = 0; k < i; k++) q -= A[i * nf + k] * P[k * nc + j];
+            P[i * nc + j] = q / A[i * nf + i];
+        }
+        for (i = nf - 1; i >= 0; i--)
+        {
+            double q = P[i * nc + j];
+            for (k = i + 1; k < nf; k++) q -= A[k * nf + i] * P[k * nc + j];
+            P[i * nc + j] = q / A[i * nf + i];
+        }
+    }
+done:
+    free(Bc);
+    free(Bf);
+    free(A);
+    return P;
+}
+
+/* Halve the knot spacing of the bias field, which itself is kept: the finer
+ * spline closest to it takes over, axis by axis.  2 without memory. */
+static int
+lattice_refine(Lattice *L, int nthreads)
+{
+    double *P[3] = {NULL, NULL, NULL}, *t = NULL, *u = NULL, *w = NULL;
+    int nc[3], nf[3], k, x, y, z, i, ret;
+
+    for (k = 0; k < 3; k++) nc[k] = L->nb[k];
+    L->div /= 2;
+    if ((ret = lattice_basis(L))) return ret;
+    for (k = 0; k < 3; k++)
+    {
+        nf[k] = L->nb[k];
+        P[k] = spline_projection(L->dims[k], nc[k], nf[k]);
+    }
+    t = (double *)calloc((size_t)nf[0] * nc[1] * nc[2], sizeof(double));
+    u = (double *)calloc((size_t)nf[0] * nf[1] * nc[2], sizeof(double));
+    w = (double *)calloc(L->nbt, sizeof(double));
+    ret = (P[0] && P[1] && P[2] && t && u && w) ? 0 : 2;
+    if (!ret)
+    {
+        for (z = 0; z < nc[2]; z++)
+            for (y = 0; y < nc[1]; y++)
+                for (i = 0; i < nf[0]; i++)
+                    for (x = 0; x < nc[0]; x++)
+                        t[i + nf[0] * (y + nc[1] * z)] +=
+                            P[0][i * nc[0] + x] * L->T[x + nc[0] * (y + nc[1] * z)];
+        for (z = 0; z < nc[2]; z++)
+            for (i = 0; i < nf[1]; i++)
+                for (y = 0; y < nc[1]; y++)
+                    for (x = 0; x < nf[0]; x++)
+                        u[x + nf[0] * (i + nf[1] * z)] +=
+                            P[1][i * nc[1] + y] * t[x + nf[0] * (y + nc[1] * z)];
+        for (i = 0; i < nf[2]; i++)
+            for (z = 0; z < nc[2]; z++)
+                for (x = 0; x < nf[0] * nf[1]; x++)
+                    w[x + nf[0] * nf[1] * i] += P[2][i * nc[2] + z] * u[x + nf[0] * nf[1] * z];
+        free(L->T);
+        L->T = w;
+        w = NULL;
+        ret = lattice_bias(L, nthreads);
+    }
+    for (k = 0; k < 3; k++) free(P[k]);
+    free(t);
+    free(u);
+    free(w);
+    return ret;
 }
 
 
@@ -2737,6 +2853,8 @@ model_update(void *ctx, const CAT_VolShootLevel *lv, float *f, double *logw)
     reg_ctx c;
     double t0;
     int ret, g, k;
+    /* knot intervals of the final bias spline per interval on this level */
+    int div = (S->o.bias_levels > lv->level) ? 1 << (S->o.bias_levels - lv->level) : 1;
 
     c.S = S;
     c.lv = lv;
@@ -2769,6 +2887,16 @@ model_update(void *ctx, const CAT_VolShootLevel *lv, float *f, double *logw)
         S->G.wp_reg = S->o.wp_reg;
         ret = estimate(S, 16, 1);
         S->initialised = 1;
+    }
+    else if (S->L.div > div)
+    {
+        /* a new level: the bias field gets the knots of this level */
+        while (S->L.div > div)
+            if ((ret = lattice_refine(&S->L, S->nthreads))) return ret;
+        if (S->o.verbose > 1)
+            printf("  bias field refined to %d x %d x %d functions\n", S->L.nb[0], S->L.nb[1],
+                   S->L.nb[2]);
+        ret = estimate(S, 8, 0);
     }
     else
         ret = estimate(S, 2, 0);
@@ -4047,11 +4175,13 @@ done:
  * against 0.59), where grey matter lies below the CSF side (an R1 map: 0.69
  * against 0.56) and where the intensity of CSF is off (a motion scan: 0.76
  * against 0.58).  It is therefore only used to reject a model that is far
- * off (opts->pve_gm_tol), never to refine one: of 20 images and a simulated
- * one, at their own resolution, only 4397 differs by more than the default
- * of 0.35 of the way from CSF to white matter (0.49; the next are an infant
- * and the motion scan with 0.27 and 0.26), and the other 20 label maps are
- * bit-identical to those without the check. */
+ * off (opts->pve_gm_tol), never to refine one.  Of 19 images only 4397
+ * differs by more than the default of 0.32 of the way from CSF to white
+ * matter: by 0.50 with the defaults, on the grid of the image, and with
+ * T1Prep's setting (0.5 mm grid) by 0.35, or not at all once the vote has
+ * corrected it.  The next is the motion scan with 0.28 and 0.18 (0.295 with a
+ * bias field of 60 mm FWHM), whose model is right and whose spatial estimate
+ * is not. */
 
 /* The code of a voxel: c0 the intensity of pure CSF, dcw that of pure white
  * matter less c0, cr the bias-corrected intensity, q and pr the posteriors
@@ -5444,8 +5574,9 @@ CAT_UnifiedSegOptionsInit(CAT_UnifiedSegOpts *opts)
     opts->samp = 3.0;
     opts->wp_reg = 0.5;
     opts->bias_model = CAT_USEG_BIAS_SPLINE;
-    opts->biasfwhm = 60.0;
+    opts->biasfwhm = 45.0;
     opts->biasreg = 1e-3;
+    opts->bias_levels = 2;
     opts->tol = 1e-4;
     opts->affreg = CAT_USEG_AFFREG_MNI;
     opts->affine_mode = CAT_USEG_AFFINE_ESTIMATE;
@@ -5466,7 +5597,7 @@ CAT_UnifiedSegOptionsInit(CAT_UnifiedSegOpts *opts)
     opts->sanlm_rician = 0;
     opts->mrf = 0.0;
     opts->pve = 1;
-    opts->pve_gm_tol = 0.35;
+    opts->pve_gm_tol = 0.32;
     opts->pve_mrf = 0.0;
     opts->pve_gm_vote = 1;
     opts->pve_head = 0;
@@ -5807,6 +5938,8 @@ unified_seg(const float *src, const int dims[3], const double mat[16],
         for (k = 0; k < (int)(sizeof(val) / sizeof(val[0])); k++)
             if (!isfinite(val[k])) return 1;
     }
+    /* one refinement per shooting level after the first */
+    if (S.o.bias_levels < 0 || S.o.bias_levels >= NLEV) return 1;
     if (S.o.skullstripped < -1 || S.o.skullstripped > 1) return 1;
     if (S.o.affreg < CAT_USEG_AFFREG_NONE || S.o.affreg > CAT_USEG_AFFREG_RIGID) return 1;
     if (S.o.affine_mode < CAT_USEG_AFFINE_ESTIMATE || S.o.affine_mode > CAT_USEG_AFFINE_FIXED)
@@ -5963,7 +6096,7 @@ unified_seg(const float *src, const int dims[3], const double mat[16],
                                     tmat[8 + k] * tmat[8 + k]);
         if ((ret = lattice_build(&S.L, S.est, S.clean, mask, dims, S.vx, S.Tvox, 5.0 / tvz - 1.0,
                                  tdims, (S.o.box >= 0) ? box : NULL, S.o.samp, S.o.bias_model,
-                                 S.o.biasfwhm, S.o.biasreg, S.nthreads)))
+                                 S.o.biasfwhm, S.o.biasreg, S.o.bias_levels, S.nthreads)))
             goto done;
     }
     S.acc = (double *)malloc(sizeof(double) * ACC_N * S.L.d[2]);
@@ -5982,6 +6115,8 @@ unified_seg(const float *src, const int dims[3], const double mat[16],
         printf("Estimation from %zu voxels (every %d x %d x %d), %d x %d x %d %s bias functions\n",
                S.L.nm, S.L.sk[0], S.L.sk[1], S.L.sk[2], S.L.nb[0], S.L.nb[1], S.L.nb[2],
                (S.L.model == CAT_USEG_BIAS_DCT) ? "DCT" : "spline");
+    if (S.o.verbose && S.L.div > 1)
+        printf("Bias field: coarse to fine, the knot spacing is halved %d times\n", S.o.bias_levels);
     model.n_cls = KB;
     model.ctx = &S;
     model.update = model_update;
@@ -6455,6 +6590,7 @@ CAT_UnifiedSegWriteJson(const char *file, const CAT_UnifiedSegResult *res,
     json_num(fp, "ornlm_strength", "%g", opts->ornlm_strength, ", ");
     fprintf(fp, "\"est_filtered\": %s, ", opts->est_filtered ? "true" : "false");
     json_num(fp, "biasfwhm", "%g", opts->biasfwhm, ", ");
+    fprintf(fp, "\"bias_levels\": %d, ", opts->bias_levels);
     json_num(fp, "pve_mrf", "%g", opts->pve_mrf, ", ");
     fprintf(fp, "\"pve_gm_vote\": %s, \"skullstripped\": %d, \"shoot_classes\": %d, ",
             opts->pve_gm_vote ? "true" : "false", opts->skullstripped, opts->shoot_classes);

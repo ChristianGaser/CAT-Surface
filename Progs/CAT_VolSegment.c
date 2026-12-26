@@ -153,7 +153,7 @@ The hemisphere maps go to CAT_VolThicknessPbt and CAT_VolMarchingCubes.\n\
 AMAP lowers the error of that thickness; it does not make the label map\n\
 more accurate against a known truth.  Stages 1, 2 and 4 have\n\
 all of their options in the tools named above, whose defaults differ from\n\
-those of stage 1 here (-samp 2 -biasfwhm 45 -pve-mrf -1 -regstr 1 -no-ornlm\n\
+those of stage 1 here (-samp 2 -pve-mrf -1 -regstr 1 -no-ornlm\n\
 -est-noise 0).\n";
 
 static const CAT_Usage usage = {synopsis, description, argTable};

@@ -82,8 +82,9 @@ extern "C"
     {
         CAT_UnifiedSegOpts uniseg;   /**< the unified segmentation, with
                                         T1Prep's setting: samp 2, biasfwhm
-                                        45, pve_mrf -1, regstr 1, and neither
-                                        a filter nor noise of its own */
+                                        45, bias_levels 2, pve_mrf -1, regstr
+                                        1, and neither a filter nor noise of
+                                        its own */
         double grid;               /**< voxel size in mm of the working grid in
                                         template space on which the image is
                                         segmented (0.5, as T1Prep; see

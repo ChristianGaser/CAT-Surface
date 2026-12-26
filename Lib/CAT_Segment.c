@@ -60,6 +60,7 @@ void CAT_SegmentOptionsInit(CAT_SegmentOpts *opt)
        those it names so that they cannot move */
     opt->uniseg.samp = 2.0;
     opt->uniseg.biasfwhm = 45.0;
+    opt->uniseg.bias_levels = 2;
     opt->uniseg.sanlm = 0;
     opt->uniseg.ornlm = 0;
     opt->uniseg.est_noise = 0.0;
