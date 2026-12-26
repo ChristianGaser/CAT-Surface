@@ -1251,7 +1251,8 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
                     y_file=None, iy_file=None, jac_file=None, params_file=None,
                     sanlm=None, sanlm_strength=None, rician=None, noise=None,
                     noise_seed=None, ngaus=None, samp=None, bias_model=None,
-                    biasfwhm=None, biasreg=None, wp_reg=None, tol=None,
+                    biasfwhm=None, biasreg=None, bias_levels=None,
+                    wp_reg=None, tol=None,
                     affreg=None, affine=None, affine_mode=None, mask_file=None,
                     affine_weight=None, tpl_first=None, tpl_affine=None,
                     shoot_classes=None,
@@ -1287,18 +1288,20 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
         ``-corrected``, ``-bias``, ``-y``, ``-iy``, ``-jac`` and ``-params``
         (JSON).  At least one must be given, as for the binary.
     sanlm, sanlm_strength, rician, noise, noise_seed, ngaus, samp, bias_model,
-    biasfwhm, biasreg, wp_reg, tol, affreg, affine, affine_mode, mask_file,
+    biasfwhm, biasreg, bias_levels, wp_reg, tol, affreg, affine, affine_mode,
+    mask_file,
     affine_weight, tpl_first, tpl_affine, shoot_classes, est_noise, box,
     ornlm, ornlm_strength, est_filtered, skullstripped, mrf, cleanup, pve,
     pve_gm_tol, pve_gm_vote, pve_mrf, pve_head, regstr, reg_scale,
     step_control, lowres, nits, n_threads, verbose
         ``-sanlm``, ``-sanlm-strength``, ``-rician``, ``-noise``,
         ``-noise-seed``, ``-ngaus``, ``-samp``, ``-bias-model``, ``-biasfwhm``,
-        ``-biasreg``, ``-wp-reg``, ``-tol``, ``-affreg``, ``-affine`` (a 4x4
-        matrix or a text file with it; ``affine_mode`` ``"refine"`` and
-        ``"fixed"`` are ``-affine-refine`` and ``-affine-fixed``), ``-mask``,
-        ``-affine-weight``, ``-tpl-first``, ``-tpl-affine``,
-        ``-shoot-classes``, ``-est-noise``, ``-box``, ``-no-ornlm``
+        ``-biasreg``, ``-bias-levels``, ``-wp-reg``, ``-tol``, ``-affreg``,
+        ``-affine`` (a 4x4 matrix or a text file with it; ``affine_mode``
+        ``"refine"`` and ``"fixed"`` are ``-affine-refine`` and
+        ``-affine-fixed``), ``-mask``, ``-affine-weight``, ``-tpl-first``,
+        ``-tpl-affine``, ``-shoot-classes``, ``-est-noise``, ``-box``,
+        ``-no-ornlm``
         (``ornlm=False``; the filter is on by default), ``-ornlm-strength``,
         ``-no-est-filtered`` (``est_filtered=False``; estimating from the
         filtered image is the default), ``-skullstripped``, ``-mrf``,
@@ -1383,6 +1386,7 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
         src, templates, img.affine, template_imgs[0].affine, mask=mask,
         affine=affine, affine_mode=affine_mode, affreg=affreg, ngaus=ngaus,
         samp=samp, bias_model=bias_model, biasfwhm=biasfwhm, biasreg=biasreg,
+        bias_levels=bias_levels,
         wp_reg=wp_reg, tol=tol, noise=noise, noise_seed=noise_seed,
         affine_weight=affine_weight, tpl_first=tpl_first, tpl_affine=tpl_affine,
         shoot_classes=shoot_classes, est_noise=est_noise, box=box, ornlm=ornlm, ornlm_strength=ornlm_strength,

@@ -1015,6 +1015,7 @@ cdef extern from "CAT_UnifiedSeg.h":
         int bias_model
         double biasfwhm
         double biasreg
+        int bias_levels
         double tol
         double wp_reg
         int affreg

@@ -1129,7 +1129,8 @@ def test_vol_unified_seg():
           d["ngaus"] == [1, 1, 2, 3, 4, 2] and d["bias_model"] == "spline" and
           d["affreg"] == "mni" and d["noise"] == 0.0 and d["pve"] is True and
           d["sanlm"] is False and d["cleanup"] == 3 and d["pve_head"] is False and
-          d["pve_gm_tol"] == 0.35 and d["shoot_classes"] == 0,
+          d["pve_gm_tol"] == 0.32 and d["biasfwhm"] == 45.0 and
+          d["bias_levels"] == 2 and d["shoot_classes"] == 0,
           str({k: d.get(k) for k in ("cleanup", "shoot_classes")}))
     check("the affine registration is class-weighted on template 1, the grey "
           "matter level is voted, the image is denoised for the estimation "
@@ -1253,6 +1254,11 @@ def test_vol_unified_seg():
     check("the DCT bias field and added noise run",
           res_d["params"]["bias_model"] == "dct" and
           res_d["params"]["noise_added"] > 0)
+    res_b = cat_surf.vol_unified_seg(image, templates, mat, mat, bias_levels=0,
+                                     corrected=False, **kw)
+    check("the direct bias field has the spline the coarse-to-fine one ends with",
+          res_b["params"]["bias_coef"].shape == pt["bias_coef"].shape and
+          not np.array_equal(res_b["params"]["bias_coef"], pt["bias_coef"]))
     res_c = cat_surf.vol_unified_seg(image, templates, mat, mat, cleanup=0,
                                      pve_head=True, mrf=1.0, fractions=True,
                                      label=False, corrected=False, **kw)
@@ -1371,6 +1377,7 @@ def test_vol_unified_seg():
                      (dict(bias_model="poly"), "an unknown bias model"),
                      (dict(cleanup=4), "cleanup level 4"),
                      (dict(biasfwhm=1.0), "a bias field finer than the sampling"),
+                     (dict(bias_levels=5), "more refinements than shooting levels"),
                      (dict(shoot_classes=7), "seven classes for the shooting"),
                      (dict(affine_mode="fixed"), "a fixed matrix that is missing")):
         try:

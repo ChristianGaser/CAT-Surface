@@ -2051,6 +2051,7 @@ def vol_unified_seg_defaults():
         "bias_model": bias[o.bias_model],
         "biasfwhm": o.biasfwhm,
         "biasreg": o.biasreg,
+        "bias_levels": o.bias_levels,
         "tol": o.tol,
         "wp_reg": o.wp_reg,
         "affreg": names[o.affreg],
@@ -2093,7 +2094,8 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
                     affine_mode=None, affreg=None, affine_weight=None,
                     tpl_first=None, tpl_affine=None, shoot_classes=None,
                     ngaus=None, samp=None,
-                    bias_model=None, biasfwhm=None, biasreg=None, wp_reg=None,
+                    bias_model=None, biasfwhm=None, biasreg=None,
+                    bias_levels=None, wp_reg=None,
                     tol=None, noise=None, noise_seed=None, est_noise=None,
                     box=None, ornlm=None, ornlm_strength=None,
                     est_filtered=None, skullstripped=None, sanlm=None,
@@ -2148,6 +2150,11 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
     biasfwhm, biasreg : float, optional
         Smoothness (FWHM in mm; 0: no bias correction; a value below twice
         ``samp`` is refused) and regularisation of the bias field.
+    bias_levels : int, optional
+        How often the knot spacing of the spline is halved, once per level of
+        the shooting (0 to 4), until it is that of ``biasfwhm``: the bias
+        field is estimated coarse to fine.  0 estimates the final spline from
+        the start; the DCT always is.
     wp_reg : float, optional
         Holds the class weights near 1/6, as a multiple of the prior mass of
         a class.  0 estimates them freely as SPM does; large values fix them.
@@ -2370,6 +2377,8 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         opts.biasfwhm = float(biasfwhm)
     if biasreg is not None:
         opts.biasreg = float(biasreg)
+    if bias_levels is not None:
+        opts.bias_levels = int(bias_levels)
     if wp_reg is not None:
         opts.wp_reg = float(wp_reg)
     if tol is not None:
