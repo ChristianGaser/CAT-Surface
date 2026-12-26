@@ -176,10 +176,11 @@ It gates the projection too — capping the distance alone is not enough, becaus
 again. The medial voxels are marked CSF in the scratch copy the projection reads, never in
 the segmentation.
 
-Measured on a fused-bank phantom against the same phantom correctly segmented (GMT 2.19 mm,
-surfaces at x = 25/38): fusing gives GMT 4.19 and surfaces at 26/36; the barrier restores
-GMT 2.19 exactly and surfaces to 25/37. `barrier_q` is flat between 0.5 and 0.7 and only
-fails below ~0.4; `barrier_halfwidth` does not move the surface at all and trades against
+Measured on a fused-bank phantom against the same phantom correctly segmented (banks of 3.0 mm,
+GMT 3.19 mm with the `correct_thickness` of 0.25, surfaces at x = 25.9 / 37.1): fusing gives GMT
+4.19 and surfaces at 26.9 / 36.1; the barrier restores GMT and surfaces exactly. (With the ORNLM
+filter in the projection the segmented banks had 2.19 mm.) `barrier_q` is flat between 0.5 and
+0.9 and only fails at 0.4 and below; `barrier_halfwidth` does not move the surface at all and trades against
 thickness accuracy only. That insensitivity is the point — it is what the pre-PBT repair
 could not deliver.
 
@@ -323,27 +324,105 @@ sentinel to 1, and halved an explicit value twice under `-fast`. Results from
 `CAT_VolThicknessPbt` without `-n-avgs` before this fix used a single distance level (the
 reference on ADHD200 lh: 4.93 mm with one level, 4.85 mm with the default five).
 
-**Open issue: the thickness depends on the box around the hemisphere, through the classic ORNLM
-filter.** Background around the brain should not matter, but one voxel of it on either side in x or y
-moves the mean GMT of the band (label 1.5-2.5). 0.5 mm maps of 20 hemispheres (10 scans),
-`CAT_VolThicknessPbt` with its defaults, everything but the pre-filter unchanged:
+### The box around the hemisphere does not matter any more
 
-| pre-filter | padded in | mean shift | largest | above 0.02 mm |
+One voxel of background (label 1) on both sides of an axis used to move the mean GMT of the band
+(label 1.5-2.5) by up to 0.14 mm (0.27 mm in the infant), in either direction and differently for the
+hemispheres of a brain, so it entered lh-rh differences too. A label map that differs in a few voxels
+at the edge of the brain moves the box in the same way: **every comparison of single hemispheres made
+before this carries it.** 0.5 mm maps of 19 scans, 38 hemispheres, `CAT_VolThicknessPbt` with its
+defaults:
+
+| | mean shift, padded in x / y / z | largest | scans below 0.005 mm in x, y and z |
+| --- | --- | --- | --- |
+| classic `ornlm()` before the projection | 0.046 / 0.051 / 0.015 mm | 0.274 mm | 0 of 19 |
+| no filter, no thickness taken from CSF | 0.001 / 0.001 / 0.001 mm | 0.008 mm | 17 of 19 |
+| **and label 0 taken as CSF (now)** | 0.001 / 0.001 / 0.001 mm | 0.004 mm | 19 of 19 |
+
+`projection_based_thickness()` replaced its rounded labels by the minimum of themselves and an
+ORNLM-filtered copy. What that did, on labels of exactly 1, 2 and 3:
+
+- **It took all CSF voxels just below 1**, wherever the filter's grid sat, through its Rician term.
+  `pmax()` reads a neighbour only from 1.0 up, so CSF voxels handed on nothing. That is the part worth
+  keeping -- the WM distance of a CSF voxel reaches past the GM/CSF border -- and it is a condition in
+  `pmax()` now (`SEG > CSF`). Without filter and condition the GMT of IXI199 rh is 0.15 mm higher.
+- **It gave grey matter four values 1e-7 apart**, and `pmax()` compares the labels of neighbours: in
+  13% of the pairs of grey matter voxels rounding decided whether a thickness was handed on. The
+  blocks of the filter sit on every second voxel, so the raw thickness had a pattern of two voxels:
+  2.61 mm where x and y are even, 2.13 mm where both are odd (IXI199 rh; 2.80 mm everywhere now).
+- **The subsampled median turned the pattern into a shift of the mean.** It reads every fourth voxel
+  where the extent of the volume can be divided by four -- even positions only, the high ones -- and
+  voxels of all positions where it cannot. Padding by 1 + 1 switches between the two, 2 + 2 or 1 + 3
+  does not. The extent before the padding predicts the direction of the shift in x and y in 66 of 76
+  cases.
+
+What was left in z (HR075 lh 0.007, BUSS02 lh 0.008 mm) came from the orientation field: its noise
+scale is half the largest Hessian norm of the volume, and the edge between label 0 outside of the
+brain mask and the padded label 1 counts as well. Labels below CSF are now taken as CSF
+(`estimate_distances()`), which moves the mean by less than 0.001 mm otherwise.
+
+**The old filter also cost accuracy**, which nobody saw because `correct_thickness` was tuned on top:
+two banks of exactly 3.0 mm with a sulcus between them came out 1.0 mm too thin (0.5 to 1.0 mm,
+differently in the two banks), a shell of 2 to 4 mm by 0.10 to 0.16 mm, growing with the thickness.
+Now the banks are 0.06 mm too thin and the shells a constant 0.08 to 0.09 mm (`correct_thickness` 0;
+with label noise of SD 0.2 0.11 to 0.16 mm, before 0.13 to 0.24 mm). `tests/test_pbt.c` asserts the
+padding, that label 0 and label 1 outside give the same result, and the shell; the binding's smoke
+test the banks. `CAT_VolLayerSmooth` uses the same projection and changes with it.
+Without the filter `CAT_VolThicknessPbt` needs 22% less CPU time (HR075 lh 21.1 -> 16.2 s, 11.5 ->
+10.2 s elapsed, MacBook Air M5).
+
+### The level after the change: `correct_thickness` and the gate
+
+**No default has been changed yet; the numbers below are the case for it.** Through the surface chain
+the final thickness rises by 0.055 mm on average (0.03 to 0.05 mm with AMAP), about half of what the
+raw GMT gains. Old filter -> now, `~/Dropbox/T1` without ADHD200 and BUSS02, both hemispheres, at the
+offsets in use:
+
+| label map (offset in use) | reference (scans) | bias (mm) | MAE | r, vertices | lowest MAE at | no bias at |
+| --- | --- | --- | --- | --- | --- | --- |
+| unified segmentation (-0.05) | CAT26 (17) | -0.225 -> -0.170 | 0.344 -> 0.324 | 0.748 -> 0.751 | +0.10: 0.291 | +0.12 |
+| | FreeSurfer 8 (9) | -0.151 -> -0.096 | 0.451 -> 0.443 | 0.546 -> 0.553 | 0 to +0.05: 0.439 | +0.05 |
+| T1Prep's networks (-0.05) | CAT26 (9) | -0.174 -> -0.125 | 0.357 -> 0.347 | 0.738 -> 0.739 | +0.10: 0.321 | +0.08 |
+| | FreeSurfer 8 (9) | -0.144 -> -0.096 | 0.446 -> 0.441 | 0.566 -> 0.571 | +0.05: 0.436 | +0.05 |
+| T1Prep `--amap` (0.0) | CAT26 (9) | -0.284 -> -0.241 | 0.369 -> 0.344 | 0.721 -> 0.728 | +0.20: 0.283 | +0.24 |
+| | FreeSurfer 8 (9) | -0.234 -> -0.192 | 0.459 -> 0.446 | 0.542 -> 0.551 | +0.15: 0.426 | +0.19 |
+| `CAT_VolSegment -amap` (0.0) | CAT26 (9) | -0.381 -> -0.351 | 0.426 -> 0.402 | 0.766 -> 0.766 | +0.30: 0.253 | +0.35 |
+| | FreeSurfer 8 (9) | -0.336 -> -0.307 | 0.489 -> 0.476 | 0.574 -> 0.574 | +0.25: 0.417 | +0.31 |
+
+- **What is gained is the independence of the box, not agreement with the references.** With the
+  offset that suits each filter best, the MAE is the same within 0.01 mm in every row, and r rises by
+  at most 0.01. yv98 loses in the regions against CAT26 (r 0.59 -> 0.45) and gains at the vertices
+  against FreeSurfer (0.50 -> 0.54).
+- The standard error of the offset without bias is 0.03 to 0.09 mm. **+0.05 suits the unified
+  segmentation and the networks alike, +0.25 both kinds of AMAP** (within 0.008 mm of the lowest MAE
+  of each). On all 17 scans the networks have a bias of -0.171 mm against CAT26 with the new filter,
+  no bias at +0.12 and the lowest MAE at +0.15. The phantom, whose thickness is known, says +0.08. A
+  run with +0.05 instead of -0.05 (9 scans) shifts the final thickness by 0.100 mm: the offset acts as
+  computed.
+- **The library default of 0.25 was never tuned**: it is the "0.5 voxel" of the first version in mm
+  (a550b0e). Without the barrier, on the unified label maps, it is 0.31 / 0.39 mm above CAT26 /
+  FreeSurfer (old filter 0.25 / 0.32). It only reaches callers of `CAT_VolThicknessPbt` and
+  `cat_surf.vol_thickness_pbt` that give no offset: the chain has its own, and cat12 passes
+  `-correct-thickness 0` and adds 0.25 - 0.35 x voxel size itself (`cat_surf_createCS2.m`, `CS4`).
+  cat12's own correction was made for the old filter, so new binaries there raise its thickness.
+- **ADHD200** (CAT26): bias -0.278 -> -0.234, MAE 0.472 -> 0.457, lh-rh -0.048 -> -0.002 (reference
+  -0.036). **BUSS02**, the infant: +0.102 -> +0.240, 0.426 -> 0.460, -0.167 -> -0.016 (-0.064).
+- The difference lh - rh follows CAT26's better (r 0.84 -> 0.89 over 17 scans, most of it one scan,
+  Aarhus: -0.039 -> +0.035 mm, CAT26 +0.050) and FreeSurfer's as before (0.90).
+
+**The gate factor stays at 1.2 in the chain.** Unified label maps, new filter, 9 scans, MAE with the
+offset that suits each factor best:
+
+| `barrier_gmtfactor` | 1.0 | **1.2** | 1.35 | 1.5 |
 | --- | --- | --- | --- | --- |
-| classic `ornlm()` | x | 0.052 mm | 0.123 mm (IXI199 rh: 2.906 -> 2.783) | 12 of 20 |
-| classic `ornlm()` | y | 0.047 mm | 0.104 mm (HR075 lh) | 16 of 20 |
-| only: exactly 1 becomes the next float below 1 | x | 0.001 mm | 0.002 mm | 0 of 20 |
+| MAE, CAT26 / FreeSurfer 8 | 0.297 / 0.442 | **0.288 / 0.439** | 0.289 / 0.441 | 0.293 / 0.445 |
+| r, vertices | 0.705 / 0.516 | 0.748 / 0.553 | 0.762 / 0.563 | 0.768 / 0.564 |
+| vertices above 1.6x the median | 0.09% | 0.08% | 0.48% | 1.40% |
 
-The shift goes either way and differs between the two hemispheres of a brain (ADNI_005 +0.068 /
--0.070), so it enters lh-rh differences too. Two voxels of padding change nothing much (IXI199 rh:
-+0.002): the blocks of the filter sit on every second voxel from the corner of the volume, and
-which CSF voxels fall from exactly 1 to below 1, where `pmax()` no longer reads them, follows that
-grid. Why the mean moves by so much in one hemisphere and hardly in another is not explained.
-Through T1Prep the final thickness of IXI199 rh moves by 0.055 mm where its GMT moves by 0.107. A
-label map that differs in a few voxels at the edge of the brain moves the box in the same way, so
-any comparison of single hemispheres carries this. The step in the last row (see *ORNLM denoising*)
-would remove it; it raises the GMT of IXI199 by 0.06-0.08 mm, so `correct_thickness` has to be tuned
-again.
+r prefers a looser gate, the MAE and the upper tail a tighter one. Of the library default of 1.5 that
+says it is on the loose side.
+
+### What does not work
 
 Three things that do **not** work, all measured rather than assumed:
 
@@ -1804,7 +1883,7 @@ T1Prep, MAE of the thickness in mm:
   infant and the hydrocephalus included) is 0.359 / 0.358 against CAT26, and over nine scans 0.451 /
   0.449 against FreeSurfer 8. A few scans move by 0.02-0.03 mm in either direction, and that is
   mostly not the bias field: the label map moves the crop box of a hemisphere by a voxel, and PBT
-  depends on the box (*Open issue* under *PBT is deterministic now*). In the 18 hemispheres whose
+  depended on the box then (*The box around the hemisphere*). In the 18 hemispheres whose
   box is the same in both runs coarse to fine is 0.002 mm closer to CAT26 (0.3186 -> 0.3165, SD of
   the difference 0.006; better in 12, worse in 5); in the 18 others the difference is +0.003 with
   an SD of 0.015. The table above carries that noise too, and its runs penalised the change of the
@@ -2536,7 +2615,7 @@ Three entry points, and which one a caller uses is not a matter of taste:
 
 | function | estimator | used by |
 | --- | --- | --- |
-| `ornlm()` | classic: the former code, frozen | `projection_based_thickness()`, `CAT_VolAmap -h-ornlm`, `CAT_VolOrnlm -classic` |
+| `ornlm()` | classic: the former code, frozen | `CAT_VolAmap -h-ornlm`, `CAT_VolOrnlm -classic`; until December 2026 PBT |
 | `CAT_Ornlm()` | CAT12's `ornlm_float.c` (08a4dda0, 4f8d0285) | `CAT_VolOrnlm -h`, `CAT_OrnlmAdaptive()` |
 | `CAT_OrnlmAdaptive()` (`Lib/CAT_OrnlmAdaptive.c`) | `cat_vol_ornlm.m`: strength from the noise of the image | `CAT_VolOrnlm` by default |
 
@@ -2551,15 +2630,12 @@ fractions of the image maximum, as h always was here; CAT12 has no such scaling.
 comparison ran in a scratch harness; `tests/test_ornlm.c` keeps the properties (threads,
 no new zeros, the sign, the Rician bias, NaN, single slices) and the classic values.
 
-**The classic estimator stays, and PBT must not leave it.** At PBT's h = 0.005 the classic
-float weights underflow and filter little, while weights relative to the best patch always
-average a block with its best match: `min(SEG, filtered)` changes in 40% of the voxels of the
-GM band with the new estimator. `CAT_VolThicknessPbt` writes the same GMT and PPM files as
-before for both hemispheres of the test subject, with and without `-sulcal-barrier`.
-
-**What the classic filter does for PBT is not denoising, and no other filter replaces it.**
-Measured with the pre-filter exchanged, on a phantom of known thickness (2.0, 2.5, 3.0 mm, noise
-0 to 0.2) and five real hemispheres:
+**PBT does not use any of them.** Until December 2026 `projection_based_thickness()` ran the classic
+filter (h = sigma = 0.005) on its rounded labels, where it did not denoise but lowered the CSF voxels
+below 1 and left rounding differences that the projection turned into tenths of a millimetre -- see
+*The box around the hemisphere does not matter any more*. What an exchange of the filter gave, on a
+phantom of known thickness (2.0, 2.5, 3.0 mm, noise 0 to 0.2, `correct_thickness` 0.25) and five
+hemispheres:
 
 | pre-filter | phantom bias / RMSE (mm) | real: mean thickness against classic | RMS to the own noise-free result (noise 0.05 / 0.10) |
 | --- | --- | --- | --- |
@@ -2568,22 +2644,16 @@ Measured with the pre-filter exchanged, on a phantom of known thickness (2.0, 2.
 | `CAT_Ornlm()`, h 0.005 or 0.02 | +0.43 / 0.435 | +0.20 / +0.21 mm | 0.090 / 0.110 |
 | `CAT_Ornlm()`, sigma = h | -0.43 / 0.70 | -0.85 mm | |
 | `CAT_OrnlmAdaptive()` | as none | as none, bit for bit | |
-| only: voxels of exactly 1 become the next float below 1 | +0.19 / 0.188 | +0.07 mm | 0.084 / 0.103 |
+| **no filter, nothing taken from CSF (now)** | +0.19 / 0.188 | +0.07 mm | 0.084 / 0.103 |
 
-`CAT_OrnlmAdaptive()` returns an error on a label map (it finds no noise to estimate), so
-nothing is filtered. The classic filter is not what makes PBT robust to noise -- without any
-filter the result moves less -- it lowers the labels through its Rician term, and nearly all of
-its effect on the thickness is that CSF voxels of exactly 1 fall below 1: that alone reproduces
-the phantom and two thirds of the change on real hemispheres (+0.07 mm left of +0.22). Replacing
-the filter by that step would be simpler and faster but moves real thickness by 0.05-0.09 mm, so
-`correct_thickness` would have to be tuned again; not done. It would also end the dependence on the
-box around the hemisphere (*Open issue* under *PBT is deterministic now*), the better reason for it.
+`CAT_OrnlmAdaptive()` returns an error on a label map (it finds no noise to estimate), so nothing is
+filtered.
 
 **It is the former code, not a mode of the new one, and has to stay that.** CAT12 runs both
 through the same functions with a flag. Done that way here, the result was the same bit for
 bit with clang and with GCC -O2, but under GCC -O3 on Linux aarch64 0.2% of the voxels moved
 by 1e-8: contraction to fused multiply-adds fell differently on the two forms of the same
-sum (`-ffp-contract=off` made them equal again). PBT turns such differences into tenths of a
+sum (`-ffp-contract=off` made them equal again). PBT turned such differences into tenths of a
 millimetre, so `ornlm_classic()` is the old source with integers changed only (see below).
 It is identical to the code before with clang -O3 on macOS arm64 and with GCC 11 at -O2 and
 -O3 on Linux aarch64 (also -O3 -march=native) and x86-64, where the new estimator equals
