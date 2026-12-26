@@ -1,0 +1,161 @@
+#include "minunit.h"
+#include "CAT_VolPbt.h"
+
+#include <stdlib.h>
+#include <math.h>
+
+#define THICKNESS 3.0 /* mm */
+#define VOXEL 0.5     /* mm */
+
+/* Label from the signed distance to a border in voxels: a ramp of one voxel. */
+static double
+ramp(double d)
+{
+    return d <= -0.5 ? 0.0 : (d >= 0.5 ? 1.0 : d + 0.5);
+}
+
+/* A shell of grey matter around a ball of white matter, both borders with
+   partial volumes; fold > 0 gives the ball bumps of that amplitude in voxels.
+   A few voxels in one corner have label 0, as the background of a hemisphere
+   map of T1Prep or CAT_VolSegment has. */
+static float *
+shell(const int d[3], double radius, double fold)
+{
+    const double pi = 3.14159265358979323846;
+    float *p = (float *)malloc(sizeof(float) * (size_t)(d[0] * d[1] * d[2]));
+    int x, y, z;
+
+    if (!p)
+        return NULL;
+    for (z = 0; z < d[2]; z++)
+        for (y = 0; y < d[1]; y++)
+            for (x = 0; x < d[0]; x++)
+            {
+                const double cx = x - 0.5 * (d[0] - 1), cy = y - 0.5 * (d[1] - 1),
+                             cz = z - 0.5 * (d[2] - 1);
+                const double r = sqrt(cx * cx + cy * cy + cz * cz);
+                const double w = radius + fold * sin(cx * pi / 12.0) *
+                                              sin(cy * pi / 12.0) * sin(cz * pi / 12.0);
+
+                p[x + d[0] * (y + d[1] * z)] =
+                    (float)(1.0 + ramp(w - r) + ramp(w + THICKNESS / VOXEL - r));
+            }
+    for (x = 0; x < 8; x++)
+        p[x] = 0.0f;
+    return p;
+}
+
+/* The volume with n[] voxels of background on both sides of every axis. */
+static float *
+pad(const float *in, const int d[3], const int n[3], int e[3])
+{
+    float *out;
+    int i, x, y, z;
+
+    for (i = 0; i < 3; i++)
+        e[i] = d[i] + 2 * n[i];
+    out = (float *)malloc(sizeof(float) * (size_t)(e[0] * e[1] * e[2]));
+    if (!out)
+        return NULL;
+    for (i = 0; i < e[0] * e[1] * e[2]; i++)
+        out[i] = 1.0f;
+    for (z = 0; z < d[2]; z++)
+        for (y = 0; y < d[1]; y++)
+            for (x = 0; x < d[0]; x++)
+                out[x + n[0] + e[0] * (y + n[1] + e[1] * (z + n[2]))] =
+                    in[x + d[0] * (y + d[1] * z)];
+    return out;
+}
+
+/* Mean thickness of the band (label 1.5 to 2.5), negative on error. */
+static double
+mean_gmt(const float *lab, int d[3], int barrier)
+{
+    const int n = d[0] * d[1] * d[2];
+    double vx[3] = {VOXEL, VOXEL, VOXEL}, sum = 0.0;
+    float *gmt = (float *)malloc(sizeof(float) * (size_t)n);
+    float *ppm = (float *)malloc(sizeof(float) * (size_t)n);
+    CAT_PbtOptions opts;
+    long k = 0;
+    int i;
+
+    CAT_PbtOptionsInit(&opts);
+    opts.sulcal_barrier = barrier;
+    opts.correct_thickness = 0.0;
+    if (gmt && ppm && CAT_VolComputePbt(lab, gmt, ppm, NULL, NULL, d, vx, &opts) == 0)
+    {
+        for (i = 0; i < n; i++)
+            if (lab[i] > 1.5f && lab[i] < 2.5f)
+            {
+                sum += gmt[i];
+                k++;
+            }
+    }
+    free(gmt);
+    free(ppm);
+    return k > 0 ? sum / (double)k : -1.0;
+}
+
+/* Background around the brain is not part of it: one voxel more on both sides
+   of an axis must not move the thickness.  Until the ORNLM filter was taken
+   out of projection_based_thickness() it did, by up to 0.12 mm in a hemisphere
+   and by 0.018 mm here: the filter left a pattern of two voxels in the raw
+   thickness, and the subsampled median reads every fourth voxel of it where a
+   dimension can be divided by four, as here before the padding, and voxels of
+   all positions where it cannot. */
+static void
+test_padding(void)
+{
+    static const int one[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    int d[3] = {96, 96, 96}, e[3], axis, barrier;
+    float *lab = shell(d, 30.0, 4.0), *p;
+    double ref, moved;
+
+    MU_ASSERT("alloc", lab != NULL);
+    if (!lab)
+        return;
+    for (barrier = 0; barrier < 2; barrier++)
+    {
+        ref = mean_gmt(lab, d, barrier);
+        MU_ASSERT("thickness", ref > 1.0 && ref < 5.0);
+        for (axis = 0; axis < 3; axis++)
+        {
+            p = pad(lab, d, one[axis], e);
+            MU_ASSERT("alloc", p != NULL);
+            if (!p)
+                break;
+            moved = mean_gmt(p, e, barrier) - ref;
+            free(p);
+            printf("  padding of axis %d, barrier %d: %+.5f mm of %.3f\n", axis,
+                   barrier, moved, ref);
+            MU_ASSERT("a voxel of background leaves the thickness where it is",
+                      fabs(moved) < 0.002);
+        }
+    }
+    free(lab);
+}
+
+/* A shell of known thickness, without the additive correction. */
+static void
+test_known_thickness(void)
+{
+    int d[3] = {68, 68, 68};
+    float *lab = shell(d, 20.0, 0.0);
+    double t;
+
+    MU_ASSERT("alloc", lab != NULL);
+    if (!lab)
+        return;
+    t = mean_gmt(lab, d, 0);
+    printf("  shell of %.1f mm: %.3f mm\n", THICKNESS, t);
+    MU_ASSERT("the thickness of the shell", fabs(t - THICKNESS) < 0.3);
+    free(lab);
+}
+
+int main(void)
+{
+    MU_RUN_TEST(test_padding);
+    MU_RUN_TEST(test_known_thickness);
+    printf("%d tests run, %d failed\n", tests_run, tests_failed);
+    return tests_failed ? 1 : 0;
+}

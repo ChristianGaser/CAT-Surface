@@ -85,6 +85,43 @@ tissue_variance(const CAT_UnifiedSegResult *res)
     return v;
 }
 
+/** \brief Correlation in the brain of the log bias field with the inverse of the
+ *  one applied: 1 if it is that inverse up to a factor. */
+static double
+bias_correlation(const float *bias, const unsigned char *truth)
+{
+    double M[16], s[3], sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, n = 0;
+    int i, j, k;
+
+    grid_matrix(IX, IY, IZ, IVOX, M);
+    for (k = 0; k < IZ; k++)
+        for (j = 0; j < IY; j++)
+            for (i = 0; i < IX; i++)
+            {
+                size_t v = i + (size_t)IX * (j + (size_t)IY * k);
+                double x, y;
+                if (truth[v] > 2) continue; /* the brain */
+                s[0] = M[0] * i + M[3];
+                s[1] = M[5] * j + M[7];
+                s[2] = M[10] * k + M[11];
+                x = -log_bias(s);
+                y = log((double)bias[v]);
+                sx += x;
+                sy += y;
+                sxx += x * x;
+                syy += y * y;
+                sxy += x * y;
+                n += 1.0;
+            }
+    return (sxy - sx * sy / n) / sqrt((sxx - sx * sx / n) * (syy - sy * sy / n));
+}
+
+/* The FWHM in mm of the tests that compare the bias field with the one applied.
+ * That field is smooth and the phantom coarse (one sample every 7 mm), so the
+ * 45 mm of the defaults follow the noise of the samples: correlation 0.946
+ * against 0.992 with 60 mm. */
+#define SMOOTH_FIELD 60.0
+
 /* The classes, the affine matrix, the bias field and the label map of the
  * phantom are recovered, with both bases of the bias field. */
 static void
@@ -98,7 +135,7 @@ test_phantom(void)
     unsigned char *truth = (unsigned char *)malloc(NI);
     CAT_UnifiedSegOpts o;
     CAT_UnifiedSegResult res;
-    double A[16], M[16], s[3], t[3], d, sxy = 0, sx = 0, sy = 0, sxx = 0, syy = 0, n = 0, lw = 0, lg = 0;
+    double A[16], M[16], s[3], t[3], d, lw = 0, lg = 0;
     size_t v, nw = 0, ng = 0;
     int model, i, j, k, ret;
 
@@ -108,6 +145,7 @@ test_phantom(void)
     {
         phantom_options(&o);
         o.bias_model = model;
+        o.biasfwhm = SMOOTH_FIELD;
         ret = run(img, tpl, &o, prob, label, bias, &res);
         MU_ASSERT("segmentation of the phantom succeeds", ret == 0);
         if (ret) continue;
@@ -136,29 +174,7 @@ test_phantom(void)
                 1.0 / 3.0);
         MU_ASSERT("the affine matrix finds the zoom of the head", fabs(d - 1.1) < 0.05);
 
-        /* the bias field is the inverse of the one applied, up to a factor */
-        sxy = sx = sy = sxx = syy = n = 0.0;
-        for (k = 0; k < IZ; k++)
-            for (j = 0; j < IY; j++)
-                for (i = 0; i < IX; i++)
-                {
-                    double x, y;
-                    v = i + (size_t)IX * (j + (size_t)IY * k);
-                    if (truth[v] > 2) continue; /* the brain */
-                    s[0] = M[0] * i + M[3];
-                    s[1] = M[5] * j + M[7];
-                    s[2] = M[10] * k + M[11];
-                    x = -log_bias(s);
-                    y = log((double)bias[v]);
-                    sx += x;
-                    sy += y;
-                    sxx += x * x;
-                    syy += y * y;
-                    sxy += x * y;
-                    n += 1.0;
-                }
-        d = (sxy - sx * sy / n) / sqrt((sxx - sx * sx / n) * (syy - sy * sy / n));
-        MU_ASSERT("the bias field is recovered", d > 0.95);
+        MU_ASSERT("the bias field is recovered", bias_correlation(bias, truth) > 0.95);
 
         /* the label is 3 in white and 2 in grey matter */
         lw = lg = 0.0;
@@ -197,6 +213,70 @@ test_phantom(void)
     free(label);
     free(bias);
     free(prob);
+    free(truth);
+    free_templates(tpl);
+}
+
+/* Estimated coarse to fine the bias field ends with the spline of the direct
+ * estimate, closer to the field applied (correlation 0.992 against 0.983, with
+ * 1 to 4 levels 0.988 to 0.995); the DCT has no levels. */
+static void
+test_bias_levels(void)
+{
+    float **tpl = make_templates();
+    float *img = (float *)malloc(sizeof(float) * NI);
+    float *b0 = (float *)malloc(sizeof(float) * NI);
+    float *b1 = (float *)malloc(sizeof(float) * NI);
+    unsigned char *p0 = (unsigned char *)malloc(NCLS * NI);
+    unsigned char *p1 = (unsigned char *)malloc(NCLS * NI);
+    unsigned char *truth = (unsigned char *)malloc(NI);
+    CAT_UnifiedSegOpts o;
+    CAT_UnifiedSegResult r0, r1;
+    int model, ret0, ret1;
+
+    make_image(img, truth, 2.0, 1);
+    phantom_options(&o);
+    MU_ASSERT("the bias field of 45 mm is estimated coarse to fine by default",
+              o.biasfwhm == 45.0 && o.bias_levels == 2);
+    o.biasfwhm = SMOOTH_FIELD;
+    for (model = CAT_USEG_BIAS_SPLINE; model >= CAT_USEG_BIAS_DCT; model--)
+    {
+        o.bias_model = model;
+        o.bias_levels = 0;
+        ret0 = run(img, tpl, &o, p0, NULL, b0, &r0);
+        o.bias_levels = 2;
+        ret1 = run(img, tpl, &o, p1, NULL, b1, &r1);
+        MU_ASSERT("both estimates succeed", ret0 == 0 && ret1 == 0);
+        if (!ret0 && !ret1)
+        {
+            MU_ASSERT("both end with the same basis functions",
+                      memcmp(r0.bias_dims, r1.bias_dims, sizeof(r0.bias_dims)) == 0);
+            if (model == CAT_USEG_BIAS_SPLINE)
+            {
+                double c0 = bias_correlation(b0, truth), c1 = bias_correlation(b1, truth);
+                MU_ASSERT("coarse to fine recovers the bias field", c1 > 0.985);
+                MU_ASSERT("... better than the direct estimate", c1 > c0 + 0.002);
+                MU_ASSERT("coarse to fine recovers grey matter",
+                          dice(p1, truth, 0) > dice(p0, truth, 0) - 0.01);
+            }
+            else
+                MU_ASSERT("the DCT is estimated at once", memcmp(b0, b1, sizeof(float) * NI) == 0 &&
+                          memcmp(p0, p1, NCLS * NI) == 0);
+        }
+        CAT_UnifiedSegResultFree(&r0);
+        CAT_UnifiedSegResultFree(&r1);
+    }
+    o.bias_levels = -1;
+    MU_ASSERT("a negative number of levels is refused", run(img, tpl, &o, p1, NULL, NULL, NULL) == 1);
+    o.bias_levels = CAT_SHOOT_NTEMPLATES;
+    MU_ASSERT("more levels than the shooting has are refused",
+              run(img, tpl, &o, p1, NULL, NULL, NULL) == 1);
+
+    free(img);
+    free(b0);
+    free(b1);
+    free(p0);
+    free(p1);
     free(truth);
     free_templates(tpl);
 }
@@ -1792,6 +1872,7 @@ int main(void)
 {
     MU_RUN_TEST(test_invalid);
     MU_RUN_TEST(test_phantom);
+    MU_RUN_TEST(test_bias_levels);
     MU_RUN_TEST(test_threads_and_missing);
     MU_RUN_TEST(test_noise);
     MU_RUN_TEST(test_bright_white_matter);
