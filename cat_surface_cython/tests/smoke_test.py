@@ -213,7 +213,8 @@ def test_sulcal_barrier():
     def run(vol, barrier, gmtmax=0.0):
         g, ppm, _, _ = cat_surf.vol_thickness_pbt(vol, voxelsize=vx,
                                                   sulcal_barrier=barrier,
-                                                  barrier_gmtmax=gmtmax)
+                                                  barrier_gmtmax=gmtmax,
+                                                  correct_thickness=0.0)
         prof = ppm[24:41, 32, 32]
         xs = [24 + i for i in range(len(prof) - 1)
               if (prof[i] - 0.5) * (prof[i + 1] - 0.5) < 0]
@@ -238,13 +239,23 @@ def test_sulcal_barrier():
     gf_off, pf_off, xf_off = run(build(False), False)
     gf_on, pf_on, xf_on = run(build(False), True, gmtmax=5.0)
 
+    # The truth is known: a bank has 6 voxels (3.0 mm), half of the fused band
+    # 8 (4.0 mm).  Until the ORNLM filter was taken out of PBT the segmented
+    # banks came out 1 mm too thin.
+    check("the banks have their thickness, the left as the right",
+          abs(g_off[27, 32, 32] - 3.0) < 0.1 and
+          abs(g_off[36, 32, 32] - g_off[27, 32, 32]) < 0.01,
+          f"{g_off[27, 32, 32]:.2f}, {g_off[36, 32, 32]:.2f} vs 3.00")
     check("fusing the banks overestimates the thickness",
-          gf_off[27, 32, 32] > g_off[27, 32, 32] + 1.0,
+          gf_off[27, 32, 32] > g_off[27, 32, 32] + 0.9,
           f"{gf_off[27, 32, 32]:.2f} vs {g_off[27, 32, 32]:.2f}")
     check("the barrier recovers it",
           abs(gf_on[27, 32, 32] - g_off[27, 32, 32]) < 0.3,
           f"{gf_on[27, 32, 32]:.2f} vs {g_off[27, 32, 32]:.2f}")
-    check("and never inflates a thickness", bool((gf_on <= gf_off + 1e-4).all()))
+    # in the cortex; what is filled in around it may move by a few um
+    band = build(False) == 2.0
+    check("and never inflates a thickness",
+          bool((gf_on <= gf_off + 1e-4)[band].all()))
     check("the central surfaces move back apart",
           len(xf_on) == 2 and len(xf_off) == 2 and
           (xf_on[1] - xf_on[0]) > (xf_off[1] - xf_off[0]),
@@ -275,15 +286,21 @@ def test_barrier_gate_scales_with_thickness():
     # The same factor has to work on both a thin and a thick cortex, because
     # the threshold it produces is derived from each one separately.  A fixed
     # millimetre gate can only be right for the thickness it was tuned on.
+    # Measured in the cortex away from the rim of the banks: the gap takes one
+    # voxel (0.5 mm) of every bank, which is what fusing them adds.
+    def middle(gmt, vol):
+        inner = (slice(None), slice(22, 42), slice(22, 42))
+        return gmt[inner][vol[inner] == 2.0].mean()
+
     for bank, label in ((3, "thin"), (6, "thick")):
         g_ok, _, _, _ = cat_surf.vol_thickness_pbt(banks(bank, False), voxelsize=vx)
         g_off, _, _, _ = cat_surf.vol_thickness_pbt(banks(bank, True), voxelsize=vx)
         g_on, _, _, _ = cat_surf.vol_thickness_pbt(banks(bank, True), voxelsize=vx,
                                                    sulcal_barrier=True)
-        ref = g_ok[g_ok > 0.3].mean()
-        bad = g_off[g_off > 0.3].mean()
-        fixed = g_on[g_on > 0.3].mean()
-        check(f"{label} cortex: fusing overestimates", bad > ref + 0.2,
+        ref = middle(g_ok, banks(bank, False))
+        bad = middle(g_off, banks(bank, True))
+        fixed = middle(g_on, banks(bank, True))
+        check(f"{label} cortex: fusing overestimates", bad > ref + 0.4,
               f"{bad:.2f} vs {ref:.2f}")
         check(f"{label} cortex: the derived gate still catches it",
               abs(fixed - ref) < abs(bad - ref),
