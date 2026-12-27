@@ -281,7 +281,9 @@ responses first, so raise it while watching the map rather than blind.
 `scripts/CAT_Preprocess` runs `CAT_VolSegment` and then `CAT_SurfEstimate` for
 both hemispheres at once on any number of T1 images, several images in
 parallel, and writes the results to `mri/`, `surf/` and `report/` with T1Prep's
-names. Like the shell script of T1Prep it takes the binaries for the system and
+names. The label map is refined by local adaptive segmentation and AMAP
+(`-amap`), unlike the default of `CAT_VolSegment` itself; `--no-amap` leaves them
+out. Like the shell script of T1Prep it takes the binaries for the system and
 processor from `bin/<system>` beside its own folder (`MacOS`, `MacOSIntel`,
 `Linux`, `LinuxARM64`, `Windows`), else from the PATH or `--bin-dir`; the
 templates and atlases come from `data/` beside its folder, where it downloads
@@ -296,7 +298,7 @@ scripts/CAT_Preprocess --out-dir results --multi -1 sub-*.nii.gz
 ```
 
 `--multi -1` (the default) runs as many images at once as half the cores and
-the memory allow (`--min-memory`, 8 GB per image by default: the segmentation
+the memory allow (`--min-memory`, 6 GB per image by default: the segmentation
 needs about 6 GB, because its working grid has 0.5 mm voxels whatever the image,
 and the two hemispheres together about 3 GB). Ctrl-C stops every running tool. `--help`
 lists the options.

@@ -129,7 +129,8 @@ so a new option of either tool fails it until the mirror has it. `CAT_VolSegment
 `CAT_SegmentAmap()` and the `-las` options of `CAT_VolUnifiedSeg` have no binding yet.
 
 The surface chain has both layers too (`cat_surf/_chain.pyx`): `cat_surf.surf_estimate`,
-`surf_estimate_defaults`, `surf_estimate_barrier_reference`, the quality measures
+`surf_estimate_defaults` (`amap=True`: the thickness correction of `-amap`),
+`surf_estimate_barrier_reference`, the quality measures
 `glued_sulci` and `thickness_shape`, and `cat_surf.cli.surf_estimate`, **which is what T1Prep
 calls** -- a change of its keywords, step names or returned dict breaks T1Prep. `step(name,
 seconds)` is called at the begin (`seconds` None) and the end of every step; an exception it
@@ -148,8 +149,8 @@ defer to them: `n_avgs` 5, `n_median_filter` 0, `median_subsample` 2, `sulcal_wi
 `barrier_gmtfactor` 1.5, `barrier_q` 0.7. `sulcal_barrier` itself defaults to **off**, as
 `CAT_PpmSulciOpts::strength` does, so the correction stays out of the way until asked for.
 `correct_thickness` is deliberately left at its old default: it compensates the border shift
-of whichever segmentation produced the label map, so it is a per-pipeline value (0.0 for
-AMAP, -0.05 otherwise in T1Prep) that no single library default can express.
+of whichever segmentation produced the label map, so it is a per-pipeline value (+0.25 for
+AMAP, -0.05 otherwise in the surface chain) that no single library default can express.
 
 
 The buried sulcus is created in the **distance map**, not at marching cubes. Where the
@@ -373,12 +374,29 @@ Without the filter `CAT_VolThicknessPbt` needs 22% less CPU time (HR075 lh 21.1 
 
 ### The level after the change: `correct_thickness` and the gate
 
-**No default has been changed yet; the numbers below are the case for it.** Through the surface chain
-the final thickness rises by 0.055 mm on average (0.03 to 0.05 mm with AMAP), about half of what the
-raw GMT gains. Old filter -> now, `~/Dropbox/T1` without ADHD200 and BUSS02, both hemispheres, at the
-offsets in use:
+**For AMAP the offset is +0.25 since the version after cat-surf 1.2.7**
+(`CAT_SURFEST_CORRECT_THICKNESS_AMAP`: `CAT_SurfEstimate -amap`, the mirror's `amap=True`, and so
+T1Prep's `--amap`, which gets 0.25 mm thicker with that cat-surf whatever its own version). The
+other two defaults the numbers below speak for, +0.05 for the other label maps and 0.08 in the
+library, are unchanged. `scripts/CAT_Preprocess` with AMAP (its default now) against the same
+script without it, final thickness at the vertices of the reference, IXI199, HR075, 002 and
+ADNI_014 -- four of the nine scans the offset was read from, so no independent test:
 
-| label map (offset in use) | reference (scans) | bias (mm) | MAE | r, vertices | lowest MAE at | no bias at |
+| | CAT26: bias / MAE / r | FreeSurfer 8: bias / MAE / r |
+| --- | --- | --- |
+| no AMAP, -0.05 | -0.151 / 0.267 / 0.821 | -0.102 / 0.423 / 0.596 |
+| **AMAP, +0.25** | -0.129 / 0.222 / 0.817 | -0.071 / 0.402 / 0.604 |
+| AMAP, 0 as before (computed) | -0.379 / 0.395 / 0.817 | -0.321 / 0.467 / 0.604 |
+
+The MAE falls on 4 of 4 against CAT26 and on 3 of 4 against FreeSurfer (ADNI_014 0.426 -> 0.427).
+What AMAP costs there: 5 to 60 ml of grey matter go to CSF and white matter (002: 632 -> 572 ml),
+and on 002 the glued fraction rises from 0.5 / 0.8% to 1.3 / 1.2% (unchanged on the other three).
+
+**What the new filter did to the level.** Through the surface chain the final thickness rises by
+0.055 mm on average (0.03 to 0.05 mm with AMAP), about half of what the raw GMT gains. Old filter ->
+now, `~/Dropbox/T1` without ADHD200 and BUSS02, both hemispheres, at the offsets then in use:
+
+| label map (offset then in use) | reference (scans) | bias (mm) | MAE | r, vertices | lowest MAE at | no bias at |
 | --- | --- | --- | --- | --- | --- | --- |
 | unified segmentation (-0.05) | CAT26 (17) | -0.225 -> -0.170 | 0.344 -> 0.324 | 0.748 -> 0.751 | +0.10: 0.291 | +0.12 |
 | | FreeSurfer 8 (9) | -0.151 -> -0.096 | 0.451 -> 0.443 | 0.546 -> 0.553 | 0 to +0.05: 0.439 | +0.05 |
@@ -3107,6 +3125,11 @@ wrapper around `CAT_Segment()`, and its options are deliberately few: the output
 with T1Prep's settings and on T1Prep's working grid (next section), the other stages with
 their library defaults; whoever needs another setting chains the single tools.
 
+**Without `-amap` LAS changes no result.** Only AMAP and the `-las` output read the LAS image;
+label map, class maps and hemisphere maps come from the unified segmentation, so LAS does not
+even run by default (`"las": {"done": 0}` in the report). `-no-las` without one of the two is
+therefore refused; it used to be accepted and to change nothing.
+
 **With `grid` 0, `denoise` 0 and without AMAP it is the chain of the single tools bit for
 bit**, given the same options. On IXI199 the label map,
 corrected image, `iy` and LAS image equal the files of `CAT_VolUnifiedSeg` and `CAT_VolLas`
@@ -3723,8 +3746,14 @@ Things that are easy to break:
   started with `&` from a non-interactive shell is ignored on entry and cannot be trapped.
 - **Memory.** Peak RSS on the MacBook Air M5: segmentation 5.2-6.2 GB whatever the image, because
   every stage runs on the 0.5 mm working grid (with `-grid 0`: 2.55 GB at 1 mm, 7.0 GB at 0.5 mm);
-  one hemisphere 1.4 GB. `--min-memory` is 8 GB per job; `--multi -1` takes the smaller of half
+  one hemisphere 1.4 GB. `--min-memory` is 6 GB per job; `--multi -1` takes the smaller of half
   the cores and the memory divided by it.
+- **AMAP is on in the script (`--no-amap`), off in `CAT_VolSegment`.** `CAT_SurfEstimate` has to
+  know which it was: the thickness correction is +0.25 mm with `-amap` and -0.05 mm without, so a
+  wrong flag moves the thickness by 0.3 mm. With `--no-seg` the script therefore reads
+  `"amap": {"done": ...}` in `report/CATseg_<name>.json` of the run that made the hemisphere maps
+  (`maps_from_amap()`) and ignores its own option; without that report it takes the option and
+  says so. The `mwp` and `rp` maps are AMAP's too.
 - Exit status 2 of `CAT_SurfEstimate` (no spherical map) is a warning, not a failure; the
   hemisphere maps are removed after the surfaces unless `--hemi` is given or the surfaces failed
   (then they are kept for a rerun with `--no-seg`).
