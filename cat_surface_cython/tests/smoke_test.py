@@ -3197,6 +3197,10 @@ def test_surf_estimate_defaults():
           d == dict(vessel=True, median_filter=1, pre_fwhm=2.0,
                     correct_thickness=-0.05, pial_white=True,
                     correct_folding=True, sphere=True), str(d))
+    refined = cat_surf.surf_estimate_defaults(amap=True)
+    check("a label map that AMAP refined takes another thickness correction, "
+          "and nothing else",
+          refined == {**d, "correct_thickness": 0.25}, str(refined))
     params = inspect.signature(cat_surf.surf_estimate).parameters
     check("every default is a keyword of surf_estimate that is None",
           all(k in params and params[k].default is None for k in d))
@@ -3315,6 +3319,19 @@ def test_cli_surf_estimate():
               info["removed"] == [path("a.sphere.gii")] and
               not os.path.exists(path("a.sphere.gii")) and
               len(cat_surf.read_surface(path("a.central.gii"))[0]) == info["n_vertices"])
+
+        # -amap: the thickness correction of a label map that AMAP refined
+        fast = dict(pial_white=False, pbt_file=path("e.pbt"))
+        cli.surf_estimate(path("small.nii"), **fast)
+        plain = cat_surf.read_values(path("e.pbt"))
+        cli.surf_estimate(path("small.nii"), amap=True, **fast)
+        refined = cat_surf.read_values(path("e.pbt"))
+        direct = cat_surf.surf_estimate((small, small_affine), pial_white=False, sphere=False,
+                                        correct_thickness=0.25)["pbt"]
+        check("amap=True is a thickness correction of 0.25 instead of -0.05 mm",
+              np.array_equal(refined, direct.astype(np.float32)) and
+              abs(refined.mean() - plain.mean() - 0.3) < 0.03,
+              f"{refined.mean() - plain.mean():.3f}")
 
         for name, call, errors in (
                 ("no output", lambda: cli.surf_estimate(lab), (ValueError,)),

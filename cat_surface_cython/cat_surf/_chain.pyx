@@ -205,9 +205,17 @@ cdef double _barrier_reference(VolumeHandle vh,
 # ===================================================================
 # The chain  (mirrors CAT_SurfEstimate)
 # ===================================================================
-def surf_estimate_defaults():
+def surf_estimate_defaults(amap=False):
     """
     The defaults of :func:`surf_estimate`.
+
+    Parameters
+    ----------
+    amap : bool
+        The settings for a label map that AMAP refined, as ``CAT_SurfEstimate
+        -amap`` has them: ``correct_thickness`` is then
+        ``CAT_SURFEST_CORRECT_THICKNESS_AMAP``.  :func:`surf_estimate` does
+        not know how its label map was made, so the value has to be given.
 
     Returns
     -------
@@ -217,6 +225,8 @@ def surf_estimate_defaults():
     """
     cdef C.CAT_SurfEstimateOptions o
     C.CAT_SurfEstimateOptionsInit(&o)
+    if amap:
+        o.correct_thickness = C.CAT_SURFEST_CORRECT_THICKNESS_AMAP
     return {
         "vessel": bool(o.vessel),
         "median_filter": o.median_filter,
@@ -298,8 +308,9 @@ def surf_estimate(label, contra=None, initial=None, template=None, *,
     pre_fwhm : float, optional
         FWHM in mm of the smoothing before marching cubes.
     correct_thickness : float, optional
-        Additive thickness correction of PBT in mm; 0 for a label map that
-        AMAP refined.
+        Additive thickness correction of PBT in mm.  The default is that of
+        a label map AMAP did not refine; for one it did, give
+        ``surf_estimate_defaults(amap=True)["correct_thickness"]``.
     pial_white : bool, optional
         Make the pial and white surfaces and replace the central surface by
         their average.

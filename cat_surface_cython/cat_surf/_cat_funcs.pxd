@@ -859,6 +859,8 @@ cdef extern from "CAT_SurfaceQA.h":
 # CAT_SurfaceChain.h — surfaces and thickness of one hemisphere as one chain
 # ---------------------------------------------------------------------------
 cdef extern from "CAT_SurfaceChain.h":
+    double CAT_SURFEST_CORRECT_THICKNESS_AMAP
+
     ctypedef int (*CAT_SurfEstimateStepFn)(const char *name, double seconds,
                                            void *data) noexcept
 

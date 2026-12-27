@@ -117,6 +117,7 @@ from cat_surf import (
     surf_ratio as _surf_ratio,
     surf_fractal_dimension as _surf_fractal_dimension,
     surf_estimate as _surf_estimate,
+    surf_estimate_defaults as _surf_estimate_defaults,
     SurfEstimateError,
 )
 from cat_surf._chain import (
@@ -309,7 +310,9 @@ def surf_estimate(label_file, central_file=None, pial_file=None,
         ``-pre-fwhm`` and ``-median-filter``; None for the library defaults
         (:func:`cat_surf.surf_estimate_defaults`).
     amap : bool
-        ``-amap``: the label map was refined by AMAP.
+        ``-amap``: the label map was refined by AMAP, which takes another
+        additive thickness correction
+        (``surf_estimate_defaults(amap=True)``).
     vessel, pial_white, correct_folding : bool, optional
         False for ``-no-vessel``, ``-no-pial-white``, ``-no-correct-folding``.
     step : callable, optional
@@ -382,7 +385,10 @@ def surf_estimate(label_file, central_file=None, pial_file=None,
             contra=None if contra_file is None else os.fspath(contra_file),
             initial=initial, template=template, vessel=vessel,
             median_filter=median_filter, pre_fwhm=pre_fwhm,
-            correct_thickness=0.0 if amap else None, pial_white=pial_white,
+            correct_thickness=(
+                _surf_estimate_defaults(amap=True)["correct_thickness"]
+                if amap else None),
+            pial_white=pial_white,
             correct_folding=correct_folding,
             sphere=sphere_file is not None or registration,
             volumes=any(path is not None for path in volumes.values()),
