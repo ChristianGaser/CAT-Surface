@@ -6,10 +6,10 @@
 # CAT-Surface binaries of the system it runs on, without Python:
 #
 #   CAT_VolSegment     unified segmentation with geodesic shooting on a 0.5 mm
-#                      grid in template space, as T1Prep --unified-seg runs it
-#                      (with --amap also local adaptive segmentation and AMAP),
-#                      the modulated warped GM/WM maps and the two hemisphere
-#                      maps on 0.5 mm voxels;
+#                      grid in template space, as T1Prep --unified-seg runs
+#                      it, local adaptive segmentation and AMAP (not with
+#                      --no-amap), the modulated warped GM/WM maps and the two
+#                      hemisphere maps on 0.5 mm voxels;
 #   CAT_SurfEstimate   per hemisphere, both at once: PBT thickness with the
 #                      sulcal barrier, central, pial and white surfaces, the
 #                      folding-corrected thickness, area, spherical
@@ -50,7 +50,7 @@ save_pial_white=1       # pial and white surfaces
 save_mwp=1              # modulated warped GM/WM
 save_rp=0               # affine-registered GM/WM
 save_hemi=0             # keep the hemisphere maps after the surfaces
-use_amap=0              # AMAP after LAS
+use_amap=1              # AMAP after LAS
 correct_folding=1       # folding correction of the thickness
 vessel=1                # blood-vessel correction before PBT
 pre_fwhm=2              # smoothing before marching cubes, mm
@@ -143,8 +143,8 @@ Segmentation, cortical surfaces and thickness of T1-weighted images with the
 CAT-Surface binaries of this system:
 
   CAT_VolSegment     unified segmentation with geodesic shooting as T1Prep
-                     --unified-seg runs it (with --amap also local adaptive
-                     segmentation and AMAP), modulated warped GM/WM and the
+                     --unified-seg runs it, local adaptive segmentation and
+                     AMAP (not with --no-amap), modulated warped GM/WM and the
                      hemisphere maps;
   CAT_SurfEstimate   per hemisphere, both at once: PBT thickness, central,
                      pial and white surfaces, folding-corrected thickness,
@@ -186,9 +186,14 @@ Options:
                         together. [default: ${min_memory}]
   --threads <n>         Threads of each segmentation; 0: the cores divided by
                         the number of jobs. [default: ${threads}]
-  --amap                Refine the label map by AMAP after LAS.
+  --no-amap             No local adaptive segmentation and no AMAP: the label
+                        map of the unified segmentation, as T1Prep
+                        --unified-seg has it without --amap.
   --no-seg              No segmentation: surfaces from the hemisphere maps of
-                        an earlier run with --hemi.
+                        an earlier run with --hemi. Whether AMAP refined them,
+                        which sets the thickness correction, is read from
+                        report/CATseg_<name>.json; without that file they
+                        count as refined unless --no-amap is given.
   --no-surf             No surfaces.
   --no-sphere-reg       No sphere, spherical registration or surface atlases.
   --no-pial-white       No pial and white surfaces.
@@ -306,7 +311,8 @@ parse_args()
                 median_filter=$val ;;
             --bin-dir) bin_dir=$val ;;
             --data-dir) data_dir=$val ;;
-            --amap) use_amap=1 ;;
+            --amap) use_amap=1 ;; # the default
+            --no-amap) use_amap=0 ;;
             --no-seg|--no-segmentation) estimate_seg=0 ;;
             --no-surf) estimate_surf=0 ;;
             --no-sphere-reg|--no-sphere) estimate_spherereg=0 ;;
@@ -675,6 +681,18 @@ stop_children()
     exit 143
 }
 
+# Whether AMAP refined the hemisphere maps of an image: 0 yes, 1 no.  The
+# thickness correction depends on it, so with --no-seg the report of the run
+# that made the maps decides and not the options of this one.
+maps_from_amap()
+{
+    if [ $estimate_seg -eq 0 ] && [ -f "$1" ]; then
+        grep -q '"amap": {"done": 1' "$1"
+    else
+        [ $use_amap -eq 1 ]
+    fi
+}
+
 # One hemisphere; runs as a background job of process_image.
 # Exit status: 0, 1 failed, 2 surfaces but no sphere.
 surface_hemi()
@@ -713,7 +731,7 @@ surface_hemi()
     fi
     [ $correct_folding -eq 1 ] || cmd+=(-no-correct-folding)
     [ $vessel -eq 1 ] || cmd+=(-no-vessel)
-    [ $use_amap -eq 1 ] && cmd+=(-amap)
+    maps_from_amap "${report}/CATseg_${name}.json" && cmd+=(-amap)
     if [ $debug -eq 1 ]; then
         cmd+=(-gmt "${mri}/${h}.thickness.${name}.${nii_ext}"
               -ppm "${mri}/${h}.ppm.${name}.${nii_ext}"
@@ -794,6 +812,12 @@ process_image()
                 return 1
             fi
         done
+
+        if [ $estimate_seg -eq 0 ] && [ ! -f "${report}/CATseg_${name}.json" ]; then
+            t="refined by AMAP; if they are not, use --no-amap"
+            [ $use_amap -eq 1 ] || t="not refined by AMAP"
+            echo "${YELLOW}  ${name}: no ${report}/CATseg_${name}.json: the hemisphere maps count as ${t}${NC}"
+        fi
 
         # both hemispheres at once, each with a log of its own
         t=$(date +%s)
