@@ -134,8 +134,8 @@ static ArgvInfo argTable[] = {
     {"-median-filter", ARGV_INT, (char *)1, (char *)&opts.median_filter,
      "Median-filter passes of PBT and marching cubes against topology artefacts."},
     {"-amap", ARGV_CONSTANT, (char *)1, (char *)&amap,
-     "The label map was refined by AMAP: no additive thickness correction "
-     "(-0.05 mm otherwise)."},
+     "The label map was refined by AMAP, whose cortex is thinner: additive "
+     "thickness correction of 0.25 mm (-0.05 mm otherwise)."},
     {"-no-vessel", ARGV_CONSTANT, (char *)1, (char *)&no_vessel,
      "No blood-vessel correction of the label map before PBT."},
     {"-no-pial-white", ARGV_CONSTANT, (char *)1, (char *)&no_pial_white,
@@ -342,7 +342,7 @@ int main(int argc, char *argv[])
         cat_usage_error(argv[0], &usage, "-median-filter must be 0 or more");
 
     if (amap)
-        opts.correct_thickness = 0.0;
+        opts.correct_thickness = CAT_SURFEST_CORRECT_THICKNESS_AMAP;
     opts.vessel = !no_vessel;
     opts.pial_white = !no_pial_white;
     opts.correct_folding = !no_correct_folding;

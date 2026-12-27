@@ -33,10 +33,15 @@ extern "C"
 #endif
 
 /** Additive PBT thickness correction in mm for a label map that AMAP did not
-    refine (T1Prep's value; it is 0 for AMAP).  It compensates the border shift
-    of the segmentation that produced the label map, so it belongs to the
-    pipeline, not to PBT -- which is why CAT_PbtOptionsInit() keeps its own. */
+    refine (T1Prep's value).  It compensates the border shift of the
+    segmentation that produced the label map, so it belongs to the pipeline,
+    not to PBT -- which is why CAT_PbtOptionsInit() keeps its own. */
 #define CAT_SURFEST_CORRECT_THICKNESS (-0.05)
+
+/** The same for a label map that AMAP refined, whose cortex is thinner.  Its
+    error against CAT26 and FreeSurfer 8 is lowest at 0.15 to 0.30 mm; it was
+    0 up to cat-surf 1.2.7.  See CLAUDE.md. */
+#define CAT_SURFEST_CORRECT_THICKNESS_AMAP 0.25
 
 /** Gate of the sulcal barrier as a multiple of the reference thickness
     (T1Prep's value; the library default of PBT is 1.5).  On 8 hemispheres
@@ -83,7 +88,8 @@ extern "C"
                                        marching cubes (default 2) */
         double correct_thickness; /**< additive PBT thickness correction in mm
                                        (default CAT_SURFEST_CORRECT_THICKNESS;
-                                       0 for a label map refined by AMAP) */
+                                       CAT_SURFEST_CORRECT_THICKNESS_AMAP for
+                                       a label map refined by AMAP) */
         double barrier_ref_contra; /**< reference thickness of the other
                                        hemisphere in mm, from
                                        CAT_SurfEstimateBarrierReference(); both

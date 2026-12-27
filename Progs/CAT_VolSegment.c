@@ -88,7 +88,7 @@ static ArgvInfo argTable[] = {
 
     {NULL, ARGV_HELP, NULL, NULL, "Stages:"},
     {"-no-las", ARGV_CONSTANT, (char *)1, (char *)&no_las,
-     "Global instead of local intensity normalisation: one level per tissue for\n\t\t\tthe whole image."},
+     "Global instead of local intensity normalisation for -amap and -las, one of\n\t\t\twhich it needs: nothing else reads the normalised image."},
     {"-amap", ARGV_CONSTANT, (char *)1, (char *)&opts.amap,
      "AMAP: the label map of the unified segmentation is refined with AMAP."},
 
@@ -185,6 +185,9 @@ int main(int argc, char *argv[])
         cat_usage_error(argv[0], &usage, "-lh and -rh need -atlas");
     if (guard_file && !atlas_file)
         cat_usage_error(argv[0], &usage, "-guard needs -atlas");
+    if (no_las && !opts.amap && !las_file)
+        cat_usage_error(argv[0], &usage,
+                        "-no-las needs -amap or -las: without them no local normalisation runs");
     if (!isfinite(opts.vox) || opts.vox < 0.0 ||
         (opts.vox > 0.0 && opts.vox < CAT_SEGMENT_VOX_MIN))
         cat_usage_error(argv[0], &usage, "-vox must be 0 or at least 0.1");
