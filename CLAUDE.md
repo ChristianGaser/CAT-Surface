@@ -3818,7 +3818,7 @@ registration and bias correction that make it are not ported.
 
 On HR075 (masked with its label, not registered) 13 of 14.5 million rounded labels differ from
 T1Prep's with torch, as many as between T1Prep's own two backends (10); CSF, GM and WM agree to
-0.0001 ml. It takes 53 s on four cores of a 2.1 GHz Xeon, against 247 s with torch, and
+0.0001 ml. It takes 40 s on four cores of a 2.1 GHz Xeon, against 146-162 s with torch, and
 3.0 GB, nearly all of it for the coarse network.
 
 - **The last nine patches run on the first nine networks, mirrored** in and out. The corners in
