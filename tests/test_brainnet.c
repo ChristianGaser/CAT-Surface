@@ -715,7 +715,9 @@ test_segment(void)
 
 /* CAT_Segment() with the networks: a brain without its head, stored inferior,
    left, posterior.  The label map, the corrected image and the volumes come back
-   on the grid of the image.  The templates have the grid of CAT's. */
+   on the grid of the image, the deformation leads from there to the templates and
+   back, and the atlas splits the brain into its halves.  The templates have the
+   grid of CAT's. */
 static void
 test_chain(void)
 {
@@ -726,9 +728,13 @@ test_chain(void)
     float *img = (float *)malloc(sizeof(float) * n), *stored = (float *)malloc(sizeof(float) * n);
     float *label = (float *)malloc(sizeof(float) * n), *corr = (float *)malloc(sizeof(float) * n);
     float *tpl = (float *)malloc(sizeof(float) * NCLS * nt), *ras = (float *)malloc(sizeof(float) * n);
+    float *y = (float *)malloc(sizeof(float) * 3 * nt), *iy = (float *)malloc(sizeof(float) * 3 * n);
+    float *jac = (float *)malloc(sizeof(float) * nt);
     unsigned char *mask = (unsigned char *)calloc(n, 1);
+    unsigned short *atlas = (unsigned short *)calloc(nt, sizeof(unsigned short));
     double M[16], M2[16], c[3], t[3], p[NCLS], ml[3] = {0.0, 0.0, 0.0}, off = 0.0, in = 0.0;
-    double m[2] = {0.0, 0.0}, q[2] = {0.0, 0.0};
+    double m[2] = {0.0, 0.0}, q[2] = {0.0, 0.0}, W[16], worst = 0.0, iworst = 0.0;
+    double jmin = HUGE_VAL, jmax = -HUGE_VAL;
     CAT_SegmentPriors priors;
     CAT_SegmentResult res;
     CAT_SegmentOpts opts;
@@ -748,7 +754,18 @@ test_chain(void)
         phantom(1.5 * i + priors.tmat[3], 1.5 * j + priors.tmat[7], 1.5 * l + priors.tmat[11], p);
         for (k = 0; k < NCLS; k++)
             tpl[k * nt + v] = (float)((p[k] + 1e-4) / (1.0 + NCLS * 1e-4));
+        /* white matter and cortex of either side, as aseg numbers them */
+        if (p[0] + p[1] > 0.5)
+            atlas[v] = (unsigned short)(((p[1] > p[0]) ? 2 : 3) + ((i < 56) ? 0 : 39));
     }
+    priors.atlas = atlas;
+    memcpy(priors.adims, td, sizeof(td));
+    for (r = 0; r < 3; r++)
+    {
+        priors.a_world2vox[5 * r] = 1.0 / 1.5;
+        priors.a_world2vox[4 * r + 3] = -priors.tmat[4 * r + 3] / 1.5;
+    }
+    priors.a_world2vox[15] = 1.0;
     for (k = 0; k < CAT_SHOOT_NTEMPLATES; k++)
         priors.templates[k] = tpl;
     /* white and grey matter and CSF with a field; the stand-ins call what is
@@ -778,10 +795,15 @@ test_chain(void)
     opts.denoise = 0;
     opts.uniseg.skullstripped = 1; /* the mask is what holds data */
     opts.net = &net;
+    opts.dura = 0;
+    opts.vox = 2.0;
+    /* so stiff that the deformation is the registration */
+    opts.uniseg.deform_shoot.reg_scale = 1e6;
+    opts.uniseg.deform_shoot.nits = 3;
     memset(&s, 0, sizeof(s));
     s.binary = 1;
     MU_ASSERT("chain", CAT_Segment(stored, d2, M2, NULL, &priors, NULL, &opts, label, NULL, corr, NULL,
-                                   NULL, NULL, NULL, &res) == 0);
+                                   y, iy, jac, &res) == 0);
     MU_ASSERT("the networks did not run", res.net_done && s.coarse == 2 && !s.wrong);
     MU_ASSERT("no working grid", res.grid_dims[1] == CAT_BRAINNET_NY);
     for (v = 0, off = 0.0; v < n; v++) /* the volume of the mask */
@@ -835,6 +857,72 @@ test_chain(void)
     for (k = 0; k < 2; k++)
         q[k] = sqrt(q[k] / in - m[k] / in * (m[k] / in)) / (m[k] / in);
     MU_ASSERT("the field is still there", q[0] > 0.04 && q[1] < 0.1 * q[0]);
+    /* The networks worked under a registration that is 5% larger.  The
+       deformation must not have it: it belongs to the templates. */
+    MU_ASSERT("no zoom", fabs(res.net_scale - 1.0) > 0.03);
+    affine_mul(res.uniseg.affine, M2, W); /* from voxels of the image to template mm */
+    for (v = 0, k = 0; v < n; v++)
+    {
+        const double x = (double)(v % d2[0]), yy = (double)(v / d2[0] % d2[1]);
+        const double z = (double)(v / ((size_t)d2[0] * d2[1]));
+
+        if (label[v] < 1.0f)
+            continue;
+        for (r = 0; r < 3; r++)
+        {
+            const double at = W[4 * r] * x + W[4 * r + 1] * yy + W[4 * r + 2] * z + W[4 * r + 3];
+            const double e = fabs(1.5 * iy[r * n + v] + priors.tmat[4 * r + 3] - at);
+
+            iworst = (e > iworst) ? e : iworst;
+        }
+        k++;
+    }
+    MU_ASSERT("from the image to the templates", k > 1000 && iworst < 0.2);
+    for (v = 0, k = 0; v < nt; v++)
+    {
+        const double at[3] = {1.5 * (double)(v % 113) + priors.tmat[3],
+                              1.5 * (double)(v / 113 % 137) + priors.tmat[7],
+                              1.5 * (double)(v / (113 * 137)) + priors.tmat[11]};
+
+        if (!atlas[v])
+            continue;
+        for (r = 0; r < 3; r++)
+        {
+            const double e = fabs(W[4 * r] * y[v] + W[4 * r + 1] * y[nt + v] +
+                                  W[4 * r + 2] * y[2 * nt + v] + W[4 * r + 3] - at[r]);
+
+            worst = (e > worst) ? e : worst;
+        }
+        jmin = (jac[v] < jmin) ? jac[v] : jmin;
+        jmax = (jac[v] > jmax) ? jac[v] : jmax;
+        k++;
+    }
+    MU_ASSERT("from the templates to the image", k > 1000 && worst < 0.2);
+    /* voxels of the image per voxel of the templates; negative, since the image
+       is stored mirrored */
+    MU_ASSERT("Jacobian determinant", fabs(jmin * volume_scale(W) / 3.375 + 1.0) < 0.01 &&
+                                          fabs(jmax * volume_scale(W) / 3.375 + 1.0) < 0.01);
+    /* the halves of the brain, on voxels of 2 mm */
+    MU_ASSERT("hemisphere maps", res.part_done && res.lh.map && res.rh.map);
+    for (k = 0; k < 2 && res.part_done; k++)
+    {
+        const CAT_SegmentHemi *h = k ? &res.rh : &res.lh;
+        double tissue = 0.0, wrong = 0.0;
+
+        for (v = 0; v < (size_t)h->dims[0] * h->dims[1] * h->dims[2]; v++)
+        {
+            const double x = h->start[0] + h->step[0] * (double)(v % h->dims[0]);
+            const double yy = h->start[1] + h->step[1] * (double)(v / h->dims[0] % h->dims[1]);
+            const double z = h->start[2] + h->step[2] * (double)(v / ((size_t)h->dims[0] * h->dims[1]));
+            const double at = W[0] * x + W[1] * yy + W[2] * z + W[3];
+
+            if (h->map[v] < 2.0f)
+                continue;
+            tissue += 1.0;
+            wrong += k ? (at < -2.0) : (at > 2.0);
+        }
+        MU_ASSERT("a hemisphere on the wrong side", tissue > 1000 && wrong < 0.01 * tissue);
+    }
     CAT_SegmentResultFree(&res);
 
     /* a network that fails, and what the networks cannot do */
@@ -857,6 +945,10 @@ test_chain(void)
     free(tpl);
     free(ras);
     free(mask);
+    free(y);
+    free(iy);
+    free(jac);
+    free(atlas);
 }
 
 static void
