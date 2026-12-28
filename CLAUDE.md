@@ -428,8 +428,8 @@ now, `~/Dropbox/T1` without ADHD200 and BUSS02, both hemispheres, at the offsets
 - The difference lh - rh follows CAT26's better (r 0.84 -> 0.89 over 17 scans, most of it one scan,
   Aarhus: -0.039 -> +0.035 mm, CAT26 +0.050) and FreeSurfer's as before (0.90).
 
-**The gate factor stays at 1.2 in the chain.** Unified label maps, new filter, 9 scans, MAE with the
-offset that suits each factor best:
+**The gate factor stays at 1.2 in the chain for label maps without AMAP.** Unified label maps, new
+filter, 9 scans, MAE with the offset that suits each factor best:
 
 | `barrier_gmtfactor` | 1.0 | **1.2** | 1.35 | 1.5 |
 | --- | --- | --- | --- | --- |
@@ -439,6 +439,26 @@ offset that suits each factor best:
 
 r prefers a looser gate, the MAE and the upper tail a tighter one. Of the library default of 1.5 that
 says it is on the loose side.
+
+**For a label map that AMAP refined it is 1.5** (`CAT_SURFEST_BARRIER_GMTFACTOR_AMAP`:
+`CAT_SurfEstimate -amap`, the mirror's `amap=True`, and so T1Prep's `--amap`; option
+`barrier_gmtfactor` of the chain). AMAP opens the sulci the gate is meant to find, so at 1.2 it mostly
+cuts into cortex that is thick, the temporal lobe above all. Label maps of `CAT_VolSegment -amap`, offset
+0.25, the whole surface chain without the sphere, final thickness at the vertices of the reference:
+
+| 8 scans (FreeSurfer 8: 7) | 1.2 | **1.5** |
+| --- | --- | --- |
+| CAT26: bias / MAE / r | -0.069 / 0.255 / 0.775 | -0.022 / 0.241 / 0.809 |
+| FreeSurfer 8: bias / MAE / r | -0.025 / 0.408 / 0.598 | +0.013 / 0.403 / 0.619 |
+| glued fraction | 1.10% | 0.95% |
+| vertices above 1.6x the median (CAT26 0.64%, FreeSurfer 2.8%) | 0.01% | 0.29% |
+
+r rises in 7 of 8 scans against CAT26 and in 7 of 7 against FreeSurfer. The MAE falls in 6 of 8 and
+in 5 of 7 (worse: yv98 0.258 -> 0.273 and Schneider sub-03 0.293 -> 0.296 against CAT26, sub-03
+0.410 -> 0.418 against FreeSurfer; sii39 is the same there). The temporal lobe of Schneider sub-02
+goes from -0.39 to -0.27 mm. In the PBT maps 1.35 lies in between. A gate that follows the regional
+thickness (`-barrier-local 30`) gains nothing over the global one: in the PBT map r is 0.839 / 0.664 at
+1.35 with it and 0.831 / 0.663 at 1.5 without.
 
 ### What does not work
 
@@ -3754,13 +3774,21 @@ Things that are easy to break:
   `"amap": {"done": ...}` in `report/CATseg_<name>.json` of the run that made the hemisphere maps
   (`maps_from_amap()`) and ignores its own option; without that report it takes the option and
   says so. The `mwp` and `rp` maps are AMAP's too.
+- **The progress bar reads the logs of the tools.** On a terminal with colours the script draws one
+  bar over all images with `scripts/progress_bar_multi.sh`, T1Prep's with small changes (a state
+  folder of its own, a redraw does not restart the ETA). `image_progress()` finds the stage of an
+  image from the last known message in its log (`Working grid`, `Template level`, `LAS: peaks`,
+  `Partition: steps`, ..., the step names of `CAT_SurfEstimate`), so both tools always run with `-verbose`,
+  and a changed message there leaves the bar at the stage before. `CAT_VolSegment` and
+  `CAT_SurfEstimate` buffer stdout by line with `-verbose`, or a log would come in blocks of
+  kilobytes. Into a pipe or a file the script prints lines without a bar.
 - Exit status 2 of `CAT_SurfEstimate` (no spherical map) is a warning, not a failure; the
   hemisphere maps are removed after the surfaces unless `--hemi` is given or the surfaces failed
   (then they are kept for a rerun with `--no-seg`).
 
 Tested with stub binaries (shell scripts that create the outputs and sleep) for the pool limit,
 the summary, `--gz`/`--rp`/`--debug` and interrupts in both phases, under bash 3.2 and 5.2 on
-macOS; Linux and Windows are not tested.
+macOS (the bar in a pseudo-terminal of 60 to 100 columns, bash 3.2 only); Linux and Windows are not tested.
 
 ## Architecture rules
 
