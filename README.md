@@ -152,7 +152,7 @@ Below is a summary of the available command-line programs in CAT-Surface, each d
 | **CAT_VolLas**                  | Local adaptive segmentation (LAS): maps a bias-corrected T1 image onto the label scale through tissue levels that vary over the image, from the corrected image and label map of `CAT_VolUnifiedSeg`. `-simple` is CAT12's simple LAS. |
 | **CAT_VolPartition**            | Splits a label map into the two hemisphere maps the surface tools start from: the other hemisphere, cerebellum and brainstem become CSF, deep nuclei and lateral ventricles white matter. Atlases come through the `-iy` of `CAT_VolUnifiedSeg`; `-vox 0.5` writes the maps on 0.5 mm voxels for `CAT_VolThicknessPbt`. |
 | **CAT_VolSegment**              | Tissue segmentation of a T1 image in one call: the unified segmentation of `CAT_VolUnifiedSeg` as T1Prep `--unified-seg` runs it (affine registration, SANLM filter, segmentation on a 0.5 mm grid in template space; `-grid 0` stays on the grid of the image), with `-amap` local adaptive segmentation (`CAT_VolLas`) and AMAP on the normalised image, and with `-atlas`, the two hemisphere maps of `CAT_VolPartition` on 0.5 mm voxels (`-lh`, `-rh`) for `CAT_SurfEstimate`, or `CAT_VolThicknessPbt` and `CAT_VolMarchingCubes`. With `-atlas` it also removes strips of dura and veins at the skull that were labelled white matter (`-no-dura` keeps them). Few options; every stage has a tool of its own with all of them. |
-| **CAT_VolSkullstrip**           | Skull-stripping of a T1 image of any orientation and voxel size with the two networks of deepbet, as T1Prep does it: brain, mask and probability. The networks are run by ONNX Runtime, see [Neural networks](#neural-networks-cat_volskullstrip). |
+| **CAT_VolSkullstrip**           | Skull-stripping of a T1 image of any orientation and voxel size with the two networks of deepbet, as T1Prep does it: brain, mask and probability. The networks are run by ONNX Runtime, see [Neural networks](#neural-networks-cat_volskullstrip-cat_volsegment--models). |
 | **CAT_SurfEstimate**            | Cortical surfaces and thickness of one hemisphere in one call, from a hemisphere map of `CAT_VolSegment`, with the settings and in the order of T1Prep: PBT with the sulcal barrier, marching cubes, central, pial and white surfaces, folding-corrected thickness, area, spherical registration and surface atlases. `-report` writes the quality measures T1Prep reports, `-initial-surf` starts from a given surface instead of marching cubes. Every step has a tool of its own with all of its options. |
 
 ### Thin structures and the sheetness family
@@ -306,7 +306,7 @@ shows the stage that runs, or how many of the images are done, and an estimate o
 the remaining time; into a file or a pipe the stages are written line by line.
 Ctrl-C stops every running tool. `--help` lists the options.
 
-### Neural networks: `CAT_VolSkullstrip`
+### Neural networks: `CAT_VolSkullstrip`, `CAT_VolSegment -models`
 
 The tools that run neural networks need two things that are not part of
 CAT-Surface; every other tool works without them:
@@ -322,9 +322,19 @@ CAT-Surface; every other tool works without them:
 ```bash
 CAT_VolSanlm sub.nii nsub.nii
 CAT_VolSkullstrip -models onnx -mask mask.nii nsub.nii brain.nii
+
+# the whole segmentation with T1Prep's networks (deepmriprep), from the head to
+# the hemisphere maps of CAT_SurfEstimate
+CAT_VolSegment -models onnx -label p0.nii -corrected m.nii \
+    -atlas IBSR.nii.gz -guard Neuromorphometrics.nii.gz -lh lh.nii -rh rh.nii \
+    sub.nii Template_0_GS_6class.nii
 ```
 
-The networks run on the CPU. A skull-strip takes about 3 s and 0.7 GB on four cores.
+With `-models` the networks take the place of the unified segmentation in
+`CAT_VolSegment`; the bias field is estimated from their own label map, and all
+other options and outputs stay. The networks run on the CPU. On four cores a
+skull-strip takes about 3 s and 0.7 GB, the label map of a 1 mm scan about 80 s
+and 3.6 GB.
 
 ### Templates and atlases: `scripts/CAT_DownloadTemplates`
 

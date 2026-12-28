@@ -531,6 +531,44 @@ int CAT_UnifiedSegAffine(const float *src, const int dims[3], const double mat[1
                          const unsigned char *mask, const double affine[16],
                          const CAT_UnifiedSegOpts *opts, CAT_UnifiedSegResult *res);
 
+/** Settings of CAT_UnifiedSegBias(): the default smoothness of the field, and
+    the distance in mm of the voxels it is estimated from. */
+#define CAT_USEG_LABEL_FWHM 30.0
+#define CAT_USEG_LABEL_SAMP 1.5
+
+/**
+ * \brief The bias field of an image whose tissues are known.
+ *
+ * The bias field of CAT_UnifiedSeg() -- the same splines, prior and steps from
+ * coarse to fine -- without its mixture model: a label map, such as that of
+ * CAT_BrainNetSegment(), says where white matter is, and the field makes its
+ * intensity uniform.  Voxels far from the rest (vessels, a wrong label) lose
+ * their weight.  Since nothing has to be told apart by its intensity, the
+ * field may vary faster than that of the unified segmentation.
+ *
+ * \param src       (in)  image, x fastest; voxels that are not finite or not
+ *                        above 0 take no part
+ * \param label     (in)  its label map with partial volumes: 0 background, 1
+ *                        CSF, 2 GM, 3 WM
+ * \param dims      (in)  dimensions of both
+ * \param vx        (in)  voxel size in mm
+ * \param biasfwhm  (in)  smoothness of the field as a FWHM in mm, at least
+ *                        CAT_USEG_LABEL_SAMP; CAT_USEG_LABEL_FWHM is what the
+ *                        labels of T1Prep's networks were tested with
+ * \param n_threads (in)  worker threads; <= 0: the library default.  The
+ *                        result does not depend on it
+ * \param corrected (out) optional (NULL): the corrected image, 0 where src is
+ *                        not finite; white matter keeps its median.  May be
+ *                        src
+ * \param bias      (out) optional (NULL): the field, corrected / src
+ * \return 0 on success, 1 for invalid arguments, 2 if memory ran out, 3 if
+ *         the label map holds less than 1 ml of pure white matter: corrected
+ *         is src then, and bias 1
+ */
+int CAT_UnifiedSegBias(const float *src, const float *label, const int dims[3],
+                       const double vx[3], double biasfwhm, int n_threads, float *corrected,
+                       float *bias);
+
 /**
  * \brief Write the parameters of a segmentation as JSON.
  *
