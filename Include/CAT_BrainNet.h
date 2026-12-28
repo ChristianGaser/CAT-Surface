@@ -13,6 +13,7 @@
 #define _CAT_BRAINNET_H_
 
 #include "CAT_Net.h"
+#include "CAT_UnifiedSeg.h"
 
 #ifdef __cplusplus
 extern "C"
@@ -49,6 +50,48 @@ extern "C"
     int CAT_BrainNetStrip(const float *img, const int dims[3], const double mat[16],
                           double threshold, const CAT_Net *net, unsigned char *mask,
                           float *prob);
+
+/** Volume in ml of a brain mask on the templates under CAT_BrainNetAffine():
+    the mean of T1Prep's registration over 12 brains
+    (tests/brainnet_reference/fit_size.py).  The segmentation networks know
+    brains of this size: with those 5% larger along every axis they find 4%
+    less white matter. */
+#define CAT_BRAINNET_BRAIN_ML 1813.0
+/** Bounds of the factor along every axis that gives the mask this volume (0.93
+    to 0.99 in those brains).  Beyond them the mask is wrong or the image cuts
+    the brain, and its volume says nothing about the size of the brain. */
+#define CAT_BRAINNET_SCALE_MIN 0.88
+#define CAT_BRAINNET_SCALE_MAX 1.05
+
+    /**
+     * \brief Register an image for the segmentation networks.
+     *
+     * The affine registration of the unified segmentation, on the whole head
+     * and with the settings of CAT_Segment(), followed by one zoom about the
+     * centre of the brain that gives the brain mask the size T1Prep's own
+     * registration gives it (CAT_BRAINNET_BRAIN_ML).  T1Prep registers the
+     * stripped brain to a tighter template and leaves brains about 5% smaller
+     * along every axis, which the networks were made for.
+     *
+     * \param img       (in)  image as it came, with the head, x fastest;
+     *                        voxels that are not finite count as 0
+     * \param dims      (in)  its dimensions
+     * \param mat       (in)  its voxel-to-world matrix (row-major, 0-based)
+     * \param mask      (in)  brain mask on its grid, from CAT_BrainNetStrip()
+     * \param templates (in)  the six-class templates of CAT_UnifiedSeg()
+     * \param tdims     (in)  their dimensions
+     * \param tmat      (in)  their voxel-to-world matrix
+     * \param affine    (out) from image to template millimetres, row-major
+     * \param scale     (out) optional (NULL): the factor of the zoom; one of
+     *                        its bounds if the mask asks for more
+     * \return 0 on success, 1 for invalid arguments, 2 if memory ran out, 3
+     *         if the registration failed, 4 if the mask is empty
+     */
+    int CAT_BrainNetAffine(const float *img, const int dims[3], const double mat[16],
+                           const unsigned char *mask,
+                           const float *const templates[CAT_SHOOT_NTEMPLATES],
+                           const int tdims[3], const double tmat[16], double affine[16],
+                           double *scale);
 
 /** Dimensions of T1Prep's working grid, the only one CAT_BrainNetSegment()
     takes: what CAT_SegmentGridTemplate() makes of CAT's 1.5 mm templates at

@@ -3,6 +3,8 @@
 
 #include <stdio.h>
 
+#include "useg_phantom.h"
+
 /* T1Prep's own code on the same heads with the same stand-in networks:
    printed by tests/brainnet_reference/make_reference.py. */
 static const struct
@@ -202,7 +204,7 @@ run_stand_in_seg(void *ctx, const char *name, const int idims[4], const float *i
  * ========================================================================= */
 
 static int
-inside(const long long p[3], const long long n[3], int cx, int cy, int cz, int r)
+in_ellipsoid(const long long p[3], const long long n[3], int cx, int cy, int cz, int r)
 {
     const double a = (double)((100 * p[0] - cx * n[0]) * n[1] * n[2]);
     const double b = (double)((100 * p[1] - cy * n[1]) * n[0] * n[2]);
@@ -252,11 +254,11 @@ make_head(const int dims[3], const int sdims[3], const double mat[16])
                     p[a] = 2 * (long long)(mat[4 * a] * i + mat[4 * a + 1] * j +
                                            mat[4 * a + 2] * k + mat[4 * a + 3]) - (n[a] - 1);
                 *v = 0.0f;
-                if (inside(p, n, 5, -3, 8, 80)) *v = 40.0f;
-                if (inside(p, n, 5, -3, 8, 72)) *v = 15.0f;
-                if (inside(p, n, 5, -3, 8, 62)) *v = 100.0f;
-                if (inside(p, n, 20, 10, 10, 8)) *v = 0.0f;
-                if (inside(p, n, -62, -3, 8, 4)) *v = 100.0f;
+                if (in_ellipsoid(p, n, 5, -3, 8, 80)) *v = 40.0f;
+                if (in_ellipsoid(p, n, 5, -3, 8, 72)) *v = 15.0f;
+                if (in_ellipsoid(p, n, 5, -3, 8, 62)) *v = 100.0f;
+                if (in_ellipsoid(p, n, 20, 10, 10, 8)) *v = 0.0f;
+                if (in_ellipsoid(p, n, -62, -3, 8, 4)) *v = 100.0f;
             }
     return img;
 }
@@ -532,6 +534,124 @@ test_intensity(void)
     MU_ASSERT("one intensity", scale_intensity(x, 5000, work) == 4);
 }
 
+static double
+volume_scale(const double M[16])
+{
+    return fabs(M[0] * (M[5] * M[10] - M[6] * M[9]) - M[1] * (M[4] * M[10] - M[6] * M[8]) +
+                M[2] * (M[4] * M[9] - M[5] * M[8]));
+}
+
+/* The mask gets the volume, its centre stays where it was, and nothing but the
+   size changes; a mask that asks for too much stops at the bounds. */
+static void
+test_fit_size(void)
+{
+    /* 0.9 x 1.1 x 1.5 mm, stored inferior, left, anterior, a little tilted */
+    const double mat[16] = {0.02, -1.1, 0.03, 60, 0.01, 0.02, 1.5, -40, -0.9, 0.01, 0.02, 50,
+                            0,    0,    0,    1};
+    const double start[16] = {1.1, 0.05, 0, 3, -0.04, 1.2, 0.02, -7, 0.01, 0, 1.15, 2, 0, 0, 0, 1};
+    const int d[3] = {40, 50, 30};
+    unsigned char *mask = (unsigned char *)calloc(40 * 50 * 30, 1);
+    double w[16], m[16], ml, f, p[3];
+    int i, j, k, r;
+
+    /* a box from (5, 10, 4) to (24, 39, 13): its centre is (14.5, 24.5, 8.5) */
+    for (k = 4; k < 14; k++)
+        for (j = 10; j < 40; j++)
+            for (i = 5; i < 25; i++)
+                mask[i + 40 * (j + 50 * k)] = 1;
+    affine_mul(start, mat, m);
+    ml = 6000.0 * volume_scale(m) / 1000.0;
+    for (r = 0; r < 3; r++)
+        p[r] = m[4 * r] * 14.5 + m[4 * r + 1] * 24.5 + m[4 * r + 2] * 8.5 + m[4 * r + 3];
+
+    memcpy(w, start, sizeof(w));
+    fit_size(mask, d, mat, 0.9 * ml, w, &f);
+    MU_ASSERT("factor", fabs(f - cbrt(0.9)) < 1e-12);
+    affine_mul(w, mat, m);
+    MU_ASSERT("volume", fabs(6.0 * volume_scale(m) - 0.9 * ml) < 1e-9 * ml);
+    for (r = 0; r < 3; r++)
+    {
+        MU_ASSERT("the centre moved", fabs(m[4 * r] * 14.5 + m[4 * r + 1] * 24.5 +
+                                           m[4 * r + 2] * 8.5 + m[4 * r + 3] - p[r]) < 1e-9);
+        for (k = 0; k < 3; k++)
+            MU_ASSERT("more than the size changed",
+                      fabs(w[4 * r + k] - f * start[4 * r + k]) < 1e-12);
+    }
+    MU_ASSERT("last row", w[12] == 0.0 && w[13] == 0.0 && w[14] == 0.0 && w[15] == 1.0);
+
+    memcpy(w, start, sizeof(w));
+    fit_size(mask, d, mat, 3.0 * ml, w, &f);
+    MU_ASSERT("largest factor", f == CAT_BRAINNET_SCALE_MAX);
+    fit_size(mask, d, mat, 0.1 * ml, w, &f);
+    MU_ASSERT("smallest factor", f == CAT_BRAINNET_SCALE_MIN);
+    free(mask);
+}
+
+/* The head phantom of the segmentation tests: the registration is that of the
+   unified segmentation but for the zoom, and the storage order of the image
+   does not matter. */
+static void
+test_affine(void)
+{
+    const int d[3] = {IX, IY, IZ}, td[3] = {TX, TY, TZ}, none[3] = {IX, 1, IZ};
+    const int perm[3] = {2, 0, 1}, flip[3] = {1, 0, 1};
+    float **tpl = make_templates(), *img = (float *)malloc(sizeof(float) * NI);
+    float *img2 = (float *)malloc(sizeof(float) * NI);
+    unsigned char *mask = (unsigned char *)malloc(NI), *mask2 = (unsigned char *)malloc(NI);
+    const float *const *t = (const float *const *)tpl;
+    double M[16], M2[16], TM[16], A[16], A2[16], f = 0.0, f2 = 0.0;
+    CAT_UnifiedSegResult res;
+    CAT_SegmentOpts opts;
+    int d2[3], r;
+    size_t v;
+
+    grid_matrix(IX, IY, IZ, IVOX, M);
+    grid_matrix(TX, TY, TZ, TVOX, TM);
+    make_image(img, mask, 2.0, 0);
+    for (v = 0; v < NI; v++)
+        mask[v] = mask[v] < 3; /* GM, WM and CSF */
+    img[0] = NAN;              /* counts as 0 */
+    MU_ASSERT("affine", CAT_BrainNetAffine(img, d, M, mask, t, td, TM, A, &f) == 0);
+    /* the phantom is smaller than a brain: the zoom stops at its bound */
+    MU_ASSERT("factor", f == CAT_BRAINNET_SCALE_MAX);
+    CAT_SegmentOptionsInit(&opts);
+    opts.uniseg.noise = 0.0;
+    memset(&res, 0, sizeof(res));
+    img[0] = 0.0f;
+    MU_ASSERT("registration", CAT_UnifiedSegAffine(img, d, M, t, td, TM, NULL, NULL, &opts.uniseg,
+                                                   &res) == 0);
+    for (r = 0; r < 12; r++)
+        MU_ASSERT("not the registration of the unified segmentation",
+                  r % 4 == 3 || fabs(A[r] - f * res.affine[r]) < 1e-9);
+    CAT_UnifiedSegResultFree(&res);
+
+    /* the same image stored otherwise */
+    memset(M2, 0, sizeof(M2));
+    M2[15] = 1.0;
+    for (r = 0; r < 3; r++) /* storage axis perm[r] runs along world axis r */
+    {
+        d2[perm[r]] = d[r];
+        M2[4 * r + perm[r]] = flip[r] ? -IVOX : IVOX;
+        M2[4 * r + 3] = flip[r] ? -M[4 * r + 3] : M[4 * r + 3];
+    }
+    CAT_SegmentGridReorder(img, d2, perm, flip, 1, sizeof(float), img2);
+    CAT_SegmentGridReorder(mask, d2, perm, flip, 1, 1, mask2);
+    MU_ASSERT("affine", CAT_BrainNetAffine(img2, d2, M2, mask2, t, td, TM, A2, &f2) == 0);
+    for (r = 0; r < 12; r++)
+        MU_ASSERT("the storage order matters", fabs(A[r] - A2[r]) < 1e-6);
+
+    MU_ASSERT("one slice", CAT_BrainNetAffine(img, none, M, mask, t, td, TM, A, NULL) == 1);
+    MU_ASSERT("no mask", CAT_BrainNetAffine(img, d, M, NULL, t, td, TM, A, NULL) == 1);
+    memset(mask, 0, NI);
+    MU_ASSERT("empty mask", CAT_BrainNetAffine(img, d, M, mask, t, td, TM, A, NULL) == 4);
+    free_templates(tpl);
+    free(img);
+    free(img2);
+    free(mask);
+    free(mask2);
+}
+
 /* The label map of T1Prep on its working grid. */
 static void
 test_segment(void)
@@ -629,6 +749,8 @@ main(void)
     MU_RUN_TEST(test_largest_component);
     MU_RUN_TEST(test_quantile);
     MU_RUN_TEST(test_intensity);
+    MU_RUN_TEST(test_fit_size);
+    MU_RUN_TEST(test_affine);
     MU_RUN_TEST(test_segment);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;

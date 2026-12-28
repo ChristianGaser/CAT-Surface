@@ -44,6 +44,7 @@
 #include <string.h>
 
 #include "CAT_BrainNet.h"
+#include "CAT_Segment.h"
 #include "CAT_SegmentGrid.h"
 
 #define BOX_SIZE 128   /* the box network sees the image at 128^3 */
@@ -550,6 +551,123 @@ CAT_BrainNetStrip(const float *img, const int dims[3], const double mat[16], dou
     free(m);
     free(p);
     return ret;
+}
+
+/* =========================================================================
+ * Registration
+ * ========================================================================= */
+
+/* c = a b for affine matrices (row-major) */
+static void
+affine_mul(const double a[16], const double b[16], double c[16])
+{
+    int i, j;
+
+    for (i = 0; i < 4; i++)
+        for (j = 0; j < 4; j++)
+            c[4 * i + j] = a[4 * i] * b[j] + a[4 * i + 1] * b[4 + j] + a[4 * i + 2] * b[8 + j] +
+                           a[4 * i + 3] * b[12 + j];
+}
+
+/* Zoom a registration about the centre of the mask so that the mask gets a
+   volume of ml on the templates, within the bounds of the factor.  The mask
+   holds at least one voxel. */
+static void
+fit_size(const unsigned char *mask, const int dims[3], const double mat[16], double ml,
+         double affine[16], double *factor)
+{
+    double sum[3] = {0.0, 0.0, 0.0}, m[16], n = 0.0, det, f;
+    int i, j, k, r;
+
+    for (k = 0; k < dims[2]; k++)
+        for (j = 0; j < dims[1]; j++)
+            for (i = 0; i < dims[0]; i++)
+                if (*mask++)
+                {
+                    sum[0] += i;
+                    sum[1] += j;
+                    sum[2] += k;
+                    n += 1.0;
+                }
+    affine_mul(affine, mat, m); /* from voxels to template mm */
+    det = fabs(m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) +
+               m[2] * (m[4] * m[9] - m[5] * m[8]));
+    f = cbrt(1000.0 * ml / (n * det));
+    f = (f < CAT_BRAINNET_SCALE_MIN) ? CAT_BRAINNET_SCALE_MIN
+                                     : (f > CAT_BRAINNET_SCALE_MAX) ? CAT_BRAINNET_SCALE_MAX : f;
+    for (r = 0; r < 3; r++)
+    {
+        const double c = (m[4 * r] * sum[0] + m[4 * r + 1] * sum[1] + m[4 * r + 2] * sum[2]) / n +
+                         m[4 * r + 3];
+
+        for (i = 0; i < 4; i++)
+            affine[4 * r + i] *= f;
+        affine[4 * r + 3] += (1.0 - f) * c;
+    }
+    *factor = f;
+}
+
+/**
+ * \brief Register an image for the segmentation networks.
+ *
+ * See CAT_BrainNet.h.
+ *
+ * \param img       (in)  image as it came, with the head, x fastest
+ * \param dims      (in)  its dimensions
+ * \param mat       (in)  its voxel-to-world matrix (row-major, 0-based)
+ * \param mask      (in)  brain mask on its grid
+ * \param templates (in)  the six-class templates of CAT_UnifiedSeg()
+ * \param tdims     (in)  their dimensions
+ * \param tmat      (in)  their voxel-to-world matrix
+ * \param affine    (out) from image to template millimetres, row-major
+ * \param scale     (out) optional (NULL): the factor of the zoom
+ * \return 0 on success, 1 for invalid arguments, 2 if memory ran out, 3 if the
+ *         registration failed, 4 if the mask is empty
+ */
+int
+CAT_BrainNetAffine(const float *img, const int dims[3], const double mat[16],
+                   const unsigned char *mask, const float *const templates[CAT_SHOOT_NTEMPLATES],
+                   const int tdims[3], const double tmat[16], double affine[16], double *scale)
+{
+    CAT_UnifiedSegResult res;
+    CAT_SegmentOpts opts;
+    int perm[3], flip[3], rdims[3], ret;
+    double rmat[16], factor;
+    size_t n, i;
+    float *x;
+
+    if (!img || !mask || !templates || !affine || dims[0] < 2 || dims[1] < 2 || dims[2] < 2 ||
+        (double)dims[0] * dims[1] * dims[2] > (double)INT_MAX ||
+        CAT_SegmentGridRas(mat, dims, perm, flip, rdims, rmat))
+        return 1;
+    n = (size_t)dims[0] * dims[1] * dims[2];
+    for (i = 0; i < n && !mask[i]; i++)
+        ;
+    if (i == n)
+        return 4;
+    x = (float *)malloc(sizeof(float) * n);
+    if (!x)
+        return 2;
+    /* in RAS order, as CAT_Segment() does it: the lattice of the registration
+       follows the stored voxels */
+    CAT_SegmentGridReorder(img, dims, perm, flip, 0, sizeof(float), x);
+    for (i = 0; i < n; i++)
+        if (!isfinite(x[i]))
+            x[i] = 0.0f;
+    CAT_SegmentOptionsInit(&opts);
+    opts.uniseg.noise = 0.0;
+    memset(&res, 0, sizeof(res));
+    ret = CAT_UnifiedSegAffine(x, rdims, rmat, templates, tdims, tmat, NULL, NULL, &opts.uniseg,
+                               &res);
+    free(x);
+    memcpy(affine, res.affine, 16 * sizeof(double));
+    CAT_UnifiedSegResultFree(&res);
+    if (ret)
+        return (ret == 2 || ret == 3) ? ret : 1;
+    fit_size(mask, dims, mat, CAT_BRAINNET_BRAIN_ML, affine, &factor);
+    if (scale)
+        *scale = factor;
+    return 0;
 }
 
 /* =========================================================================

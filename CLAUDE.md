@@ -3893,12 +3893,48 @@ T1Prep filters the image with SANLM before, which the tool leaves to `CAT_VolSan
 it in RAS storage order, `CAT_VolSanlm` in that of the file, and the filter depends on the order:
 a chain that has to give T1Prep's result reorders the image first.
 
+### The registration for the networks (`CAT_BrainNetAffine()`)
+
+T1Prep's registration (torchreg, the stripped brain onto `Template_05mm_bet`) is **not** ported.
+`CAT_BrainNetAffine()` takes that of the unified segmentation, on the whole head, and zooms it
+about the centre of the brain until the brain mask of `CAT_BrainNetStrip()` has the size T1Prep
+gives it on the templates (`CAT_BRAINNET_BRAIN_ML`, from `tests/brainnet_reference/fit_size.py`).
+
+**The networks depend on the size of the brain, hardly on its position.** The two registrations
+aim at different templates: T1Prep's at a brain mask of 1824 ml, that of the unified segmentation
+at tissue with the outer CSF, 1985 ml. Labels of T1Prep's networks on the grid of the image, 13
+scans of 12 brains (8 to 89 years, 1.5 to 7 T, five storage orders; the two phantom scans count
+once), against those with T1Prep's own registration:
+
+| registration | GM, mean (largest) | WM, mean (largest) | Dice CSF / GM / WM |
+| --- | --- | --- | --- |
+| T1Prep's again, field of view changed | +0.2% (1.0%) | -0.1% (0.4%) | 0.967 / 0.985 / 0.990 |
+| unified segmentation | -2.1% (8.2%) | -4.3% (8.7%) | 0.885 / 0.955 / 0.975 |
+| ... and one fixed matrix | 0.0% (2.2%) | -0.2% (2.2%) | 0.957 / 0.982 / 0.988 |
+| **... and the zoom of the scan** | +0.1% (0.8%) | 0.0% (0.4%) | 0.962 / 0.984 / 0.988 |
+| ... and both | +0.1% (1.1%) | -0.1% (0.6%) | 0.965 / 0.984 / 0.989 |
+
+- The child lost 60 ml of grey matter without the zoom. The one scan both registrations bring to
+  the same size (ds000114 sub-01) had the same labels with either. T1Prep's second registration
+  lay up to 3.5 mm from the first (7 T) and changed no more than 1%.
+- The fixed matrix converts between the two templates and was estimated without the brain it was
+  used on. It adds nothing to the zoom that would pay for twelve constants.
+- **It is the more robust one.** Eight scans, each turned by 15 to 20 deg about an axis, shifted
+  in the field of view or cut below the brain (56 cases): its result moved by 0.8 mm at most (RMS
+  over the brain), T1Prep's by more than 4 mm in four cases and by up to 14 mm, which changed GM
+  by 3 ml at most.
+- The factor lay between 0.93 and 0.99 in these scans. It is bounded (0.88 to 1.05): a mask that
+  asks for more is wrong, or the image cuts the brain. `scale` returns it, for a warning.
+- Agreement with T1Prep is not accuracy: on the one brain with a known truth (HR075, 574 ml of
+  WM) the registration without the zoom gives 571 ml, T1Prep's 595 and the one with the zoom 594.
+- 4 to 5 s on four cores. Infants and large lesions are not tested.
+
 ### The segmentation (`CAT_BrainNetSegment()`)
 
 A port of T1Prep's `stages/segmentation.py`, which is deepmriprep's: the coarse network, then 18
 patch networks on 27 patches. No tool calls it yet: it starts from the bias-corrected brain on
-T1Prep's working grid (339 x 411 x 339 voxels, `CAT_SegmentGridTemplate()`), and T1Prep's affine
-registration and bias correction that make it are not ported.
+T1Prep's working grid (339 x 411 x 339 voxels, `CAT_SegmentGridTemplate()`), and T1Prep's bias
+correction is not ported.
 
 On HR075 (masked with its label, not registered) 13 of 14.5 million rounded labels differ from
 T1Prep's with torch, as many as between T1Prep's own two backends (10); CSF, GM and WM agree to
