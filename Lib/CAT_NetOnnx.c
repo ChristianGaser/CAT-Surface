@@ -208,6 +208,17 @@ copy_output(const OrtApi *api, OrtValue *value, const char *name, const int odim
           failed(api, api->GetDimensionsCount(info, &rank), name);
     if (!bad && rank == 5)
         bad = failed(api, api->GetDimensions(info, dims, 5), name);
+    if (!bad)
+    {
+        ONNXTensorElementDataType type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+
+        bad = failed(api, api->GetTensorElementType(info, &type), name);
+        if (!bad && type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+        {
+            fprintf(stderr, "Error: the output of the network %s is not a float tensor.\n", name);
+            bad = 1;
+        }
+    }
     api->ReleaseTensorTypeAndShapeInfo(info);
     if (bad)
         return 1;
