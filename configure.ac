@@ -80,5 +80,9 @@ AC_CHECK_HEADERS(values.h malloc.h)
 # the symbol is not already available in libc.
 AC_SEARCH_LIBS([clock_gettime], [rt])
 
+# CAT_NetOnnx opens ONNX Runtime at run time; before glibc 2.34 dlopen is in
+# libdl.  Windows has LoadLibrary instead.
+AC_SEARCH_LIBS([dlopen], [dl])
+
 AC_CONFIG_FILES([Makefile Progs/Makefile tests/Makefile])
 AC_OUTPUT

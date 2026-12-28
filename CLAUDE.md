@@ -126,7 +126,8 @@ file itself (the binaries also find `t1.nii` for `t1`), and what the library pri
 `verbose` goes to the C `stdout`, which `contextlib.redirect_stdout` does not capture. The
 smoke test reads the option tables of `Progs/CAT_VolLas.c` and `Progs/CAT_VolPartition.c`,
 so a new option of either tool fails it until the mirror has it. `CAT_VolSegment`,
-`CAT_SegmentAmap()` and the `-las` options of `CAT_VolUnifiedSeg` have no binding yet.
+`CAT_SegmentAmap()`, `CAT_VolSkullstrip` and the `-las` options of `CAT_VolUnifiedSeg` have no
+binding yet.
 
 The surface chain has both layers too (`cat_surf/_chain.pyx`): `cat_surf.surf_estimate`,
 `surf_estimate_defaults` (`amap=True`: the thickness correction of `-amap`),
@@ -3761,6 +3762,52 @@ Things that are easy to break:
 Tested with stub binaries (shell scripts that create the outputs and sleep) for the pool limit,
 the summary, `--gz`/`--rp`/`--debug` and interrupts in both phases, under bash 3.2 and 5.2 on
 macOS; Linux and Windows are not tested.
+
+## Neural networks (`CAT_BrainNet`, `CAT_NetOnnx`, `CAT_VolSkullstrip`)
+
+The goal is T1Prep's network route without Python, in CAT26 and in a browser. The code is in
+three layers, and the split is what makes both possible:
+
+| Layer | Files | What it knows |
+| --- | --- | --- |
+| stages | `CAT_BrainNet.[ch]` | everything around the networks; runs them through a `CAT_Net` |
+| interface | `CAT_Net.h` | "run the network called name on this tensor", one function pointer |
+| runtime | `CAT_NetOnnx.[ch]` | ONNX Runtime, opened with `dlopen()` / `LoadLibrary()` |
+
+- **Nothing links ONNX Runtime.** The Linux binaries run from glibc 2.14 on (see
+  `binaries.yml`), the library needs a far newer one, and only the tools that run networks need
+  it at all. The one symbol looked up is `OrtGetApiBase`. A browser build leaves
+  `CAT_NetOnnx` out and gives `CAT_BrainNet` a `CAT_Net` that calls ONNX Runtime Web.
+- **The header is that of 1.17 on purpose** (`3rdparty/onnxruntime/README.md`): the API is only
+  extended, and a newer header would refuse the last libraries for Intel Macs (1.23). MinGW's
+  `specstrings.h` lacks `_Frees_ptr_opt_`, which `CAT_NetOnnx.c` therefore defines.
+- **The ONNX files come from T1Prep** (`python -m t1prep.nn.onnx_graph`). Do not export the
+  networks with torch's exporter: it writes `InstanceNormalization`, whose CPU kernel in ONNX
+  Runtime is too inaccurate for whole volumes (label errors up to 0.28 in the coarse
+  segmentation network).
+- Tensors have z as their fastest axis and run towards R, A and S. `CAT_BrainNet.c` works in that
+  order throughout: one call of `CAT_SegmentGridReorder()` with the axes reversed.
+
+### The skull-strip (`CAT_BrainNetStrip()`)
+
+A port of T1Prep's `stages/skullstrip.py`, which is deepbet's. **With the trained networks the
+mask is T1Prep's voxel by voxel**, with its torch and its ONNX backend, on five images: HR075
+(0.75 mm, PIL), the same with 3 mm slices and with an oblique header at 1.5 mm, and two real
+scans of 1 mm (LIA) and 2 mm (RAS). `tests/test_brainnet.c` holds it to T1Prep's own code with
+stand-in networks, so that it needs neither ONNX Runtime nor the weights; the reference values
+come from `tests/brainnet_reference/make_reference.py`. What is easy to break:
+
+- **`nearest_index()` computes in single precision**, as torch does. In double precision another
+  voxel is taken for one box size in six on the way back from 256 voxels (159, 189, 206 ...).
+- The box is rounded to even (`rintf()`), also as torch does.
+- **`fill_voids()` is not `fill_holes()`**: faces only, from the border of the box. `fill_holes()`
+  keeps the largest background component over faces and edges.
+- The mean and the standard deviation are summed in double, torch's in single precision; the
+  networks' input differs in the last digits.
+
+T1Prep filters the image with SANLM before, which the tool leaves to `CAT_VolSanlm`. T1Prep does
+it in RAS storage order, `CAT_VolSanlm` in that of the file, and the filter depends on the order:
+a chain that has to give T1Prep's result reorders the image first.
 
 ## Architecture rules
 

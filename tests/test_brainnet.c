@@ -1,0 +1,463 @@
+#include "minunit.h"
+#include "../Lib/CAT_BrainNet.c" /* its static functions are tested too */
+
+#include <stdio.h>
+
+/* T1Prep's own code on the same heads with the same stand-in networks:
+   printed by tests/brainnet_reference/make_reference.py. */
+static const struct
+{
+    int dims[3];       /* in RAS order */
+    const char *codes; /* where the storage axes run to */
+    int brain;         /* voxels of the mask */
+    unsigned int mask, prob; /* checksums in storage order */
+} REFERENCE[] = {
+    {{61, 97, 83}, "RAS", 61329, 0x3479018eu, 0xf5ea626bu},
+    {{110, 128, 96}, "PIL", 168685, 0xcffc8b5eu, 0xe0e2ded4u},
+    {{83, 70, 103}, "LSA", 74646, 0x9465a7dbu, 0x90f00939u}
+};
+
+/* The box of a block of head, where the centre or the size ends in .5. */
+static const struct
+{
+    int block[3][2]; /* first and last plane on the grid of the box network */
+    int dims[3];     /* of the image */
+    int start[3], bdims[3];
+} BOXES[] = {
+    {{{10, 100}, {21, 97}, {33, 118}}, {64, 64, 64}, {0, 7, 12}, {55, 46, 52}},
+    {{{3, 90}, {40, 80}, {50, 61}}, {192, 160, 224}, {0, 45, 85}, {149, 62, 25}},
+    {{{0, 127}, {1, 126}, {20, 101}}, {176, 256, 240}, {0, 0, 22}, {176, 256, 184}}
+};
+
+/* What torch's "nearest-exact" takes where double precision takes the next
+   voxel: sizes in and out, output voxel, input voxel. */
+static const int NEAREST[][4] = {
+    {256, 159, 79, 127},
+    {256, 189, 94, 127},
+    {256, 206, 51, 64},
+    {256, 206, 154, 192},
+    {256, 245, 122, 127}
+};
+
+/* =========================================================================
+ * Stand-in networks
+ * ========================================================================= */
+
+typedef struct
+{
+    int calls;       /* how often a network ran */
+    int fail;        /* the call that fails, from 1 */
+    int blind;       /* the box network sees no head */
+    int wrong;       /* a name or a dimension was not the expected one */
+    float corner[3]; /* what the box network sees near the superior, the
+                        anterior and the right end of the image */
+} stand_in;
+
+/* Both networks give their input, scaled to 0..1, as their second channel, the
+   box network whether it exceeds 0.3. */
+static int
+run_stand_in(void *ctx, const char *name, const int idims[4], const float *in,
+             const int odims[4], float *out)
+{
+    stand_in *s = (stand_in *)ctx;
+    const int box = !strcmp(name, "brain_extraction_bbox_model"), size = box ? 128 : 256;
+    const size_t n = (size_t)size * size * size;
+    float lo = in[0], hi = in[0];
+    size_t i;
+    int a;
+
+    s->calls++;
+    if (!box && strcmp(name, "brain_extraction_model"))
+        s->wrong++;
+    for (a = 1; a < 4; a++)
+        s->wrong += (idims[a] != size) + (odims[a] != size);
+    s->wrong += (idims[0] != 1) + (odims[0] != 2);
+    if (s->wrong || s->calls == s->fail)
+        return 1;
+    for (i = 0; i < n; i++)
+    {
+        lo = (in[i] < lo) ? in[i] : lo;
+        hi = (in[i] > hi) ? in[i] : hi;
+    }
+    for (i = 0; i < n; i++)
+    {
+        const float p = (in[i] - lo) / (hi - lo);
+
+        out[n + i] = s->blind ? 0.0f : box ? (p > 0.3f) : p;
+        out[i] = 1.0f - out[n + i];
+    }
+    if (box) /* z is the fastest axis of a tensor, x the slowest */
+    {
+        s->corner[0] = in[120 + 128 * (64 + 128 * 64)];
+        s->corner[1] = in[64 + 128 * (120 + 128 * 64)];
+        s->corner[2] = in[64 + 128 * (64 + 128 * 120)];
+    }
+    return 0;
+}
+
+/* =========================================================================
+ * Heads
+ * ========================================================================= */
+
+static int
+inside(const long long p[3], const long long n[3], int cx, int cy, int cz, int r)
+{
+    const long long a = (100 * p[0] - cx * n[0]) * n[1] * n[2];
+    const long long b = (100 * p[1] - cy * n[1]) * n[0] * n[2];
+    const long long c = (100 * p[2] - cz * n[2]) * n[0] * n[1];
+    const double v = (double)n[0] * n[1] * n[2];
+
+    return (double)(a * a + b * b + c * c) <= (double)(r * r) * v * v;
+}
+
+/* Voxel-to-world matrix of an image whose axes run to codes; dims are the
+   dimensions in RAS order, sdims those in storage order. */
+static void
+orientation(const char *codes, const int dims[3], int sdims[3], double mat[16])
+{
+    int a;
+
+    memset(mat, 0, 16 * sizeof(double));
+    mat[15] = 1.0;
+    for (a = 0; a < 3; a++)
+    {
+        const int w = strchr("RL", codes[a]) ? 0 : strchr("AP", codes[a]) ? 1 : 2;
+        const int back = strchr("LPI", codes[a]) != NULL;
+
+        sdims[a] = dims[w];
+        mat[4 * w + a] = back ? -1.0 : 1.0;
+        mat[4 * w + 3] = back ? dims[w] - 1 : 0.0;
+    }
+}
+
+/* A head in the storage order of mat: scalp, skull, a brain with a hole, and an
+   island as bright as the brain in the skull (head() of make_reference.py). */
+static float *
+make_head(const int dims[3], const int sdims[3], const double mat[16])
+{
+    const long long n[3] = {dims[0], dims[1], dims[2]};
+    float *img = (float *)malloc(sizeof(float) * (size_t)sdims[0] * sdims[1] * sdims[2]);
+    float *v = img;
+    int i, j, k, a;
+
+    for (k = 0; k < sdims[2]; k++)
+        for (j = 0; j < sdims[1]; j++)
+            for (i = 0; i < sdims[0]; i++, v++)
+            {
+                long long p[3];
+
+                for (a = 0; a < 3; a++)
+                    p[a] = 2 * (long long)(mat[4 * a] * i + mat[4 * a + 1] * j +
+                                           mat[4 * a + 2] * k + mat[4 * a + 3]) - (n[a] - 1);
+                *v = 0.0f;
+                if (inside(p, n, 5, -3, 8, 80)) *v = 40.0f;
+                if (inside(p, n, 5, -3, 8, 72)) *v = 15.0f;
+                if (inside(p, n, 5, -3, 8, 62)) *v = 100.0f;
+                if (inside(p, n, 20, 10, 10, 8)) *v = 0.0f;
+                if (inside(p, n, -62, -3, 8, 4)) *v = 100.0f;
+            }
+    return img;
+}
+
+/* FNV-1a over bytes */
+static unsigned int
+checksum(const unsigned char *v, size_t n)
+{
+    unsigned int h = 2166136261u;
+    size_t i;
+
+    for (i = 0; i < n; i++)
+        h = (h ^ v[i]) * 16777619u;
+    return h;
+}
+
+/* =========================================================================
+ * Tests
+ * ========================================================================= */
+
+/* The mask and the probability of T1Prep, voxel by voxel, for three grids in
+   three orientations. */
+static void
+test_reference(void)
+{
+    size_t c, i;
+
+    for (c = 0; c < sizeof(REFERENCE) / sizeof(REFERENCE[0]); c++)
+    {
+        const int *d = REFERENCE[c].dims;
+        const size_t n = (size_t)d[0] * d[1] * d[2];
+        stand_in s = {0, 0, 0, 0, {0, 0, 0}};
+        const CAT_Net net = {run_stand_in, &s};
+        unsigned char *mask = (unsigned char *)malloc(n), *p = (unsigned char *)malloc(n);
+        float *prob = (float *)malloc(sizeof(float) * n), *img;
+        double mat[16];
+        int sd[3], brain = 0;
+
+        orientation(REFERENCE[c].codes, d, sd, mat);
+        img = make_head(d, sd, mat);
+        MU_ASSERT("strip", CAT_BrainNetStrip(img, sd, mat, 0.5, &net, mask, prob) == 0);
+        MU_ASSERT("the networks were not called as expected", s.calls == 2 && !s.wrong);
+        for (i = 0; i < n; i++)
+        {
+            brain += mask[i];
+            p[i] = (unsigned char)rintf(100.0f * prob[i]);
+        }
+        MU_ASSERT("number of brain voxels", brain == REFERENCE[c].brain);
+        MU_ASSERT("mask", checksum(mask, n) == REFERENCE[c].mask);
+        MU_ASSERT("probability", checksum(p, n) == REFERENCE[c].prob);
+
+        /* the same without the probability */
+        MU_ASSERT("strip", CAT_BrainNetStrip(img, sd, mat, 0.5, &net, p, NULL) == 0);
+        MU_ASSERT("mask without the probability", !memcmp(mask, p, n));
+        free(img);
+        free(mask);
+        free(p);
+        free(prob);
+    }
+}
+
+/* The networks see superior, anterior and right where they expect them,
+   whatever the storage order. */
+static void
+test_axes(void)
+{
+    static const char *const codes[] = {"RAS", "PIL", "ASR"};
+    const int d[3] = {64, 80, 72};
+    const size_t n = (size_t)64 * 80 * 72;
+    unsigned char *mask = (unsigned char *)malloc(n);
+    size_t c;
+
+    for (c = 0; c < 3; c++)
+    {
+        stand_in s = {0, 0, 0, 0, {0, 0, 0}};
+        const CAT_Net net = {run_stand_in, &s};
+        double mat[16];
+        int sd[3], i, j, k, a;
+        float *img, *v;
+
+        orientation(codes[c], d, sd, mat);
+        v = img = (float *)malloc(sizeof(float) * n);
+        for (k = 0; k < sd[2]; k++)
+            for (j = 0; j < sd[1]; j++)
+                for (i = 0; i < sd[0]; i++, v++)
+                {
+                    double q[3];
+
+                    for (a = 0; a < 3; a++)
+                        q[a] = (mat[4 * a] * i + mat[4 * a + 1] * j + mat[4 * a + 2] * k +
+                                mat[4 * a + 3]) / d[a];
+                    *v = (q[2] > 0.8) ? 30.0f : (q[1] > 0.8) ? 60.0f : (q[0] > 0.8) ? 90.0f : 0.0f;
+                }
+        (void)CAT_BrainNetStrip(img, sd, mat, 0.5, &net, mask, NULL);
+        MU_ASSERT("an axis is not where the networks expect it",
+                  s.corner[0] < s.corner[1] && s.corner[1] < s.corner[2]);
+        free(img);
+    }
+    free(mask);
+}
+
+static void
+test_errors(void)
+{
+    const int d[3] = {40, 44, 36};
+    const size_t n = (size_t)40 * 44 * 36;
+    stand_in s = {0, 0, 0, 0, {0, 0, 0}};
+    const CAT_Net net = {run_stand_in, &s};
+    unsigned char *mask = (unsigned char *)malloc(n), *other = (unsigned char *)malloc(n);
+    double mat[16], flat[16];
+    int sd[3], zero[3] = {40, 0, 36};
+    float *img;
+    size_t i;
+
+    orientation("RAS", d, sd, mat);
+    img = make_head(d, sd, mat);
+    MU_ASSERT("a good call", CAT_BrainNetStrip(img, d, mat, 0.5, &net, mask, NULL) == 0);
+
+    memset(flat, 0, sizeof(flat));
+    MU_ASSERT("singular matrix", CAT_BrainNetStrip(img, d, flat, 0.5, &net, mask, NULL) == 1);
+    MU_ASSERT("no voxels", CAT_BrainNetStrip(img, zero, mat, 0.5, &net, mask, NULL) == 1);
+    MU_ASSERT("not a number", CAT_BrainNetStrip(img, d, mat, NAN, &net, mask, NULL) == 1);
+    MU_ASSERT("no networks", CAT_BrainNetStrip(img, d, mat, 0.5, NULL, mask, NULL) == 1);
+
+    s.calls = 0;
+    s.fail = 1;
+    MU_ASSERT("first network", CAT_BrainNetStrip(img, d, mat, 0.5, &net, mask, NULL) == 3);
+    s.calls = 0;
+    s.fail = 2;
+    MU_ASSERT("second network", CAT_BrainNetStrip(img, d, mat, 0.5, &net, mask, NULL) == 3);
+    s.fail = 0;
+    s.blind = 1;
+    MU_ASSERT("no head", CAT_BrainNetStrip(img, d, mat, 0.5, &net, mask, NULL) == 4);
+    s.blind = 0;
+    /* probabilities end at 1 */
+    MU_ASSERT("no brain", CAT_BrainNetStrip(img, d, mat, 1.0, &net, mask, NULL) == 4);
+
+    /* voxels that are not finite count as 0 */
+    MU_ASSERT("zeros", CAT_BrainNetStrip(img, d, mat, 0.5, &net, other, NULL) == 0);
+    img[0] = NAN;
+    img[n - 1] = INFINITY;
+    MU_ASSERT("not finite", CAT_BrainNetStrip(img, d, mat, 0.5, &net, mask, NULL) == 0);
+    MU_ASSERT("not finite is not 0", !memcmp(mask, other, n));
+
+    for (i = 0; i < n; i++)
+        img[i] = 7.0f;
+    MU_ASSERT("constant image", CAT_BrainNetStrip(img, d, mat, 0.5, &net, mask, NULL) == 4);
+    free(img);
+    free(mask);
+    free(other);
+}
+
+/* A hole that leaks through an edge or a corner is a hole, one that leaks
+   through a face is not, and a background in two parts stays. */
+static void
+test_fill_voids(void)
+{
+    static const struct
+    {
+        int leak[3], filled;
+    } cases[] = {{{0, 0, 0}, 1}, {{2, 2, 3}, 1}, {{2, 2, 2}, 1}, {{2, 4, 4}, 0}};
+    const int d[3] = {9, 9, 9}, line[3] = {1, 5, 1};
+    unsigned char m[729], l[5] = {1, 0, 1, 0, 0};
+    size_t c;
+    int x, y, z, sum;
+
+    for (c = 0; c < sizeof(cases) / sizeof(cases[0]); c++)
+    {
+        for (z = 0; z < 9; z++)
+            for (y = 0; y < 9; y++)
+                for (x = 0; x < 9; x++)
+                {
+                    const int r = abs(x - 4) > abs(y - 4) ? abs(x - 4) : abs(y - 4);
+                    const int s = r > abs(z - 4) ? r : abs(z - 4);
+
+                    m[x + 9 * (y + 9 * z)] = (s == 2); /* a hollow cube */
+                }
+        m[cases[c].leak[0] + 9 * (cases[c].leak[1] + 9 * cases[c].leak[2])] = 0;
+        MU_ASSERT("memory", fill_voids(m, d) == 0);
+        MU_ASSERT("hole", m[4 + 9 * (4 + 9 * 4)] == cases[c].filled);
+    }
+    for (z = 0; z < 9; z++)
+        for (y = 0; y < 9; y++)
+            for (x = 0; x < 9; x++)
+                m[x + 9 * (y + 9 * z)] = (y == 4);
+    MU_ASSERT("memory", fill_voids(m, d) == 0);
+    for (x = 0, sum = 0; x < 729; x++)
+        sum += m[x];
+    MU_ASSERT("two backgrounds", sum == 81);
+    /* a volume one voxel wide is all border */
+    MU_ASSERT("memory", fill_voids(l, line) == 0);
+    MU_ASSERT("line", l[0] == 1 && l[1] == 0 && l[2] == 1 && l[4] == 0);
+}
+
+static void
+test_head_box(void)
+{
+    unsigned char *head = (unsigned char *)malloc((size_t)BOX_SIZE * BOX_SIZE * BOX_SIZE), *h;
+    int start[3], bdims[3], i, j, k;
+    size_t c;
+
+    for (c = 0; c < sizeof(BOXES) / sizeof(BOXES[0]); c++)
+    {
+        const int(*b)[2] = BOXES[c].block;
+
+        for (k = 0, h = head; k < BOX_SIZE; k++)
+            for (j = 0; j < BOX_SIZE; j++)
+                for (i = 0; i < BOX_SIZE; i++)
+                    *h++ = (i >= b[0][0] && i <= b[0][1] && j >= b[1][0] && j <= b[1][1] &&
+                            k >= b[2][0] && k <= b[2][1]);
+        MU_ASSERT("box", head_box(head, BOXES[c].dims, start, bdims) == 0);
+        MU_ASSERT("start of the box", !memcmp(start, BOXES[c].start, sizeof(start)));
+        MU_ASSERT("size of the box", !memcmp(bdims, BOXES[c].bdims, sizeof(bdims)));
+    }
+    /* a head below 2% of every plane is none */
+    memset(head, 0, (size_t)BOX_SIZE * BOX_SIZE * BOX_SIZE);
+    head[0] = 1;
+    MU_ASSERT("a voxel is a head", head_box(head, BOXES[0].dims, start, bdims) == 4);
+    free(head);
+}
+
+static void
+test_nearest(void)
+{
+    size_t c;
+    int i;
+
+    for (c = 0; c < sizeof(NEAREST) / sizeof(NEAREST[0]); c++)
+        MU_ASSERT("nearest voxel",
+                  nearest_index(NEAREST[c][0], NEAREST[c][1], NEAREST[c][2]) == NEAREST[c][3]);
+    for (i = 0; i < 128; i++)
+        MU_ASSERT("same size", nearest_index(128, 128, i) == i);
+    MU_ASSERT("one voxel", nearest_index(1, 128, 127) == 0);
+}
+
+/* Two voxels that touch at a corner are one component, larger than a single
+   voxel before them; of two equal components the first one stays. */
+static void
+test_largest_component(void)
+{
+    const int d[3] = {4, 4, 4};
+    unsigned char m[64];
+    int i, sum;
+
+    memset(m, 0, sizeof(m));
+    m[0] = m[2 + 4 * (2 + 4 * 2)] = m[3 + 4 * (3 + 4 * 3)] = 1;
+    MU_ASSERT("corner", largest_component(m, d) == 2);
+    MU_ASSERT("single voxel stays", !m[0] && m[2 + 4 * (2 + 4 * 2)] && m[63]);
+    memset(m, 0, sizeof(m));
+    m[0] = m[1] = m[62] = m[63] = 1;
+    MU_ASSERT("ties", largest_component(m, d) == 2);
+    for (i = 0, sum = 0; i < 64; i++)
+        sum += m[i];
+    MU_ASSERT("the first of two", sum == 2 && m[0] && m[1]);
+    memset(m, 0, sizeof(m));
+    MU_ASSERT("empty", largest_component(m, d) == 0);
+}
+
+static void
+test_quantile(void)
+{
+    enum { N = 5000 };
+    static float a[N], b[N];
+    unsigned int seed = 1;
+    int i, j;
+
+    for (i = 0; i < N; i++)
+    {
+        seed = seed * 1103515245u + 12345u;
+        a[i] = (float)((seed >> 16) % 1000); /* with ties */
+    }
+    memcpy(b, a, sizeof(a));
+    for (i = 1; i < N; i++) /* sorted reference */
+    {
+        const float t = b[i];
+
+        for (j = i; j > 0 && b[j - 1] > t; j--)
+            b[j] = b[j - 1];
+        b[j] = t;
+    }
+    MU_ASSERT("smallest", quantile(a, N, 0.0f) == b[0]);
+    MU_ASSERT("largest", quantile(a, N, 1.0f) == b[N - 1]);
+    for (i = 1; i < 200; i++)
+    {
+        const float rank = i / 200.0f * (N - 1);
+        const int k = (int)rank;
+
+        MU_ASSERT("quantile", fabsf(quantile(a, N, i / 200.0f) -
+                                    (b[k] + (rank - k) * (b[k + 1] - b[k]))) < 1e-3f);
+    }
+}
+
+int
+main(void)
+{
+    MU_RUN_TEST(test_reference);
+    MU_RUN_TEST(test_axes);
+    MU_RUN_TEST(test_errors);
+    MU_RUN_TEST(test_fill_voids);
+    MU_RUN_TEST(test_head_box);
+    MU_RUN_TEST(test_nearest);
+    MU_RUN_TEST(test_largest_component);
+    MU_RUN_TEST(test_quantile);
+    printf("%d tests run, %d failed\n", tests_run, tests_failed);
+    return tests_failed ? 1 : 0;
+}

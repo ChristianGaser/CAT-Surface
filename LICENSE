@@ -66,6 +66,9 @@ Permissive licenses:
 - zlib: zlib license
 - expat: MIT license
 - nii2mesh: BSD-2-Clause (Chris Rorden)
+- onnxruntime (the header of its C API): MIT license (Microsoft)
+- deepbet, ported in Lib/CAT_BrainNet.c: MIT license (Medical Machine Learning
+  Lab, University of Muenster)
 
 GPL licenses:
 - s2kit10: GPL-2+ (Kostelec & Rockmore)

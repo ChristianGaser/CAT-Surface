@@ -30,6 +30,7 @@ CAT-Surface/
 │   ├── zlib/, expat/           # Bundled compression/XML deps
 │   ├── dartel/, s2kit10/       # SPM dartel registration, spherical harmonics
 │   ├── nii2mesh/               # Mesh simplification (quadric decimation)
+│   ├── onnxruntime/            # Header of ONNX Runtime's C API (opened at run time)
 │   ├── genus0/                 # Topology correction
 ├── Include/
 │   ├── CAT_*.h                 # Public-ish headers for CAT library modules

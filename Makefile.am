@@ -27,6 +27,7 @@ CFLAGS0 = -DHAVE_ZLIB -I$(top_srcdir)/Include \
     -I$(top_srcdir)/3rdparty/bicpl-surface/Include \
     -I$(top_srcdir)/3rdparty/bicpl-surface/Include/bicpl \
     -I$(top_srcdir)/3rdparty/nii2mesh \
+    -I$(top_srcdir)/3rdparty/onnxruntime \
     -I$(top_srcdir)/3rdparty/spm_shoot
 
 if EMSCRIPTEN
@@ -106,6 +107,9 @@ EXTRA_DIST = \
     3rdparty/nii2mesh/README.md \
     3rdparty/nii2mesh/meshtypes.h \
     3rdparty/nii2mesh/quadric.h \
+    3rdparty/onnxruntime/LICENSE \
+    3rdparty/onnxruntime/README.md \
+    3rdparty/onnxruntime/onnxruntime_c_api.h \
     $(m4_files)
 
 s2kit10_SRC = \
@@ -365,6 +369,9 @@ noinst_HEADERS = \
     Include/CAT_Kmeans.h \
     Include/CAT_Amap.h \
     Include/CAT_Bmap.h \
+    Include/CAT_BrainNet.h \
+    Include/CAT_Net.h \
+    Include/CAT_NetOnnx.h \
     Include/CAT_NiftiLib.h \
     Include/CAT_MarchingCubes.h \
     Include/CAT_SafeAlloc.h \
@@ -481,6 +488,8 @@ libCAT_la_SOURCES = \
     Lib/CAT_Kmeans.c \
     Lib/CAT_Amap.c \
     Lib/CAT_Bmap.c \
+    Lib/CAT_BrainNet.c \
+    Lib/CAT_NetOnnx.c \
     Lib/CAT_NiftiLib.c \
     Lib/CAT_Sanlm.c \
     Lib/CAT_Ornlm.c \
