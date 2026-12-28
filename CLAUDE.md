@@ -4032,6 +4032,18 @@ of it is what T1Prep's correction adds; on HR075 (696 ml of GM) T1Prep's gives 7
 That is one brain. Islands and handles of the white matter are as many as before (0.98 and 0.96
 times).
 
+Thickness of the left hemisphere, every label map through the same `CAT_VolPartition` and
+`CAT_SurfEstimate`:
+
+| | HR075, field of 6% / 12% (truth 2.22 mm) | MAE against the truth | ds000030 sub-10159 |
+| --- | --- | --- | --- |
+| T1Prep's correction | 2.36 / 2.37 mm | 0.185 / 0.192 mm | 2.38 mm |
+| **the networks' own basis** | 2.34 / 2.34 mm | 0.159 / 0.161 mm | 2.25 mm |
+
+On the real scan the correction alone makes the cortex 0.13 mm thinner, on the phantom 0.02 to 0.03 mm;
+its grey matter is also among those that change most (-3.7%). The change sits at the boundary to CSF.
+A full T1Prep run gives 2.33 mm. Do not mix the results of the two routes in one study.
+
 ### The networks in the chain (`CAT_VolSegment -models`, `CAT_SegmentOpts::net`)
 
 With `net` set `CAT_Segment()` runs the networks in place of the unified segmentation, and every
