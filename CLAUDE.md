@@ -126,7 +126,8 @@ file itself (the binaries also find `t1.nii` for `t1`), and what the library pri
 `verbose` goes to the C `stdout`, which `contextlib.redirect_stdout` does not capture. The
 smoke test reads the option tables of `Progs/CAT_VolLas.c` and `Progs/CAT_VolPartition.c`,
 so a new option of either tool fails it until the mirror has it. `CAT_VolSegment`,
-`CAT_SegmentAmap()` and the `-las` options of `CAT_VolUnifiedSeg` have no binding yet.
+`CAT_SegmentAmap()`, `CAT_VolSkullstrip` and the `-las` options of `CAT_VolUnifiedSeg` have no
+binding yet.
 
 The surface chain has both layers too (`cat_surf/_chain.pyx`): `cat_surf.surf_estimate`,
 `surf_estimate_defaults` (`amap=True`: the thickness correction of `-amap`),
@@ -3881,6 +3882,107 @@ Things that are easy to break:
 Tested with stub binaries (shell scripts that create the outputs and sleep) for the pool limit,
 the summary, `--gz`/`--rp`/`--debug` and interrupts in both phases, under bash 3.2 and 5.2 on
 macOS (the bar in a pseudo-terminal of 60 to 100 columns, bash 3.2 only); Linux and Windows are not tested.
+
+## Neural networks (`CAT_BrainNet`, `CAT_NetOnnx`, `CAT_VolSkullstrip`)
+
+The goal is T1Prep's network route without Python, in CAT26 and in a browser. The code is in
+three layers, and the split is what makes both possible:
+
+| Layer | Files | What it knows |
+| --- | --- | --- |
+| stages | `CAT_BrainNet.[ch]` | everything around the networks; runs them through a `CAT_Net` |
+| interface | `CAT_Net.h` | "run the network called name on this tensor", one function pointer |
+| runtime | `CAT_NetOnnx.[ch]` | ONNX Runtime, opened with `dlopen()` / `LoadLibrary()` |
+
+- **Nothing links ONNX Runtime.** The Linux binaries run from glibc 2.14 on (see
+  `binaries.yml`), the library needs a far newer one, and only the tools that run networks need
+  it at all. The one symbol looked up is `OrtGetApiBase`. A browser build leaves
+  `CAT_NetOnnx` out and gives `CAT_BrainNet` a `CAT_Net` that calls ONNX Runtime Web.
+- **The header is that of 1.17 on purpose** (`3rdparty/onnxruntime/README.md`): the API is only
+  extended, and a newer header would refuse the last libraries for Intel Macs (1.23). MinGW's
+  `specstrings.h` lacks `_Frees_ptr_opt_`, which `CAT_NetOnnx.c` therefore defines.
+- **The ONNX files come from T1Prep** (`python -m t1prep.nn.onnx_graph`). Do not export the
+  networks with torch's exporter: it writes `InstanceNormalization`, whose CPU kernel in ONNX
+  Runtime is too inaccurate for whole volumes (label errors up to 0.28 in the coarse
+  segmentation network).
+- Tensors have z as their fastest axis and run towards R, A and S. `CAT_BrainNet.c` works in that
+  order throughout: one call of `CAT_SegmentGridReorder()` with the axes reversed.
+
+### The skull-strip (`CAT_BrainNetStrip()`)
+
+A port of T1Prep's `stages/skullstrip.py`, which is deepbet's. **With the trained networks the
+mask is T1Prep's voxel by voxel**, with its torch and its ONNX backend, on five images: HR075
+(0.75 mm, PIL), the same with 3 mm slices and with an oblique header at 1.5 mm, and two real
+scans of 1 mm (LIA) and 2 mm (RAS). `tests/test_brainnet.c` holds it to T1Prep's own code with
+stand-in networks, so that it needs neither ONNX Runtime nor the weights; the reference values
+come from `tests/brainnet_reference/make_reference.py`. What is easy to break:
+
+- **`nearest_index()` computes in single precision**, as torch does. In double precision another
+  voxel is taken for one box size in six on the way back from 256 voxels (159, 189, 206 ...).
+- The box is rounded to even (`rintf()`), also as torch does.
+- **`fill_voids()` is not `fill_holes()`**: faces only, from the border of the box. `fill_holes()`
+  keeps the largest background component over faces and edges.
+- The mean and the standard deviation are summed in double, torch's in single precision; the
+  networks' input differs in the last digits.
+
+T1Prep filters the image with SANLM before, which the tool leaves to `CAT_VolSanlm`. T1Prep does
+it in RAS storage order, `CAT_VolSanlm` in that of the file, and the filter depends on the order:
+a chain that has to give T1Prep's result reorders the image first.
+
+### The registration for the networks (`CAT_BrainNetAffine()`)
+
+T1Prep's registration (torchreg, the stripped brain onto `Template_05mm_bet`) is **not** ported.
+`CAT_BrainNetAffine()` takes that of the unified segmentation, on the whole head, and zooms it
+about the centre of the brain until the brain mask of `CAT_BrainNetStrip()` has the size T1Prep
+gives it on the templates (`CAT_BRAINNET_BRAIN_ML`, from `tests/brainnet_reference/fit_size.py`).
+
+**The networks depend on the size of the brain, hardly on its position.** The two registrations
+aim at different templates: T1Prep's at a brain mask of 1824 ml, that of the unified segmentation
+at tissue with the outer CSF, 1985 ml. Labels of T1Prep's networks on the grid of the image, 13
+scans of 12 brains (8 to 89 years, 1.5 to 7 T, five storage orders; the two phantom scans count
+once), against those with T1Prep's own registration:
+
+| registration | GM, mean (largest) | WM, mean (largest) | Dice CSF / GM / WM |
+| --- | --- | --- | --- |
+| T1Prep's again, field of view changed | +0.2% (1.0%) | -0.1% (0.4%) | 0.967 / 0.985 / 0.990 |
+| unified segmentation | -2.1% (8.2%) | -4.3% (8.7%) | 0.885 / 0.955 / 0.975 |
+| ... and one fixed matrix | 0.0% (2.2%) | -0.2% (2.2%) | 0.957 / 0.982 / 0.988 |
+| **... and the zoom of the scan** | +0.1% (0.8%) | 0.0% (0.4%) | 0.962 / 0.984 / 0.988 |
+| ... and both | +0.1% (1.1%) | -0.1% (0.6%) | 0.965 / 0.984 / 0.989 |
+
+- The child lost 60 ml of grey matter without the zoom. The one scan both registrations bring to
+  the same size (ds000114 sub-01) had the same labels with either. T1Prep's second registration
+  lay up to 3.5 mm from the first (7 T) and changed no more than 1%.
+- The fixed matrix converts between the two templates and was estimated without the brain it was
+  used on. It adds nothing to the zoom that would pay for twelve constants.
+- **It is the more robust one.** Eight scans, each turned by 15 to 20 deg about an axis, shifted
+  in the field of view or cut below the brain (56 cases): its result moved by 0.8 mm at most (RMS
+  over the brain), T1Prep's by more than 4 mm in four cases and by up to 14 mm, which changed GM
+  by 3 ml at most.
+- The factor lay between 0.93 and 0.99 in these scans. It is bounded (0.88 to 1.05): a mask that
+  asks for more is wrong, or the image cuts the brain. `scale` returns it, for a warning.
+- Agreement with T1Prep is not accuracy: on the one brain with a known truth (HR075, 574 ml of
+  WM) the registration without the zoom gives 571 ml, T1Prep's 595 and the one with the zoom 594.
+- 4 to 5 s on four cores. Infants and large lesions are not tested.
+
+### The segmentation (`CAT_BrainNetSegment()`)
+
+A port of T1Prep's `stages/segmentation.py`, which is deepmriprep's: the coarse network, then 18
+patch networks on 27 patches. No tool calls it yet: it starts from the bias-corrected brain on
+T1Prep's working grid (339 x 411 x 339 voxels, `CAT_SegmentGridTemplate()`), and T1Prep's bias
+correction is not ported.
+
+On HR075 (masked with its label, not registered) 13 of 14.5 million rounded labels differ from
+T1Prep's with torch, as many as between T1Prep's own two backends (10); CSF, GM and WM agree to
+0.0001 ml. It takes 40 s on four cores of a 2.1 GHz Xeon, against 146-162 s with torch, and
+3.0 GB, nearly all of it for the coarse network.
+
+- **The last nine patches run on the first nine networks, mirrored** in and out. The corners in
+  `PATCHES` are `patches.csv` of T1Prep, right, anterior, superior.
+- The resize has the corner voxels on each other (torch's `align_corners`), the skull-strip's has
+  the edges.
+- The patches are blended by the sum of the weighted labels over the sum of the weights, where
+  T1Prep normalises the weights first: a volume less, and the last digits.
 
 ## Architecture rules
 

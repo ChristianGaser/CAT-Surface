@@ -16,6 +16,7 @@ downloads are needed during compilation.
 | **zlib** | Compression library (version 1.3.2, 2026) | zlib License | [zlib.net](https://zlib.net/) |
 | **expat** | XML parsing library (version 2.9.0, 2026) | MIT License | [libexpat](https://libexpat.github.io/) |
 | **nii2mesh** | Mesh simplification (quadric decimation) | BSD-2-Clause | [neurolabusc/nii2mesh](https://github.com/neurolabusc/nii2mesh) |
+| **onnxruntime** | Header of the C API of ONNX Runtime (version 1.17.3, 2024); the library itself is opened at run time and not bundled | MIT License | [microsoft/onnxruntime](https://github.com/microsoft/onnxruntime) |
 | **s2kit10** | Spherical harmonics transform | GPL-2+ | Kostelec & Rockmore |
 | **spm_shoot** | Geodesic shooting primitives of SPM26 (`spm_diffeo`, B-splines) | GPL-2+ (SPM) | John Ashburner, Wellcome Centre for Human Neuroimaging |
 | **dartel** | Diffeomorphic registration (no longer bundled, see below) | GPL-2+ (SPM) | John Ashburner |
@@ -23,13 +24,13 @@ downloads are needed during compilation.
 
 ## License Notes
 
-### Permissive Licenses (bicpl-surface, volume_io, nifti, gifticlib, zlib, expat, nii2mesh)
+### Permissive Licenses (bicpl-surface, volume_io, nifti, gifticlib, zlib, expat, nii2mesh, onnxruntime)
 These components have permissive licenses (MIT, BSD, public domain, zlib) that
 allow use in both open-source and commercial applications. Most of them still
 require that their notice is kept with every copy: see `zlib/LICENSE`,
 `expat/COPYING`, `volume_io/LICENSE` (which also covers the bundled netCDF and
 ParseArgv headers), `bicpl-surface/COPYING`, `nifti/LICENSE`,
-`gifticlib/LICENSE.gifti` and `nii2mesh/LICENSE`.
+`gifticlib/LICENSE.gifti`, `nii2mesh/LICENSE` and `onnxruntime/LICENSE`.
 
 ### GPL Components (fftw, s2kit10, spm_shoot, dartel)
 - **fftw**: GPL-2+ (see `fftw/COPYING`). It is built as a static library and
