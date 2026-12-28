@@ -3968,14 +3968,13 @@ once), against those with T1Prep's own registration:
 ### The segmentation (`CAT_BrainNetSegment()`)
 
 A port of T1Prep's `stages/segmentation.py`, which is deepmriprep's: the coarse network, then 18
-patch networks on 27 patches. No tool calls it yet: it starts from the bias-corrected brain on
-T1Prep's working grid (339 x 411 x 339 voxels, `CAT_SegmentGridTemplate()`), and T1Prep's bias
-correction is not ported.
+patch networks on 27 patches, on T1Prep's working grid (339 x 411 x 339 voxels,
+`CAT_SegmentGridTemplate()`) and nothing else.
 
 On HR075 (masked with its label, not registered) 13 of 14.5 million rounded labels differ from
 T1Prep's with torch, as many as between T1Prep's own two backends (10); CSF, GM and WM agree to
-0.0001 ml. It takes 40 s on four cores of a 2.1 GHz Xeon, against 146-162 s with torch, and
-3.0 GB, nearly all of it for the coarse network.
+0.0001 ml. The networks take 40 s on four cores of a 2.1 GHz Xeon, against 146-162 s with torch,
+and 3.0 GB, nearly all of it for the coarse network.
 
 - **The last nine patches run on the first nine networks, mirrored** in and out. The corners in
   `PATCHES` are `patches.csv` of T1Prep, right, anterior, superior.
@@ -3983,6 +3982,77 @@ T1Prep's with torch, as many as between T1Prep's own two backends (10); CSF, GM 
   the edges.
 - The patches are blended by the sum of the weighted labels over the sum of the weights, where
   T1Prep normalises the weights first: a volume less, and the last digits.
+- **The image must keep the rim the spline leaves around the brain** (a voxel and a half, darker
+  than CSF). `CAT_SegmentGridImage()` cuts it off for the unified segmentation; without it the
+  0.5th percentile the image is scaled by moves, and the networks find 4% less white matter
+  *inside* the brain. `segment_two_pass()` therefore hands it a `valid` image of ones.
+
+### The bias field of the networks (`CAT_UnifiedSegBias()`)
+
+T1Prep corrects the bias twice with an N3-like histogram method, before and after the networks.
+None of that is ported. The basis is the segmentation of the networks: the label map of the coarse
+network says where white matter is, `CAT_UnifiedSegBias()` makes it uniform, all networks then run
+on the corrected image, and the final label map gives the field that is returned.
+
+`CAT_UnifiedSegBias()` is the bias model of the unified segmentation -- its splines, its prior, its
+steps from coarse to fine, and its solver (`bias_solve()`, split off from `bias_step()` for this) --
+with known tissue instead of the mixture. It fits the logarithm of the intensity where the label is
+within 0.1 of 3, with Tukey weights that take vessels and wrong labels out. Grey matter is left out:
+its intensity differs between regions. Error of the field (SD of estimated / true field in GM and
+WM) on HR075 with a known field, with the labels of the networks:
+
+| | field of 6% | field of 12% |
+| --- | --- | --- |
+| T1Prep's two corrections | 2.9% | 3.1% |
+| **30 mm (`CAT_USEG_LABEL_FWHM`)** | 1.8% | 2.2% |
+| 45 mm, the unified segmentation's | 2.0% | 3.4% |
+| 20 mm / 15 mm | 2.1% / 2.5% | 2.2% / 2.7% |
+
+- The prior is ten times that of the unified segmentation (`BL_REG`): at 1 times the field overfits
+  between the gyri, at 100 times a strong field stays (7 T).
+- **The label map of the coarse network is good enough.** Its field differs from that of the final
+  label map by 0.5 to 2% (13 scans); a whole first pass of all networks instead changed no Dice of GM
+  or WM by more than 0.001 (6 scans) and takes twice as long.
+- `correct_bias()` (`CAT_VolAmap`) is no alternative, also with the same label map: it leaves 15%
+  of slow variation in the white matter of a 7 T scan where this leaves 1%.
+
+Effect on the label map, against the truth of HR075 (Dice of GM and WM):
+
+| image the networks see | field of 6% | field of 12% |
+| --- | --- | --- |
+| corrected by T1Prep | 0.930 / 0.955 | 0.929 / 0.954 |
+| not corrected | 0.934 / 0.958 | 0.931 / 0.955 |
+| **corrected from the coarse label** | 0.934 / 0.958 | 0.933 / 0.958 |
+
+In the brain (GM and WM) the RMSE against that truth is 0.147 for both, 0.150 and 0.152 with
+T1Prep's correction. **On real scans it does not reproduce T1Prep's volumes:** in 12 brains it finds
+2.3% less grey matter (1.0 to 3.9%) and 0.2% more white matter (-1.0 to +2.0%) than the same networks
+after T1Prep's first correction, Dice 0.979 / 0.985. Without any correction it is 1.6% less, so most
+of it is what T1Prep's correction adds; on HR075 (696 ml of GM) T1Prep's gives 711 ml and this 703.
+That is one brain. Islands and handles of the white matter are as many as before (0.98 and 0.96
+times).
+
+### The networks in the chain (`CAT_VolSegment -models`, `CAT_SegmentOpts::net`)
+
+With `net` set `CAT_Segment()` runs the networks in place of the unified segmentation, and every
+stage after it (dura, LAS, AMAP, partition, deformation) is the same code: SANLM filter in RAS
+order, `CAT_BrainNetStrip()`, `CAT_BrainNetAffine()` on the unfiltered head, the brain on the
+working grid, `CAT_BrainNetSegment()`. No Python is
+needed. The label map of a 1 mm scan takes 79 s and 3.6 GB on four cores, the filter 18 s of it.
+
+- The registration has two versions. The working grid lies under the one with the zoom; the
+  shooting, the atlases and the affine maps (`-rp1`) take the one without (`unzoomed`), which fits
+  the templates. Without that the shooting would have to deform the brain by the 5% of the zoom.
+- The deformation is `CAT_VolShoot()` of the grey and white matter of the label map with the
+  settings of `deform_shoot`, as the unified segmentation computes its own.
+- The fractions (`-prob`) follow from the label map, which holds two tissues per voxel at most.
+- `-mask` (lesions) and other grids are refused. `-skullstripped 1` takes what holds data for the
+  brain.
+- **Against T1Prep's code with the same steps, in grey and white matter** (one scan): 0.09% of the
+  voxels differ by more than 0.1, Dice 0.998 / 0.999. T1Prep closes the brain mask before the
+  networks, which takes away the lowest 3.5 mm of brainstem at the border of the grid; the chain
+  keeps them.
+- `test_brainnet.c` (`test_chain`) runs the chain on a phantom with stand-in networks.
 
 ## Architecture rules
 

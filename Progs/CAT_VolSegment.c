@@ -20,6 +20,7 @@
 #include "ParseArgv.h"
 #include "CAT_NiftiLib.h"
 #include "CAT_ArgvCheck.h"
+#include "CAT_NetOnnx.h"
 #include "CAT_Segment.h"
 #include "CAT_SegmentIO.h"
 
@@ -43,6 +44,8 @@ static char *atlas_file = NULL;
 static char *guard_file = NULL;
 static char *deform_tpl_file = NULL;
 static char *mask_file = NULL;
+static char *model_dir = NULL;
+static char *library = NULL;
 static int no_las = 0;
 
 static ArgvInfo argTable[] = {
@@ -94,6 +97,16 @@ static ArgvInfo argTable[] = {
     {"-amap", ARGV_CONSTANT, (char *)1, (char *)&opts.amap,
      "AMAP: the label map of the unified segmentation is refined with AMAP."},
 
+    {NULL, ARGV_HELP, NULL, NULL, "Networks:"},
+    {"-models", ARGV_STRING, (char *)1, (char *)&model_dir,
+     "Folder of T1Prep's networks (.onnx). With it they strip the skull and segment the "
+     "brain in place of the unified segmentation, and the bias field comes from their "
+     "label map. They need CAT's templates and -grid 0.5."},
+    {"-onnxruntime", ARGV_STRING, (char *)1, (char *)&library,
+     "Shared library of ONNX Runtime, version 1.17 or newer, for -models. Without it: "
+     "the one the environment variable CAT_ONNXRUNTIME names, else the one in the "
+     "folder of this program, else one the system finds."},
+
     {NULL, ARGV_HELP, NULL, NULL, "Image:"},
     {"-skullstripped", ARGV_INT, (char *)1, (char *)&opts.uniseg.skullstripped,
      "Skull-stripped image: -1 decided from the image, 0 never, 1 always."},
@@ -139,6 +152,14 @@ runs its stages:\n\
   4. with -atlas: the partition into the two hemisphere maps the surface tools\n\
      start from (CAT_VolPartition), on voxels of -vox mm.\n\
 \n\
+With -models the networks of T1Prep (deepmriprep) take the place of stage 1:\n\
+\n\
+    %s -models onnx -label p0.nii sub.nii Template_0_GS_6class.nii\n\
+\n\
+They are run by ONNX Runtime (https://onnxruntime.ai), which is not part of\n\
+CAT; T1Prep writes them (python -m t1prep.nn.onnx_graph --out-dir onnx).\n\
+-corrected is the brain alone then.\n\
+\n\
 <Template_0> names a series of five shooting templates with six classes (GM,\n\
 WM, CSF, bone, soft tissue, air) by the _0_ in its name; a comma-separated\n\
 list names all five.  The atlases lie in the space of the templates.\n\
@@ -172,6 +193,8 @@ int main(int argc, char *argv[])
     unsigned short *atlas = NULL, *guard = NULL;
     double mat[16], vox[3], ovox[3], tvox[3];
     int dims[3], d2[3], k, ret, need_deform, need_warp, need_tissue, nvol = 1;
+    CAT_NetOnnx *onnx = NULL;
+    CAT_Net net;
     size_t n, nt, i;
 
     CAT_SegmentOptionsInit(&opts);
@@ -203,6 +226,15 @@ int main(int argc, char *argv[])
         cat_usage_error(argv[0], &usage, "-grid must be 0 or at least 0.1");
     if (opts.uniseg.skullstripped < -1 || opts.uniseg.skullstripped > 1)
         cat_usage_error(argv[0], &usage, "-skullstripped must be -1, 0 or 1");
+    if (library && !model_dir)
+        cat_usage_error(argv[0], &usage, "-onnxruntime needs -models");
+    if (model_dir && mask_file)
+        cat_usage_error(argv[0], &usage, "-mask is not for the networks (-models)");
+    if (model_dir && params_file)
+        cat_usage_error(argv[0], &usage,
+                        "-params describes the unified segmentation, which -models replaces");
+    if (model_dir && opts.grid != 0.5)
+        cat_usage_error(argv[0], &usage, "-models needs -grid 0.5");
     if (no_las)
         opts.las.strength = 0.0;
 
@@ -219,6 +251,14 @@ int main(int argc, char *argv[])
         for (k = 0; k < (int)(sizeof(others) / sizeof(others[0])); k++)
             if (others[k] && CAT_SegmentIOCheckOutput(others[k], 0))
                 exit(EXIT_FAILURE);
+    }
+
+    if (model_dir)
+    {
+        onnx = CAT_NetOnnxOpen(library, model_dir, opts.uniseg.n_threads, &net);
+        if (!onnx)
+            exit(EXIT_FAILURE);
+        opts.net = &net;
     }
 
     /* the image */
@@ -336,10 +376,11 @@ int main(int argc, char *argv[])
             "the local normalisation found no samples of a tissue", "AMAP failed",
             "no two hemispheres: the atlas names no left or no right side on the image (aseg "
             "numbering is required), a side holds no tissue or less than the atlas has deep "
-            "nuclei there, or the two sides are not connected"};
+            "nuclei there, or the two sides are not connected",
+            "a network could not be run", "the networks found no brain in the image"};
 
         fprintf(stderr, "%s: The segmentation failed: %s.\n", argv[0],
-                (ret >= 1 && ret <= 6) ? why[ret] : "unknown error");
+                (ret >= 1 && ret <= 8) ? why[ret] : "unknown error");
         exit(EXIT_FAILURE);
     }
 
@@ -427,6 +468,7 @@ int main(int argc, char *argv[])
         exit(EXIT_FAILURE);
     }
 
+    CAT_NetOnnxClose(onnx);
     CAT_SegmentResultFree(&res);
     free(src);
     for (k = 0; k < CAT_SHOOT_NTEMPLATES; k++)

@@ -81,7 +81,11 @@ extern "C"
      * \param templates (in)  the six-class templates of CAT_UnifiedSeg()
      * \param tdims     (in)  their dimensions
      * \param tmat      (in)  their voxel-to-world matrix
+     * \param n_threads (in)  worker threads; <= 0: the library default
      * \param affine    (out) from image to template millimetres, row-major
+     * \param unzoomed  (out) optional (NULL): the same without the zoom, for
+     *                        what is matched to the templates themselves, such
+     *                        as the shooting
      * \param scale     (out) optional (NULL): the factor of the zoom; one of
      *                        its bounds if the mask asks for more
      * \return 0 on success, 1 for invalid arguments, 2 if memory ran out, 3
@@ -90,8 +94,8 @@ extern "C"
     int CAT_BrainNetAffine(const float *img, const int dims[3], const double mat[16],
                            const unsigned char *mask,
                            const float *const templates[CAT_SHOOT_NTEMPLATES],
-                           const int tdims[3], const double tmat[16], double affine[16],
-                           double *scale);
+                           const int tdims[3], const double tmat[16], int n_threads,
+                           double affine[16], double unzoomed[16], double *scale);
 
 /** Dimensions of T1Prep's working grid, the only one CAT_BrainNetSegment()
     takes: what CAT_SegmentGridTemplate() makes of CAT's 1.5 mm templates at
@@ -111,22 +115,36 @@ extern "C"
      * see mirrored.  Gaussian weights blend the patches.  Holes in the brain
      * become CSF.
      *
-     * A port of T1Prep's stages/segmentation.py, whose result it gives up to
-     * the last digits.
+     * The networks need an image without a strong bias field.  It is estimated
+     * from their own segmentation (CAT_UnifiedSegBias()): the label map of the
+     * first network says where white matter is, all networks then see the
+     * corrected image, and the final label map gives the field of bias.
      *
-     * \param brain (in)  skull-stripped image on the working grid, bias
-     *                    corrected, x fastest and with its axes towards
-     *                    right, anterior and superior; 0 outside the brain
-     * \param mask  (in)  optional (NULL): the label is 0 where it is 0
-     * \param dims  (in)  its dimensions, those of the working grid
-     * \param net   (in)  runs the networks
-     * \param label (out) label map with partial volumes: 0 background, 1 CSF,
-     *                    2 GM, 3 WM
+     * A port of T1Prep's stages/segmentation.py, whose result it gives up to
+     * the last digits for the same image; T1Prep corrects the bias otherwise.
+     *
+     * \param brain     (in)  skull-stripped image on the working grid, x
+     *                        fastest and with its axes towards right, anterior
+     *                        and superior; 0 outside the brain
+     * \param mask      (in)  optional (NULL): the label is 0 where it is 0
+     * \param dims      (in)  its dimensions, those of the working grid
+     * \param vx        (in)  its voxel size in mm
+     * \param biasfwhm  (in)  smoothness of the bias field as a FWHM in mm
+     *                        (CAT_USEG_LABEL_FWHM); 0: brain is corrected
+     *                        already
+     * \param n_threads (in)  worker threads of the bias correction; <= 0: the
+     *                        library default
+     * \param net       (in)  runs the networks
+     * \param label     (out) label map with partial volumes: 0 background, 1
+     *                        CSF, 2 GM, 3 WM
+     * \param bias      (out) optional (NULL): the bias field, which brain is to
+     *                        be multiplied by; 1 with biasfwhm 0
      * \return 0 on success, 1 for invalid arguments, 2 if memory ran out, 3
      *         if a network failed, 4 if there is no brain in the image
      */
     int CAT_BrainNetSegment(const float *brain, const unsigned char *mask, const int dims[3],
-                            const CAT_Net *net, float *label);
+                            const double vx[3], double biasfwhm, int n_threads,
+                            const CAT_Net *net, float *label, float *bias);
 
 #ifdef __cplusplus
 }

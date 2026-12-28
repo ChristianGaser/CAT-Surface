@@ -619,7 +619,9 @@ fit_size(const unsigned char *mask, const int dims[3], const double mat[16], dou
  * \param templates (in)  the six-class templates of CAT_UnifiedSeg()
  * \param tdims     (in)  their dimensions
  * \param tmat      (in)  their voxel-to-world matrix
+ * \param n_threads (in)  worker threads; <= 0: the library default
  * \param affine    (out) from image to template millimetres, row-major
+ * \param unzoomed  (out) optional (NULL): the same without the zoom
  * \param scale     (out) optional (NULL): the factor of the zoom
  * \return 0 on success, 1 for invalid arguments, 2 if memory ran out, 3 if the
  *         registration failed, 4 if the mask is empty
@@ -627,7 +629,8 @@ fit_size(const unsigned char *mask, const int dims[3], const double mat[16], dou
 int
 CAT_BrainNetAffine(const float *img, const int dims[3], const double mat[16],
                    const unsigned char *mask, const float *const templates[CAT_SHOOT_NTEMPLATES],
-                   const int tdims[3], const double tmat[16], double affine[16], double *scale)
+                   const int tdims[3], const double tmat[16], int n_threads, double affine[16],
+                   double unzoomed[16], double *scale)
 {
     CAT_UnifiedSegResult res;
     CAT_SegmentOpts opts;
@@ -656,6 +659,7 @@ CAT_BrainNetAffine(const float *img, const int dims[3], const double mat[16],
             x[i] = 0.0f;
     CAT_SegmentOptionsInit(&opts);
     opts.uniseg.noise = 0.0;
+    opts.uniseg.n_threads = n_threads;
     memset(&res, 0, sizeof(res));
     ret = CAT_UnifiedSegAffine(x, rdims, rmat, templates, tdims, tmat, NULL, NULL, &opts.uniseg,
                                &res);
@@ -664,6 +668,8 @@ CAT_BrainNetAffine(const float *img, const int dims[3], const double mat[16],
     CAT_UnifiedSegResultFree(&res);
     if (ret)
         return (ret == 2 || ret == 3) ? ret : 1;
+    if (unzoomed)
+        memcpy(unzoomed, affine, 16 * sizeof(double));
     fit_size(mask, dims, mat, CAT_BRAINNET_BRAIN_ML, affine, &factor);
     if (scale)
         *scale = factor;
@@ -925,63 +931,111 @@ crop(float *work, float *seen, int into)
         }
 }
 
+/* What the coarse network makes of a brain on the working grid: x becomes the
+   scaled image the networks see, coarse the label map, and work is used on the
+   way. */
+static int
+first_label(const float *brain, const CAT_Net *net, float *work, float *x, float *coarse)
+{
+    const size_t n = (size_t)SEEN[0] * SEEN[1] * SEEN[2];
+    const size_t nwork = (size_t)WORK[0] * WORK[1] * WORK[2];
+    size_t i;
+    int ret;
+
+    /* a spline that brought the image here may have left values below 0 */
+    for (i = 0; i < nwork; i++)
+        work[i] = (isfinite(brain[i]) && brain[i] > 0.0f) ? brain[i] : 0.0f;
+    crop(work, x, 1);
+    ret = scale_intensity(x, n, coarse);
+    return ret ? ret : coarse_label(x, net, coarse);
+}
+
+/* A label map in the order of the networks onto the working grid, 0 where mask
+   is 0. */
+static void
+place_label(float *seen, const unsigned char *mask, float *label)
+{
+    const size_t nwork = (size_t)WORK[0] * WORK[1] * WORK[2];
+    size_t i;
+
+    memset(label, 0, sizeof(float) * nwork);
+    crop(label, seen, 0);
+    for (i = 0; mask && i < nwork; i++)
+        if (!mask[i])
+            label[i] = 0.0f;
+}
+
 /**
  * \brief Segment a brain on the working grid with deepmriprep's networks.
  *
  * See CAT_BrainNet.h.
  *
- * \param brain (in)  skull-stripped image on the working grid, x fastest
- * \param mask  (in)  optional (NULL): the label is 0 where it is 0
- * \param dims  (in)  its dimensions, those of the working grid
- * \param net   (in)  runs the networks
- * \param label (out) label map with partial volumes: 0 background, 1 CSF, 2 GM,
- *                    3 WM
+ * \param brain     (in)  skull-stripped image on the working grid, x fastest
+ * \param mask      (in)  optional (NULL): the label is 0 where it is 0
+ * \param dims      (in)  its dimensions, those of the working grid
+ * \param vx        (in)  its voxel size in mm
+ * \param biasfwhm  (in)  smoothness of the bias field as a FWHM in mm; 0:
+ *                        brain is corrected already
+ * \param n_threads (in)  worker threads of the bias correction; <= 0: the
+ *                        library default
+ * \param net       (in)  runs the networks
+ * \param label     (out) label map with partial volumes: 0 background, 1 CSF,
+ *                        2 GM, 3 WM
+ * \param bias      (out) optional (NULL): the bias field, which brain is to be
+ *                        multiplied by; 1 with biasfwhm 0
  * \return 0 on success, 1 for invalid arguments, 2 if memory ran out, 3 if a
  *         network failed, 4 if there is no brain in the image
  */
 int
 CAT_BrainNetSegment(const float *brain, const unsigned char *mask, const int dims[3],
-                    const CAT_Net *net, float *label)
+                    const double vx[3], double biasfwhm, int n_threads, const CAT_Net *net,
+                    float *label, float *bias)
 {
     const size_t n = (size_t)SEEN[0] * SEEN[1] * SEEN[2];
     const size_t nwork = (size_t)WORK[0] * WORK[1] * WORK[2];
-    float *x, *coarse, *refined = NULL;
+    const int correct = biasfwhm > 0.0;
+    float *x, *coarse, *refined = NULL, *corr = NULL;
     size_t i;
     int ret;
 
     if (!brain || !net || !net->run || !label || dims[0] != WORK[2] || dims[1] != WORK[1] ||
-        dims[2] != WORK[0])
+        dims[2] != WORK[0] || !isfinite(biasfwhm) || biasfwhm < 0.0 ||
+        (correct && (!(biasfwhm >= CAT_USEG_LABEL_SAMP) || !(vx[0] > 0) || !(vx[1] > 0) ||
+                     !(vx[2] > 0))))
         return 1;
     x = (float *)malloc(sizeof(float) * n);
     coarse = (float *)malloc(sizeof(float) * n);
-    ret = (x && coarse) ? 0 : 2;
-    if (!ret)
+    ret = (x && coarse) ? first_label(brain, net, label, x, coarse) : 2;
+    if (!ret && correct)
     {
-        /* label is the way into the order of the networks, so that brain stays */
-        for (i = 0; i < nwork; i++)
-            label[i] = isfinite(brain[i]) ? brain[i] : 0.0f;
-        crop(label, x, 1);
-        ret = scale_intensity(x, n, coarse);
+        place_label(coarse, mask, label);
+        corr = (float *)malloc(sizeof(float) * nwork);
+        ret = corr ? CAT_UnifiedSegBias(brain, label, dims, vx, biasfwhm, n_threads, corr, NULL) : 2;
+        if (!ret)
+            ret = first_label(corr, net, label, x, coarse);
+        else if (ret == 3) /* no white matter to go by: the image stays as it is */
+            ret = 0;
+        free(corr);
     }
-    if (!ret)
-        ret = coarse_label(x, net, coarse);
     if (!ret)
     {
         refined = (float *)malloc(sizeof(float) * n);
         ret = refined ? refine(x, coarse, net, refined) : 2;
     }
+    free(x);
+    free(coarse);
     if (!ret)
         ret = close_label(refined, SEEN);
     if (!ret)
-    {
-        memset(label, 0, sizeof(float) * nwork);
-        crop(label, refined, 0);
-        for (i = 0; mask && i < nwork; i++)
-            if (!mask[i])
-                label[i] = 0.0f;
-    }
-    free(x);
-    free(coarse);
+        place_label(refined, mask, label);
     free(refined);
+    if (!ret && bias && correct)
+    {
+        ret = CAT_UnifiedSegBias(brain, label, dims, vx, biasfwhm, n_threads, NULL, bias);
+        ret = (ret == 3) ? 0 : ret;
+    }
+    else if (!ret && bias)
+        for (i = 0; i < nwork; i++)
+            bias[i] = 1.0f;
     return ret;
 }

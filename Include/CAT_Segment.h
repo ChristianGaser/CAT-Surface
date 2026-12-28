@@ -18,6 +18,7 @@
 #include "CAT_UnifiedSeg.h"
 #include "CAT_Dura.h"
 #include "CAT_Las.h"
+#include "CAT_Net.h"
 #include "CAT_Partition.h"
 
 #ifdef __cplusplus
@@ -92,6 +93,18 @@ extern "C"
                                         CAT_SegmentGridTemplate()), at most
                                         that of the templates; 0: the grid of
                                         the image */
+        const CAT_Net *net;        /**< runs T1Prep's networks, which then
+                                        strip the skull and segment the brain
+                                        in place of the unified segmentation;
+                                        its affine registration is kept
+                                        (CAT_BrainNetAffine()).  They need
+                                        CAT's templates and a grid of 0.5, and
+                                        take no mask.  NULL (default): the
+                                        unified segmentation */
+        double net_biasfwhm;       /**< with net: smoothness of the bias field
+                                        as a FWHM in mm, estimated from the
+                                        segmentation of the networks
+                                        (CAT_USEG_LABEL_FWHM); 0: none */
         int denoise;               /**< 1 (default): the SANLM filter at the
                                         resolution of the image; the affine
                                         registration sees the image without
@@ -178,6 +191,13 @@ extern "C"
     {
         CAT_UnifiedSegResult uniseg; /**< parameters and summary of the unified
                                         segmentation */
+        int net_done;              /**< the networks segmented the image: of
+                                        uniseg only affine, the volumes, the
+                                        times and deform_shoot are set */
+        double net_brain_ml;       /**< volume of their brain mask in ml */
+        double net_scale;          /**< factor along every axis that brought
+                                        the brain to the size the networks
+                                        know (CAT_BrainNetAffine()) */
         int dura_done;             /**< the strips of dura were looked for */
         CAT_DuraResult dura;       /**< what was removed */
         int las_done;              /**< the local normalisation ran */
@@ -298,6 +318,12 @@ extern "C"
      *    CAT_SegmentGridTemplate()): bias correction, the six classes of the
      *    templates, a label map with partial volumes, cleaned up, and the
      *    deformation.
+     *    With opts->net T1Prep's networks take its place: they strip the
+     *    skull of the filtered image (CAT_BrainNetStrip()) and segment the
+     *    brain on the working grid (CAT_BrainNetSegment()), whose bias field
+     *    comes from their own label map.  The affine registration is the same
+     *    but for a zoom to the size of brain they know, and the deformation is
+     *    that of the grey and white matter of the label map.
      *    With an atlas, strips of dura and veins at the skull that its label
      *    map calls white matter then become CSF, in the label map and the
      *    fractions (CAT_DuraRemove(), opts->dura).
@@ -378,7 +404,8 @@ extern "C"
      *         which is found before the unified segmentation runs, or none
      *         on the image; a side holds no tissue, or less than the atlas
      *         has deep nuclei there; the two sides are not connected; or
-     *         nothing above CSF is left of a hemisphere map)
+     *         nothing above CSF is left of a hemisphere map), 7 if a network
+     *         could not be run, 8 if the networks found no brain
      */
     int CAT_Segment(const float *src, const int dims[3], const double mat[16],
                     const double voxelsize[3], const CAT_SegmentPriors *priors,
