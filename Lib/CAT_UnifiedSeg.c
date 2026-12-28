@@ -1526,8 +1526,8 @@ typedef struct
 {
     const Lattice *L;
     const double *T;
-    float *lbf, *bf;
-    double *sum;      /* per slice */
+    float *lbf, *bf;  /* lbf may be NULL */
+    double *sum;      /* per slice, or NULL */
     double *fd;       /* instead of lbf and bf: the field times wt */
     const float *wt;
     unsigned char *fail; /* per slice: 1 where a worker got no memory */
@@ -1595,9 +1595,9 @@ bfield_range(void *p, int z0, int z1)
                     c->fd[v] = s * c->wt[v];
                     continue;
                 }
-                c->lbf[v] = (float)s;
+                if (c->lbf) c->lbf[v] = (float)s;
                 c->bf[v] = (float)exp(s);
-                if (L->msk[v]) sum += s;
+                if (c->sum && L->msk[v]) sum += s;
             }
         }
         if (c->sum) c->sum[z] = sum;
@@ -2241,6 +2241,53 @@ bias_hessian(const Lattice *L, const double *pv, double *field, double *s2,
     return 0;
 }
 
+/* Solve H x = r for the approximate Hessian H of bias_hessian() by conjugate
+ * gradients, from x = 0 and with the diagonal dg of H as preconditioner; r is
+ * used up.  z, pv and Hp are scratch of the size of x, the others those of
+ * bias_hessian().  A Gauss-Newton step does not need the system solved to more
+ * than three digits.  Returns 2 if a worker got no memory, else 0. */
+static int
+bias_solve(const Lattice *L, double *r, const double *dg, double *x, double *z, double *pv,
+           double *Hp, double *field, double *s2, unsigned char *fail, int nthreads, int *n_cg)
+{
+    double rz = 0.0, rr0 = 0.0, rr;
+    int n = L->nbt, i, it;
+
+    for (i = 0; i < n; i++)
+    {
+        x[i] = 0.0;
+        z[i] = r[i] / dg[i];
+        pv[i] = z[i];
+        rr0 += r[i] * r[i];
+    }
+    for (i = 0; i < n; i++) rz += r[i] * z[i];
+    for (it = 0; it < 100 && rr0 > 0; it++)
+    {
+        double pHp = 0.0, alpha, rz1 = 0.0;
+        if (bias_hessian(L, pv, field, s2, fail, Hp, nthreads)) return 2;
+        for (i = 0; i < n; i++) pHp += pv[i] * Hp[i];
+        if (!(pHp > 0)) break;
+        alpha = rz / pHp;
+        rr = 0.0;
+        for (i = 0; i < n; i++)
+        {
+            x[i] += alpha * pv[i];
+            r[i] -= alpha * Hp[i];
+            rr += r[i] * r[i];
+        }
+        if (rr < 1e-6 * rr0) break;
+        for (i = 0; i < n; i++)
+        {
+            z[i] = r[i] / dg[i];
+            rz1 += r[i] * z[i];
+        }
+        for (i = 0; i < n; i++) pv[i] = z[i] + (rz1 / rz) * pv[i];
+        rz = rz1;
+    }
+    *n_cg = it;
+    return 0;
+}
+
 /* One Gauss-Newton step of the bias field with a line search (US eq. 34):
  * T -= (B' W2 B + C) \ (B' w1 + C T), with the weights w1 and W2 of the
  * E-step.  SPM forms the matrix and factorises it, which is cubic in the
@@ -2251,9 +2298,9 @@ static int
 bias_step(State *S)
 {
     Lattice *L = &S->L;
-    int n = L->nbt, i, it, search, ret = 0, ok = 0;
+    int n = L->nbt, i, it = 0, search, ret = 0, ok = 0;
     double *w, *x, *r, *z, *pv, *Hp, *dg, *oldT, *field, *s2;
-    double armijo = 1.0, ll_prev, rz, rr0, rr;
+    double armijo = 1.0, ll_prev;
     unsigned char *fail;
 
     if (n == 0) return 0;
@@ -2281,47 +2328,12 @@ bias_step(State *S)
         ret = 2;
         goto done;
     }
-    rr0 = 0.0;
     for (i = 0; i < n; i++)
     {
         r[i] += L->C[i] * L->T[i];
         dg[i] += L->C[i];
-        x[i] = 0.0;
-        z[i] = r[i] / dg[i];
-        pv[i] = z[i];
-        rr0 += r[i] * r[i];
     }
-    rz = 0.0;
-    for (i = 0; i < n; i++) rz += r[i] * z[i];
-    /* a Gauss-Newton step with a line search does not need the system solved
-     * to more than three digits */
-    for (it = 0; it < 100 && rr0 > 0; it++)
-    {
-        double pHp = 0.0, alpha, rz1 = 0.0;
-        if (bias_hessian(L, pv, field, s2, fail, Hp, S->nthreads))
-        {
-            ret = 2;
-            goto done;
-        }
-        for (i = 0; i < n; i++) pHp += pv[i] * Hp[i];
-        if (!(pHp > 0)) break;
-        alpha = rz / pHp;
-        rr = 0.0;
-        for (i = 0; i < n; i++)
-        {
-            x[i] += alpha * pv[i];
-            r[i] -= alpha * Hp[i];
-            rr += r[i] * r[i];
-        }
-        if (rr < 1e-6 * rr0) break;
-        for (i = 0; i < n; i++)
-        {
-            z[i] = r[i] / dg[i];
-            rz1 += r[i] * z[i];
-        }
-        for (i = 0; i < n; i++) pv[i] = z[i] + (rz1 / rz) * pv[i];
-        rz = rz1;
-    }
+    if ((ret = bias_solve(L, r, dg, x, z, pv, Hp, field, s2, fail, S->nthreads, &it))) goto done;
 
     memcpy(oldT, L->T, sizeof(double) * n);
     for (search = 0; search < 12; search++)
@@ -6354,6 +6366,230 @@ CAT_UnifiedSegAffine(const float *src, const int dims[3], const double mat[16],
     if (!res) return 1;
     return unified_seg(src, dims, mat, templates, tdims, tmat, NULL, mask, affine, opts, NULL, NULL,
                        NULL, NULL, NULL, NULL, NULL, NULL, 1, res);
+}
+
+/* ======================================================================== */
+/* The bias field from a label map                                          */
+/* ======================================================================== */
+
+#define BL_PURE 0.1   /* white matter: a label within this of 3 */
+#define BL_MIN_ML 1.0 /* of white matter, or there is no field */
+#define BL_REG 1e-2   /* ten times the prior of the unified segmentation: between
+                         the gyri nothing but the prior holds the field */
+#define BL_LEVELS 2   /* how often the knot spacing is halved */
+#define BL_STEPS 5    /* fits per knot spacing, each with new weights */
+#define BL_CUT 4.0    /* SDs from the field at which a voxel has no weight */
+
+/* The weights of the voxels of white matter for the next fit: Tukey's, with
+ * the SD from the MAD of what the field leaves.  L->f holds log intensities,
+ * res is scratch of L->nm values. */
+static void
+label_weights(Lattice *L, double *res)
+{
+    double level, sd;
+    size_t i, n = 0;
+
+    for (i = 0; i < L->n; i++)
+        if (L->msk[i]) res[n++] = (double)L->f[i] + L->lbf[i];
+    level = median_inplace(res, (ptrdiff_t)n);
+    for (i = 0; i < n; i++) res[i] = fabs(res[i] - level);
+    sd = 1.4826 * median_inplace(res, (ptrdiff_t)n);
+    /* an image without noise: a thousandth of its white matter */
+    if (!(sd > 1e-3)) sd = 1e-3;
+    for (i = 0; i < L->n; i++)
+    {
+        double r, q;
+        L->wt1[i] = L->wt2[i] = 0.0f;
+        if (!L->msk[i]) continue;
+        r = (double)L->f[i] + L->lbf[i] - level;
+        q = 1.0 - r * r / (BL_CUT * BL_CUT * sd * sd);
+        if (!(q > 0)) continue;
+        L->wt2[i] = (float)(q * q / (sd * sd));
+        L->wt1[i] = (float)(q * q / (sd * sd) * r);
+    }
+}
+
+/* Fit the field to the white matter of the lattice by reweighted least
+ * squares, with the coefficients L->T of the current knots. */
+static int
+label_fit(Lattice *L, double *res, int nthreads)
+{
+    int n = L->nbt, i, step, it, ret = 0;
+    double *w = (double *)malloc(sizeof(double) * 6 * (size_t)n);
+    double *field = (double *)malloc(sizeof(double) * L->n);
+    double *s2 = (double *)malloc(sizeof(double) * (size_t)L->d[2] * L->nb[0] * L->nb[1]);
+    unsigned char *fail = (unsigned char *)malloc((size_t)L->d[2]);
+
+    if (!w || !field || !s2 || !fail) ret = 2;
+    for (step = 0; step < BL_STEPS && !ret; step++)
+    {
+        double *x = w, *r = x + n, *dg = r + n;
+        label_weights(L, res);
+        if (basis_adjoint(L, NULL, L->wt1, 0, s2, fail, r, nthreads) ||
+            basis_adjoint(L, NULL, L->wt2, 1, s2, fail, dg, nthreads))
+        {
+            ret = 2;
+            break;
+        }
+        for (i = 0; i < n; i++)
+        {
+            r[i] += L->C[i] * L->T[i];
+            dg[i] += L->C[i];
+        }
+        ret = bias_solve(L, r, dg, x, dg + n, dg + 2 * n, dg + 3 * n, field, s2, fail, nthreads, &it);
+        if (ret) break;
+        for (i = 0; i < n; i++) L->T[i] -= x[i];
+        ret = lattice_bias(L, nthreads);
+    }
+    free(w);
+    free(field);
+    free(s2);
+    free(fail);
+    return ret;
+}
+
+/* The field of the coefficients of L at every voxel of the image. */
+static int
+label_field(const Lattice *L, float *bias, int nthreads)
+{
+    Lattice full;
+    bfield_ctx c;
+    int k, ret = 0;
+
+    full = *L; /* only its basis and its size are its own */
+    for (k = 0; k < 3; k++)
+    {
+        full.d[k] = L->dims[k];
+        full.B[k] = (double *)malloc(sizeof(double) * (size_t)full.d[k] * L->nb[k]);
+        if (!full.B[k]) ret = 2;
+        else bias_basis(L->model, L->dims[k], L->nb[k], L->dims[k], 1, full.B[k]);
+    }
+    memset(&c, 0, sizeof(c));
+    c.L = &full;
+    c.T = L->T;
+    c.bf = bias;
+    c.fail = (unsigned char *)calloc((size_t)full.d[2], 1);
+    if (!c.fail) ret = 2;
+    if (!ret)
+    {
+        par_for(full.d[2], nthreads, bfield_range, &c);
+        ret = slices_failed(c.fail, full.d[2]);
+    }
+    free(c.fail);
+    for (k = 0; k < 3; k++) free(full.B[k]);
+    return ret;
+}
+
+/* The lattice of the white matter: log intensities, and the first spline. */
+static int
+label_lattice(Lattice *L, const float *src, const float *label, const int dims[3],
+              const double vx[3], double biasfwhm, int nthreads)
+{
+    int x, y, z, k, ret;
+    size_t i = 0;
+
+    L->model = CAT_USEG_BIAS_SPLINE;
+    L->biasfwhm = biasfwhm;
+    L->biasreg = BL_REG;
+    L->div = 1 << BL_LEVELS;
+    for (k = 0; k < 3; k++)
+    {
+        L->dims[k] = dims[k];
+        L->vx[k] = vx[k];
+        L->sk[k] = (int)floor(CAT_USEG_LABEL_SAMP / vx[k] + 0.5);
+        if (L->sk[k] < 1) L->sk[k] = 1;
+        L->d[k] = (dims[k] - 1) / L->sk[k] + 1;
+    }
+    L->n = (size_t)L->d[0] * L->d[1] * L->d[2];
+    L->f = (float *)calloc(L->n, sizeof(float));
+    L->msk = (unsigned char *)calloc(L->n, 1);
+    L->lbf = (float *)malloc(sizeof(float) * L->n);
+    L->bf = (float *)malloc(sizeof(float) * L->n);
+    L->wt1 = (float *)malloc(sizeof(float) * L->n);
+    L->wt2 = (float *)malloc(sizeof(float) * L->n);
+    if (!L->f || !L->msk || !L->lbf || !L->bf || !L->wt1 || !L->wt2) return 2;
+    for (z = 0; z < L->d[2]; z++)
+        for (y = 0; y < L->d[1]; y++)
+            for (x = 0; x < L->d[0]; x++, i++)
+            {
+                size_t v = (size_t)x * L->sk[0] +
+                           (size_t)dims[0] * ((size_t)y * L->sk[1] +
+                                              (size_t)dims[1] * ((size_t)z * L->sk[2]));
+                if (!(src[v] > 0) || !isfinite(src[v]) || !(fabs(label[v] - 3.0) < BL_PURE)) continue;
+                L->msk[i] = 1;
+                L->f[i] = logf(src[v]);
+                L->nm++;
+            }
+    if ((double)L->nm * vx[0] * L->sk[0] * vx[1] * L->sk[1] * vx[2] * L->sk[2] < 1000.0 * BL_MIN_ML)
+        return 3;
+    if ((ret = lattice_basis(L))) return ret;
+    L->T = (double *)calloc(L->nbt, sizeof(double));
+    return L->T ? lattice_bias(L, nthreads) : 2;
+}
+
+/**
+ * \brief The bias field of an image whose tissues are known.
+ *
+ * See CAT_UnifiedSeg.h.  The field is fitted to the logarithm of the intensity
+ * of pure white matter by reweighted least squares, the linear counterpart of
+ * the bias update of the unified segmentation.  White matter alone, since grey
+ * matter differs in intensity between regions.
+ *
+ * \param src       (in)  image, x fastest; voxels that are not finite or not
+ *                        above 0 take no part
+ * \param label     (in)  its label map with partial volumes: 0 background, 1
+ *                        CSF, 2 GM, 3 WM
+ * \param dims      (in)  dimensions of both
+ * \param vx        (in)  voxel size in mm
+ * \param biasfwhm  (in)  smoothness of the field as a FWHM in mm, at least
+ *                        CAT_USEG_LABEL_SAMP; CAT_USEG_LABEL_FWHM is what the
+ *                        labels of T1Prep's networks were tested with
+ * \param n_threads (in)  worker threads; <= 0: the library default.  The
+ *                        result does not depend on it
+ * \param corrected (out) optional (NULL): the corrected image, 0 where src is
+ *                        not finite; white matter keeps its median.  May be
+ *                        src
+ * \param bias      (out) optional (NULL): the field, corrected / src
+ * \return 0 on success, 1 for invalid arguments, 2 if memory ran out, 3 if
+ *         the label map holds less than 1 ml of pure white matter: corrected
+ *         is src then, and bias 1
+ */
+int
+CAT_UnifiedSegBias(const float *src, const float *label, const int dims[3], const double vx[3],
+                   double biasfwhm, int n_threads, float *corrected, float *bias)
+{
+    float *field = bias;
+    double *res = NULL;
+    size_t n, i;
+    Lattice L;
+    int ret, k;
+
+    if (!src || !label || (!corrected && !bias) || !(biasfwhm >= CAT_USEG_LABEL_SAMP) ||
+        !isfinite(biasfwhm))
+        return 1;
+    for (k = 0; k < 3; k++)
+        if (dims[k] < 2 || !(vx[k] > 0) || !isfinite(vx[k])) return 1;
+    n = (size_t)dims[0] * dims[1] * dims[2];
+    if (n_threads <= 0) n_threads = cat_parallel_nthreads(1 << 20);
+    memset(&L, 0, sizeof(L));
+    if (!field) field = (float *)malloc(sizeof(float) * n);
+    ret = field ? label_lattice(&L, src, label, dims, vx, biasfwhm, n_threads) : 2;
+    if (!ret)
+    {
+        res = (double *)malloc(sizeof(double) * L.nm);
+        ret = res ? label_fit(&L, res, n_threads) : 2;
+    }
+    while (!ret && L.div > 1)
+        if (!(ret = lattice_refine(&L, n_threads))) ret = label_fit(&L, res, n_threads);
+    if (!ret) ret = label_field(&L, field, n_threads);
+    if (ret == 3)
+        for (i = 0; i < n; i++) field[i] = 1.0f;
+    if ((!ret || ret == 3) && corrected)
+        for (i = 0; i < n; i++) corrected[i] = isfinite(src[i]) ? src[i] * field[i] : 0.0f;
+    lattice_free(&L);
+    free(res);
+    if (field != bias) free(field);
+    return ret;
 }
 
 /**
