@@ -57,7 +57,7 @@ pre_fwhm=2              # smoothing before marching cubes, mm
 median_filter=1         # median-filter passes of PBT and marching cubes
 nii_ext=nii             # extension of the volumes written: nii or nii.gz
 atlas_surf="aparc_DK40.freesurfer,aparc_a2009s.freesurfer"
-debug=0                 # keep the PBT volumes and log every step
+debug=0                 # keep the PBT volumes
 
 inputs=()
 
@@ -94,6 +94,24 @@ if [ -t 1 ] && [ -n "$TERM" ] && command -v tput >/dev/null 2>&1; then
     YELLOW=$(tput setaf 3 2>/dev/null)
     NC=$(tput sgr0 2>/dev/null)
 fi
+
+# On a terminal the progress bar of T1Prep shows where the run is; into a file
+# or a pipe every image writes its stages line by line instead.
+progress_bar="${script_dir}/progress_bar_multi.sh"
+show_bar=0
+[ -t 1 ] && [ -n "$BOLD" ] && [ -f "$progress_bar" ] && show_bar=1
+
+# A message of an image: say <info|result> <text>.  Beside the bar only this
+# script's main shell writes to the terminal, so the jobs leave their results
+# in a file for show_progress(), and the bar says what the info would.
+say()
+{
+    if [ $show_bar -eq 0 ]; then
+        echo "$2"
+    elif [ "$1" = result ]; then
+        echo "$2" >> "${status_dir}/messages"
+    fi
+}
 
 die()
 {
@@ -173,7 +191,11 @@ names them:
   report/CATsurf_lh_<name>.json
                              quality of the surfaces: Euler characteristic,
                              glued sulci, shape of the thickness distribution
-  report/CATlog_<name>.txt   every command and its output
+  report/CATlog_<name>.txt   every command and its output, stage by stage
+
+On a terminal a progress bar shows how much is done and how long it will take
+from what has been done so far; into a file or a pipe the stages of every image
+are written line by line instead.
 
 Options:
   --out-dir <dir>       Output folder. [default: the folder of each image]
@@ -211,7 +233,7 @@ Options:
   --gz                  Write .nii.gz instead of .nii.
   --fast                Same as --no-sphere-reg --no-pial-white --no-mwp.
   --debug               Keep the PBT volumes (mri/lh.thickness.<name>.nii,
-                        mri/lh.ppm.<name>.nii) and log every step.
+                        mri/lh.ppm.<name>.nii).
   --bin-dir <dir>       Binaries to use. [default: bin/<system> beside this
                         script's folder, else the PATH]
   --data-dir <dir>      Templates and atlases, laid out as CAT-Templates.
@@ -704,7 +726,7 @@ surface_hemi()
     trap stop_children TERM
 
     if [ "$h" = lh ]; then other=rh; else other=lh; fi
-    cmd=(CAT_SurfEstimate
+    cmd=(CAT_SurfEstimate -verbose
          -contra "${mri}/${other}.seg.${name}.${nii_ext}"
          -central "${surf}/${h}.central.${name}.gii"
          -thickness "${surf}/${h}.thickness.${name}"
@@ -734,8 +756,7 @@ surface_hemi()
     maps_from_amap "${report}/CATseg_${name}.json" && cmd+=(-amap)
     if [ $debug -eq 1 ]; then
         cmd+=(-gmt "${mri}/${h}.thickness.${name}.${nii_ext}"
-              -ppm "${mri}/${h}.ppm.${name}.${nii_ext}"
-              -verbose)
+              -ppm "${mri}/${h}.ppm.${name}.${nii_ext}")
     fi
     cmd+=("${mri}/${h}.seg.${name}.${nii_ext}")
 
@@ -770,10 +791,11 @@ process_image()
         echo "Data: ${data_dir}"
         echo "Input: ${input}"
     } > "$log"
-    echo "Started  ${tag}"
+    rm -f "${log}.lh" "${log}.rh" # of a run that was stopped
+    say info "Started  ${tag}"
 
     if [ $estimate_seg -eq 1 ]; then
-        cmd=(CAT_VolSegment -threads "$seg_threads"
+        cmd=(CAT_VolSegment -verbose -threads "$seg_threads"
              -label "${mri}/p0${name}.${nii_ext}"
              -corrected "${mri}/m${name}.${nii_ext}"
              -report "${report}/CATseg_${name}.json")
@@ -791,14 +813,13 @@ process_image()
                   -rp2 "${mri}/rp2${name}.${nii_ext}")
         fi
         [ $use_amap -eq 1 ] && cmd+=(-amap)
-        [ $debug -eq 1 ] && cmd+=(-verbose)
         cmd+=("$input" "$template0")
 
         t=$(date +%s)
         if run_logged "$log" "${cmd[@]}"; then
-            echo "  ${name}: segmentation $(since "$t")"
+            say info "  ${name}: segmentation $(since "$t")"
         else
-            echo "${RED}  ${name}: segmentation failed, see ${log}${NC}"
+            say result "${RED}  ${name}: segmentation failed, see ${log}${NC}"
             echo 1 > "${status_dir}/${i}"
             return 1
         fi
@@ -807,7 +828,7 @@ process_image()
     if [ $estimate_surf -eq 1 ]; then
         for h in lh rh; do
             if [ ! -f "${mri}/${h}.seg.${name}.${nii_ext}" ]; then
-                echo "${RED}  ${name}: ${mri}/${h}.seg.${name}.${nii_ext} not found${NC}"
+                say result "${RED}  ${name}: ${mri}/${h}.seg.${name}.${nii_ext} not found${NC}"
                 echo 1 > "${status_dir}/${i}"
                 return 1
             fi
@@ -816,7 +837,7 @@ process_image()
         if [ $estimate_seg -eq 0 ] && [ ! -f "${report}/CATseg_${name}.json" ]; then
             t="refined by AMAP; if they are not, use --no-amap"
             [ $use_amap -eq 1 ] || t="not refined by AMAP"
-            echo "${YELLOW}  ${name}: no ${report}/CATseg_${name}.json: the hemisphere maps count as ${t}${NC}"
+            say result "${YELLOW}  ${name}: no ${report}/CATseg_${name}.json: the hemisphere maps count as ${t}${NC}"
         fi
 
         # both hemispheres at once, each with a log of its own
@@ -842,13 +863,13 @@ process_image()
 
         if [ $st_lh -eq 1 ] || [ $st_rh -eq 1 ] ||
            [ $st_lh -gt 2 ] || [ $st_rh -gt 2 ]; then
-            echo "${RED}  ${name}: surfaces failed (lh ${st_lh}, rh ${st_rh}), see ${log}${NC}"
+            say result "${RED}  ${name}: surfaces failed (lh ${st_lh}, rh ${st_rh}), see ${log}${NC}"
             status=1
         elif [ $st_lh -eq 2 ] || [ $st_rh -eq 2 ]; then
-            echo "${YELLOW}  ${name}: surfaces $(since "$t"), but no spherical map (lh ${st_lh}, rh ${st_rh}): no registration and no atlases${NC}"
+            say result "${YELLOW}  ${name}: surfaces $(since "$t"), but no spherical map (lh ${st_lh}, rh ${st_rh}): no registration and no atlases${NC}"
             status=2
         else
-            echo "  ${name}: surfaces $(since "$t")"
+            say info "  ${name}: surfaces $(since "$t")"
         fi
 
         # the hemisphere maps are only kept if asked for or if they are needed
@@ -859,9 +880,9 @@ process_image()
     fi
 
     if [ $status -eq 1 ]; then
-        echo "${RED}Failed   ${tag} after $(since "$start")${NC}"
+        say result "${RED}Failed   ${tag} after $(since "$start")${NC}"
     else
-        echo "${GREEN}Finished ${tag} after $(since "$start")${NC}"
+        say result "${GREEN}Finished ${tag} after $(since "$start")${NC}"
     fi
     echo $status > "${status_dir}/${i}"
     return $status
@@ -890,10 +911,134 @@ update_running()
     running=$still
 }
 
+# How far image $1 is, from the stages its tools have written to the log:
+# "<per mille> <what runs now>".  The seconds of a stage are those of one 1 mm
+# scan on an idle Mac; only their proportions count.
+image_progress()
+{
+    local log="${odirs[$1]}/report/CATlog_${names[$1]}.txt"
+
+    cat "$log" "${log}.lh" "${log}.rh" 2>/dev/null |
+    awk -v seg=$estimate_seg -v surf=$estimate_surf -v pw=$save_pial_white \
+        -v reg=$estimate_spherereg '
+        function stage(re, sec, what) {
+            n++; pat[n] = re; at[n] = sec; lab[n] = what
+        }
+        function step(name, sec, on) {
+            if (!on) return
+            m++; steps[m] = name; dur[m] = sec; total += sec
+        }
+        BEGIN {
+            label = "Registration and denoising"
+            if (seg) {
+                stage("^Working grid", 8, "Segmentation")
+                stage("^Template level 1 ", 10, "Segmentation, level 1 of 5")
+                stage("^Template level 2 ", 14, "Segmentation, level 2 of 5")
+                stage("^Template level 3 ", 21, "Segmentation, level 3 of 5")
+                stage("^Template level 4 ", 32, "Segmentation, level 4 of 5")
+                stage("^Template level 5 ", 45, "Segmentation, level 5 of 5")
+                stage("^Partial volumes:", 55, "Partial volumes and cleanup")
+                stage("^MRF of the partial", 62, "Deformation")
+                stage("^LAS: peaks", 74, "Local normalisation and AMAP")
+                stage("^Partition: steps", 86, "Hemisphere maps")
+                stage("^Final segmentation", 90, "Hemisphere maps")
+                total = 90
+            } else label = "Cortical thickness"
+            if (surf) {
+                step("projection-based thickness", 14, 1)
+                step("marching cubes", 12, 1)
+                step("deformation", 5, 1)
+                step("pial and white surfaces", 19, pw)
+                step("spherical map", 12, reg)
+                step("spherical registration", 18, reg)
+                step("", 1, 1)
+            }
+        }
+        /^CAT_SurfEstimate: / {
+            for (k = 1; k < m; k++)
+                if (index($0, "CAT_SurfEstimate: " steps[k] " ") == 1) {
+                    done += dur[k] / 2 # of one hemisphere
+                    if (k + 1 < m) label = toupper(substr(steps[k + 1], 1, 1)) substr(steps[k + 1], 2)
+                }
+            next
+        }
+        /^\$ CAT_SurfEstimate/ {
+            if (!started++) { base = seg ? 90 : 0; label = "Cortical thickness" }
+            next
+        }
+        {
+            for (k = cur + 1; k <= n; k++)
+                if ($0 ~ pat[k]) { cur = k; base = at[k]; label = lab[k]; break }
+        }
+        END { printf "%d %s\n", total ? 1000 * (base + done) / total : 0, label }'
+}
+
+# Print what the images have left and redraw the bar.  $1: "end" for the last
+# time.  An image counts 1000; first_open is the first one that has not ended.
+first_open=0
+n_started=0
+n_messages=0
+
+show_progress()
+{
+    local i n=${#inputs[@]} n_done sum value what label failed=0 lines
+
+    [ $show_bar -eq 1 ] || return 0
+    if [ -s "${status_dir}/messages" ]; then
+        lines=$(($(wc -l < "${status_dir}/messages")))
+        if [ $lines -gt $n_messages ]; then
+            printf '\r%s' "$(tput el)"
+            sed -n "$((n_messages + 1)),${lines}p" "${status_dir}/messages"
+            n_messages=$lines
+        fi
+    fi
+
+    while [ -f "${status_dir}/${first_open}" ]; do
+        first_open=$((first_open + 1))
+    done
+    n_done=$first_open
+    sum=$((1000 * first_open))
+    label=""
+    for ((i = first_open; i < n_started; i++)); do
+        if [ -f "${status_dir}/${i}" ]; then
+            n_done=$((n_done + 1))
+            sum=$((sum + 1000))
+        else
+            read -r value what <<EOT
+$(image_progress "$i")
+EOT
+            # an image is done when it has said so
+            [ "$value" -lt 990 ] || value=990
+            sum=$((sum + value))
+            label=$what
+        fi
+    done
+
+    if [ "$1" = end ]; then
+        sum=$((1000 * n))
+        label="Finished"
+        for ((i = 0; i < n; i++)); do
+            case "$(cat "${status_dir}/${i}" 2>/dev/null)" in
+                0|2) ;;
+                *) failed=1; label="Finished with failures" ;;
+            esac
+        done
+    elif [ $jobs -gt 1 ]; then
+        label="${n_done} of ${n} done, ${n_running} running"
+    elif [ $n -gt 1 ]; then
+        label="$((n_done + 1))/${n} ${label}"
+    fi
+    # the end is the caller's to say: the bar closes its line at 100%
+    [ "$1" = end ] || [ $sum -lt $((1000 * n)) ] || sum=$((1000 * n - 1))
+    PROGRESS_STATE_DIR="${status_dir}/bar" bash "$progress_bar" 1 "" \
+        "$sum" "$((1000 * n))" "$label" 40 "$failed"
+}
+
 on_interrupt()
 {
     local pid
     trap - INT TERM
+    [ $show_bar -eq 1 ] && printf '\033[?25h' # the cursor the bar has hidden
     echo >&2
     echo "${RED}${prog}: interrupted, stopping the running images${NC}" >&2
     for pid in $running; do
@@ -921,18 +1066,22 @@ run_all()
     for ((i = 0; i < n; i++)); do
         update_running
         while [ $n_running -ge $jobs ]; do
+            show_progress
             sleep 1
             update_running
         done
         process_image "$i" &
         running="${running} $!"
+        n_started=$((i + 1))
     done
     update_running
     while [ $n_running -gt 0 ]; do
+        show_progress
         sleep 1
         update_running
     done
     wait 2>/dev/null
+    show_progress end
 
     for ((i = 0; i < n; i++)); do
         st=$(cat "${status_dir}/${i}" 2>/dev/null)
