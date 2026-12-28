@@ -763,9 +763,11 @@ def correct_thickness_folding(vertices, faces, thickness,
     """
     Correct cortical thickness values for folding-related bias.
 
-    Implements the Demirci et al. (2025) correction (doi.org/10.1101/
-    2025.05.03.651968).  Mirrors the ``CAT_SurfCorrectThicknessFolding``
-    CLI tool.
+    Follows Demirci et al. (2025, doi.org/10.1101/2025.05.03.651968), but
+    regresses thickness on the shape index only (linear and squared): the
+    unbounded curvature measures of the paper are fitted to the few
+    degenerate vertices of a mesh.  Mirrors the
+    ``CAT_SurfCorrectThicknessFolding`` CLI tool.
 
     Parameters
     ----------

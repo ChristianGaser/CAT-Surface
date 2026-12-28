@@ -17,12 +17,18 @@
  *   "Compensating Cortical Thickness for Cortical Folding-Related Variation"
  *   https://doi.org/10.1101/2025.05.03.651968
  *
- * For each vertex, we build a design matrix from multiple curvature-based
- * folding measures (curvtype 1..4), including linear and squared terms.
- * The folding measures are smoothed on the surface using a heatkernel
- * smoothing (FWHM = 3mm) and normalized. We then project thickness onto
- * this design matrix (via pseudo-inverse) and subtract the projection.
- * The original mean thickness is preserved.
+ * The folding measure is the shape index, smoothed on the surface with a
+ * heat kernel (FWHM = 3 mm). Thickness is projected onto its linear and
+ * squared term (via pseudo-inverse) and the projection is subtracted.
+ *
+ * The paper regresses on several curvature measures, and so did this function:
+ * Gaussian curvature, curvedness, shape index and mean curvature. All but the
+ * shape index are unbounded. A central surface has between none and about 1700
+ * vertices with an edge of some hundredths of a millimetre, where curvature
+ * reaches 1e2 to 1e5 per mm against about 3 per mm (p99.9) on a clean mesh.
+ * These vertices determined the coefficients of the fit, so that the strength
+ * of the correction of the whole hemisphere depended on how degenerate they
+ * were. The shape index lies between -1 and 1 whatever the mesh looks like.
  */
 
 #include <bicpl.h>
@@ -33,10 +39,17 @@
 #include "CAT_Math.h"
 #include "CAT_Smooth.h"
 
+/* curvature types of get_polygon_vertex_curvatures_cg() */
+#define CURV_SHAPE_INDEX 3
+#define CURV_MEAN        4
+
+#define FOLDING_FWHM 3.0 /* smoothing of the folding measures in mm */
+#define N_BETA       3   /* shape index, its square, constant */
+
 /**
  * \brief Correct thickness values for folding-related variation (weighted).
  *
- * Builds a regression design matrix from multiple curvature measures and
+ * Regresses thickness on the smoothed shape index (linear and squared) and
  * removes the projection from thickness values. Optionally applies a
  * per-vertex weighting based on deviation from the mean thickness.
  *
@@ -56,9 +69,9 @@ Status
 CAT_CorrectThicknessFoldingWeighted(polygons_struct *polygons, int n_vals,
                                     double *thickness, double slope)
 {
-    double *curvatures, *mean_curvatures;
+    double *shape_index, *mean_curvatures;
     double *orig_thickness;
-    double **G, **invG, *beta;
+    double **G, **invG, beta[N_BETA];
     double mean_thickness, std_thickness;
     int i, j;
     int *n_neighbours, **neighbours;
@@ -85,65 +98,44 @@ CAT_CorrectThicknessFoldingWeighted(polygons_struct *polygons, int n_vals,
 
     get_all_polygon_point_neighbours(polygons, &n_neighbours, &neighbours);
 
-    curvatures = (double *)malloc(sizeof(double) * n_vals);
+    shape_index = (double *)malloc(sizeof(double) * n_vals);
     mean_curvatures = (double *)malloc(sizeof(double) * n_vals);
 
-    /* add gaussian curvature, curvedness, shape index, mean curvature to G */
-    int curvtype[4] = {1, 2, 3, 4};
-    int n_curvtypes = sizeof(curvtype) / sizeof(curvtype[0]);
-    int n_beta = 1 + 2 * (n_curvtypes);
+    /* The sign of the mean curvature selects the convex vertices below. It
+       has to be the sign of the geometry, so it is never centred. */
+    get_polygon_vertex_curvatures_cg(polygons, n_neighbours, neighbours, 0.0,
+                                     CURV_MEAN, mean_curvatures);
+    smooth_heatkernel(polygons, mean_curvatures, FOLDING_FWHM);
 
-    ALLOC2D(G, n_vals, n_beta);
-    ALLOC2D(invG, n_beta, n_vals);
-    beta = (double *)malloc(sizeof(double) * n_beta);
+    get_polygon_vertex_curvatures_cg(polygons, n_neighbours, neighbours, 0.0,
+                                     CURV_SHAPE_INDEX, shape_index);
+    /* 0/0 where the surface is flat */
+    for (i = 0; i < n_vals; i++)
+        if (!isfinite(shape_index[i]))
+            shape_index[i] = 0.0;
+    smooth_heatkernel(polygons, shape_index, FOLDING_FWHM);
 
-    /* Create design matrix G using linear and squared terms */
-    for (j = 0; j < n_curvtypes; j++)
+    /* Design matrix: linear and squared term, each centred, and a constant */
+    ALLOC2D(G, n_vals, N_BETA);
+    ALLOC2D(invG, N_BETA, n_vals);
+    normalize_double(shape_index, n_vals);
+    for (i = 0; i < n_vals; i++)
     {
-        get_polygon_vertex_curvatures_cg(polygons, n_neighbours,
-                                         neighbours, 0.0, curvtype[j],
-                                         curvatures);
-
-        /* Smooth foldings with FWHM of 3mm */
-        smooth_heatkernel(polygons, curvatures, 3.0);
-
-        /* Rescue mean curvature before it is centred.  Its sign selects the
-           convex vertices below, and that has to be the sign of the geometry,
-           not the sign relative to the mean: a few hundred degenerate
-           vertices reach |H| ~ 1e4 against a p1-p99 range of about -0.9 to
-           0.3, drag the mean far away from zero, and the centred values then
-           put 0.1% or 99.9% of the hemisphere on one side instead of about
-           half. */
-        if (curvtype[j] == 4)
-        {
-            for (i = 0; i < n_vals; i++)
-                mean_curvatures[i] = curvatures[i];
-        }
-
-        /* Normalize to mean zero */
-        normalize_double(curvatures, n_vals);
-
-        /* Add linear term */
-        for (i = 0; i < n_vals; i++)
-            G[i][2 * j] = curvatures[i];
-
-        /* Add squared term */
-        for (i = 0; i < n_vals; i++)
-            curvatures[i] *= curvatures[i];
-        normalize_double(curvatures, n_vals);
-        for (i = 0; i < n_vals; i++)
-            G[i][2 * j + 1] = curvatures[i];
+        G[i][0] = shape_index[i];
+        shape_index[i] *= shape_index[i];
+    }
+    normalize_double(shape_index, n_vals);
+    for (i = 0; i < n_vals; i++)
+    {
+        G[i][1] = shape_index[i];
+        G[i][2] = 1.0;
     }
 
-    /* also add constant as last column */
-    for (i = 0; i < n_vals; i++)
-        G[i][n_beta - 1] = 1.0;
-
     /* Compute pseudo inverse from design matrix */
-    (void)pinv(n_vals, n_beta, G, invG);
+    (void)pinv(n_vals, N_BETA, G, invG);
 
     /* Get betas */
-    for (i = 0; i < n_beta; i++)
+    for (i = 0; i < N_BETA; i++)
     {
         beta[i] = 0.0;
         for (j = 0; j < n_vals; j++)
@@ -155,7 +147,7 @@ CAT_CorrectThicknessFoldingWeighted(polygons_struct *polygons, int n_vals,
     {
         double proj = 0.0;
         double w = 1.0;
-        for (j = 0; j < n_beta; j++)
+        for (j = 0; j < N_BETA; j++)
             proj += G[i][j] * beta[j];
 
         double signed_feature;
@@ -177,7 +169,6 @@ CAT_CorrectThicknessFoldingWeighted(polygons_struct *polygons, int n_vals,
         thickness[i] -= w * proj;
     }
 
-    free(beta);
     FREE2D(G);
     FREE2D(invG);
 
@@ -185,7 +176,7 @@ CAT_CorrectThicknessFoldingWeighted(polygons_struct *polygons, int n_vals,
     for (i = 0; i < n_vals; i++)
         thickness[i] += mean_thickness;
 
-    free(curvatures);
+    free(shape_index);
     free(mean_curvatures);
     free(orig_thickness);
 

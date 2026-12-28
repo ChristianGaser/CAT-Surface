@@ -32,7 +32,11 @@ the ideas from that paper:\n\
 Nagehan Demirci, Timothy S. Coalson, Maria A. Holland, David C. Van Essen,\n\
 Matthew F. Glasser\n\
 Compensating Cortical Thickness for Cortical Folding-Related Variation\n\
-https://doi.org/10.1101/2025.05.03.651968.\n";
+https://doi.org/10.1101/2025.05.03.651968.\n\
+Thickness is regressed on the shape index of the surface (linear and squared,\n\
+smoothed with 3 mm FWHM), and the fitted part is removed from convex, i.e.\n\
+gyral, cortex. The unbounded curvature measures of the paper are not used,\n\
+because a few degenerate vertices would determine their fit.\n";
 
 static const CAT_Usage usage = { synopsis, description, argTable };
 

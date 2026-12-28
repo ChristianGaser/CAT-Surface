@@ -18,19 +18,23 @@ extern "C"
     /**
      * \brief Correct thickness values for folding-related variation (weighted).
      *
-     * The correction is applied in-place and preserves the original mean. It
-     * matches CAT_SurfCorrectThicknessFolding:
-     * - uses 4 folding-related curvature measures (curvtype 1..4)
-     * - uses linear and squared terms for each measure
-     * - applies heat-kernel smoothing with FWHM = 3 mm
-     * - removes the projection of thickness onto the resulting design matrix
+     * The correction is applied in-place and matches
+     * CAT_SurfCorrectThicknessFolding:
+     * - uses the shape index as folding measure, smoothed with a heat kernel
+     *   of FWHM = 3 mm
+     * - removes the projection of thickness onto its linear and squared term
+     *
+     * The shape index is bounded. The other curvature measures are not, and as
+     * further regressors they were fitted to the few degenerate vertices of a
+     * mesh, on which the strength of the correction then depended.
      *
      * The correction term is scaled by a per-vertex weight using a bounded
      * transfer function, w_i = 1 + |slope| * tanh(f_i), where f_i is the
      * z-scored thickness, so larger thickness values get stronger correction.
      * It is only applied where the mean curvature, measured before it is
      * centred, is positive. With outward normals that is convex (gyral)
-     * cortex -- the opposite of FreeSurfer's ?h.curv sign.
+     * cortex -- the opposite of FreeSurfer's ?h.curv sign. The mean thickness
+     * is therefore not preserved: it falls by about 0.06 mm on real data.
      *
      * \param polygons  (in)     surface mesh
      * \param n_vals    (in)     number of thickness values (must equal n_points)

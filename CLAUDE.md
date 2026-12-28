@@ -495,9 +495,45 @@ That, not the sulcal barrier, is what made ADHD200 rh, BUSS02 rh, OASIS rh, HR07
 yv98 lh change between T1Prep 0.7.1 and 0.7.3 (the PBT maps themselves agree to 0.015 mm).
 With the sign taken before centring, 50-53% of every hemisphere is corrected, the
 0.7.1 -> 0.7.3 change drops from 0.135 to 0.015 mm (max) and the lh-rh difference of the
-correction from 0.144 to 0.043 mm (max). The same outliers make the Gaussian-curvature,
-curvedness and mean-curvature columns of the regression nearly inert; in practice the shape
-index drives it. Winsorizing them was measured and changes nothing worth having.
+correction from 0.144 to 0.043 mm (max).
+
+**The shape index is the only regressor**, linear and squared. The Gaussian curvature,
+curvedness and mean curvature of the paper were in the design as well, and the same degenerate
+vertices then set the strength of the correction. A central surface has 0 to 1700 vertices with an
+edge of 0.01-0.15 mm (0.57 mm elsewhere), where |k| reaches 1e2 to 1e5 per mm (p99.9 of a clean
+mesh: 3), and the nine vertices of the highest leverage held 0.5 to 2.5 of the 9 degrees of
+freedom. ADNI_AD lh with and without the dura rule: SD of the correction 0.051 / 0.091 mm; with
+the 100 vertices of the largest curvature out of the fit 0.099 / 0.107, with 1000 0.120 / 0.119.
+Such vertices damp the correction, by an amount that depends on the mesh and not on the brain.
+16 scans with and without that rule (32 pairs), then the 19 scans of T1Prep 0.9.8, which had no
+part in the choice, with their vertices moved by 0.01 mm:
+
+| | all four measures | curvature capped at 2 per mm | **shape index** |
+| --- | --- | --- | --- |
+| pairs: SD of the change, mean / max | 0.026 / 0.068 mm | 0.033 / 0.075 | **0.015 / 0.035** |
+| ... vertices changed by > 0.1 mm, mean / max | 1.6 / 13.4% | 2.3 / 11.5% | **0.6 / 2.1%** |
+| moved by 0.01 mm: SD, mean / max | 0.026 / 0.075 mm | | **0.004 / 0.016** |
+| CAT26 (16 scans): MAE / r | 0.308 / 0.788 | 0.313 / 0.783 | **0.305 / 0.791** |
+| FreeSurfer 8 (8 scans): MAE / r | 0.415 / 0.602 | 0.420 / 0.592 | **0.414 / 0.605** |
+| SD of the correction | 0.099 mm | 0.119 | 0.085 |
+
+- **The gain is stability, not accuracy.** Scaled to the same SD all three have the same MAE within
+  0.001 mm. Without any correction the agreement is better than with each of them (CAT26 0.303 /
+  0.801, FreeSurfer 0.406 / 0.632), although CAT26 applies the same correction itself: neither
+  reference can say how strong it should be.
+- Within convex cortex it removes less of what the folding explains: R2 of all four measures 4.7%
+  before, 4.1% after, 3.3% with the old regressors, 1.6% with capped ones. The gap between convex
+  and concave cortex closes alike (0.21 mm -> 0.10 / 0.09 / 0.09).
+- Capping or winsorizing removes the jumps of the strength but makes the correction stronger and
+  noisier. Bounded versions of the other measures (arctan, log) add noise and no agreement.
+- Results shift by 0.002 mm in the mean of a hemisphere (at most 0.007). The median hemisphere has
+  0.1-0.3% of its vertices changed by > 0.1 mm, clean meshes up to 18% (the infant 26%): there all
+  columns had been active.
+- What is left of the change between two runs is the PBT thickness (sii39: 11.3% > 0.1 mm, PBT
+  11.8%).
+
+A flat patch gave NaN for the whole hemisphere (shape index 0/0); it counts as 0 now.
+`tests/test_folding.c` has both cases, collapsed triangles and a flat patch.
 
 `pinv()` also left the part of `S` outside the leading rank block uninitialized, which only
 matters for rank-deficient designs (`tests/test_folding.c`).
@@ -3376,10 +3412,10 @@ pial surface lies further out than CAT26's in the first two and has 1.4 and 1.2 
 - All 16 against CAT26: MAE 0.308 -> 0.308 mm, r 0.788 -> 0.789; eight against FreeSurfer 8: 0.415
   and 0.604 both. The mean thickness of a hemisphere changes by at most 0.006 mm. The glued fraction
   falls from 0.79 to 0.68% on average, but rises in sub-02 rh (2.8 -> 3.4%).
-- Single vertices move more than the rule accounts for, because the strength of the folding
-  correction reacts to small changes of the mesh: in ADNI_AD lh, where 0.5 ml go, its SD goes from
-  0.051 to 0.091 mm and 18% of the vertices change by more than 0.1 mm, no more often near the
-  removed tissue than far from it (the PBT thickness: 4.5%). Not looked into.
+- Single vertices moved more than the rule accounts for, because the strength of the folding
+  correction reacted to small changes of the mesh: ADNI_AD lh, where 0.5 ml go, had 18% of its
+  vertices changed by more than 0.1 mm (the PBT thickness: 4.5%). Fixed, 4.7% now; see *Folding
+  correction*. The numbers above are from before that.
 
 Weaknesses: dura that is labelled grey matter stays, and so does everything without an atlas. It
 takes 5.5 s on the 0.5 mm grid. `-no-dura` gives the maps of the version before byte for byte
