@@ -50,6 +50,41 @@ extern "C"
                           double threshold, const CAT_Net *net, unsigned char *mask,
                           float *prob);
 
+/** Dimensions of T1Prep's working grid, the only one CAT_BrainNetSegment()
+    takes: what CAT_SegmentGridTemplate() makes of CAT's 1.5 mm templates at
+    0.5 mm. */
+#define CAT_BRAINNET_NX 339
+#define CAT_BRAINNET_NY 411
+#define CAT_BRAINNET_NZ 339
+
+    /**
+     * \brief Segment a brain on the working grid with deepmriprep's networks.
+     *
+     * The network "segmentation_model" gives a label map of the whole brain
+     * at 1.5 times the voxel size.  The 18 networks
+     * "segmentation_patch_<i>_model" refine it on 27 overlapping patches of
+     * 128^3 voxels, from the image and that label map; the last nine patches
+     * are the first nine on the other side of the brain, which their networks
+     * see mirrored.  Gaussian weights blend the patches.  Holes in the brain
+     * become CSF.
+     *
+     * A port of T1Prep's stages/segmentation.py, whose result it gives up to
+     * the last digits.
+     *
+     * \param brain (in)  skull-stripped image on the working grid, bias
+     *                    corrected, x fastest and with its axes towards
+     *                    right, anterior and superior; 0 outside the brain
+     * \param mask  (in)  optional (NULL): the label is 0 where it is 0
+     * \param dims  (in)  its dimensions, those of the working grid
+     * \param net   (in)  runs the networks
+     * \param label (out) label map with partial volumes: 0 background, 1 CSF,
+     *                    2 GM, 3 WM
+     * \return 0 on success, 1 for invalid arguments, 2 if memory ran out, 3
+     *         if a network failed, 4 if there is no brain in the image
+     */
+    int CAT_BrainNetSegment(const float *brain, const unsigned char *mask, const int dims[3],
+                            const CAT_Net *net, float *label);
+
 #ifdef __cplusplus
 }
 #endif

@@ -11,11 +11,12 @@
  * Copyright Christian Gaser, University of Jena.
  *
  * The skull-strip is a port of deepbet (https://github.com/wwu-mmll/deepbet),
- * whose licence requires this notice:
+ * the segmentation one of deepmriprep (https://github.com/wwu-mmll/deepmriprep).
+ * Their licence requires this notice:
  *
  * MIT License
  *
- * Copyright (c) 2023 Medical Machine Learning Lab - University of Muenster
+ * Copyright (c) 2023, 2024 Medical Machine Learning Lab - University of Muenster
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -38,6 +39,7 @@
 
 #include <limits.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -547,5 +549,321 @@ CAT_BrainNetStrip(const float *img, const int dims[3], const double mat[16], dou
     free(out);
     free(m);
     free(p);
+    return ret;
+}
+
+/* =========================================================================
+ * Segmentation
+ * ========================================================================= */
+
+#define PATCH 128     /* a patch has 128^3 voxels */
+#define N_PATCHES 27  /* the last N_MIRRORED ones mirror the first */
+#define N_MIRRORED 9
+#define N_MODELS (N_PATCHES - N_MIRRORED)
+
+/* The part of the working grid the networks see, in their order (superior,
+   anterior, right), and the grid of the coarse network. */
+static const int WORK[3] = {CAT_BRAINNET_NZ, CAT_BRAINNET_NY, CAT_BRAINNET_NX};
+static const int SEEN[3] = {336, 384, 336};
+static const int SEEN_START[3] = {0, 15, 1};
+static const int COARSE[3] = {224, 256, 224};
+
+/* First voxel of every patch, right, anterior and superior (patches.csv of
+   T1Prep). */
+static const int PATCHES[N_PATCHES][3] = {
+    {27, 27, 0}, {16, 16, 104}, {34, 34, 174}, {18, 124, 0}, {15, 128, 104},
+    {23, 128, 185}, {20, 228, 0}, {11, 245, 104}, {43, 213, 165}, {104, 14, 0},
+    {104, 0, 104}, {104, 19, 189}, {104, 124, 0}, {104, 126, 104}, {104, 128, 200},
+    {104, 242, 0}, {104, 252, 104}, {104, 231, 183}, {181, 27, 0}, {192, 16, 104},
+    {174, 34, 174}, {190, 124, 0}, {193, 128, 104}, {185, 128, 185}, {188, 228, 0},
+    {197, 245, 104}, {165, 213, 165}};
+
+/* deepmriprep's scaling: the percentiles 0.5 and 99.5 of what is above 0
+   become 0 and 1, and what exceeds 1 is compressed.  work holds n values.
+   Returns 4 if there is nothing to scale. */
+static int
+scale_intensity(float *x, size_t n, float *work)
+{
+    size_t i, m = 0;
+    float low, high;
+
+    for (i = 0; i < n; i++)
+        if (x[i] > 0.0f)
+            work[m++] = x[i];
+    if (!m)
+        return 4;
+    low = quantile(work, m, 0.005f);
+    high = quantile(work, m, 0.995f);
+    if (!(high > low))
+        return 4;
+    for (i = 0; i < n; i++)
+    {
+        x[i] = (x[i] - low) / (high - low);
+        if (x[i] > 1.0f)
+            x[i] = 1.0f + log10f(x[i]);
+    }
+    return 0;
+}
+
+/* Trilinear resize with the corner voxels on each other (torch's
+   align_corners).  Returns 2 if memory ran out. */
+static int
+resize(const float *in, const int idims[3], const int odims[3], float *out)
+{
+    const size_t room = (size_t)odims[0] + odims[1] + odims[2];
+    int *t = (int *)malloc(sizeof(int) * 2 * room);
+    float *w = (float *)malloc(sizeof(float) * room);
+    int a, i, j, k, n = 0;
+
+    if (!t || !w)
+    {
+        free(t);
+        free(w);
+        return 2;
+    }
+    for (a = 0; a < 3; a++)
+    {
+        const float scale = (float)(idims[a] - 1) / (float)(odims[a] - 1);
+
+        for (i = 0; i < odims[a]; i++, n++)
+        {
+            const float p = scale * (float)i;
+
+            t[2 * n] = (int)floorf(p);
+            t[2 * n + 1] = (t[2 * n] + 1 < idims[a]) ? t[2 * n] + 1 : idims[a] - 1;
+            w[n] = p - (float)t[2 * n];
+        }
+    }
+    for (k = 0; k < odims[2]; k++)
+    {
+        const int nk = odims[0] + odims[1] + k;
+
+        for (j = 0; j < odims[1]; j++)
+        {
+            const int nj = odims[0] + j;
+            const float wy = w[nj], wz = w[nk];
+            const float *r[4];
+
+            for (a = 0; a < 4; a++)
+                r[a] = in + (size_t)idims[0] *
+                                (t[2 * nj + (a & 1)] + (size_t)idims[1] * t[2 * nk + (a >> 1)]);
+            for (i = 0; i < odims[0]; i++)
+            {
+                const int l = t[2 * i], h = t[2 * i + 1];
+                const float b = w[i], c = 1.0f - b;
+
+                *out++ = (1.0f - wz) * ((1.0f - wy) * (c * r[0][l] + b * r[0][h]) +
+                                        wy * (c * r[1][l] + b * r[1][h])) +
+                         wz * ((1.0f - wy) * (c * r[2][l] + b * r[2][h]) +
+                               wy * (c * r[3][l] + b * r[3][h]));
+            }
+        }
+    }
+    free(t);
+    free(w);
+    return 0;
+}
+
+/* The label map of the coarse network, on the grid of x. */
+static int
+coarse_label(const float *x, const CAT_Net *net, float *label)
+{
+    const int cdims[4] = {1, COARSE[2], COARSE[1], COARSE[0]};
+    const size_t n = (size_t)COARSE[0] * COARSE[1] * COARSE[2];
+    float *in = (float *)malloc(sizeof(float) * n), *out = (float *)malloc(sizeof(float) * n);
+    int ret = (in && out) ? resize(x, SEEN, COARSE, in) : 2;
+
+    if (!ret && net->run(net->ctx, "segmentation_model", cdims, in, cdims, out))
+        ret = 3;
+    if (!ret)
+        ret = resize(out, COARSE, SEEN, label);
+    free(in);
+    free(out);
+    return ret;
+}
+
+/* Position in the volume of the first voxel of row (j, k) of a patch. */
+static size_t
+patch_row(const int patch[3], int j, int k)
+{
+    return patch[2] + (size_t)SEEN[0] * (patch[1] + j + (size_t)SEEN[1] * (patch[0] + k));
+}
+
+/* One patch: the network sees the image and the coarse label, and its result is
+   added to sum with the Gaussian weights g, which are added to weight. */
+static int
+refine_patch(const float *x, const float *coarse, const CAT_Net *net, int p, const float *g,
+             float *in, float *out, float *sum, float *weight)
+{
+    const int idims[4] = {2, PATCH, PATCH, PATCH}, odims[4] = {1, PATCH, PATCH, PATCH};
+    const size_t n = (size_t)PATCH * PATCH * PATCH, row = sizeof(float) * PATCH;
+    const int mirrored = p >= N_MODELS;
+    char name[48];
+    int i, j, k;
+
+    for (k = 0; k < PATCH; k++)
+        for (j = 0; j < PATCH; j++)
+        {
+            const int kk = mirrored ? PATCH - 1 - k : k;
+            const size_t to = (size_t)PATCH * (j + (size_t)PATCH * kk);
+            const size_t from = patch_row(PATCHES[p], j, k);
+
+            memcpy(in + to, x + from, row);
+            memcpy(in + n + to, coarse + from, row);
+        }
+    snprintf(name, sizeof(name), "segmentation_patch_%d_model", p % N_MODELS);
+    if (net->run(net->ctx, name, idims, in, odims, out))
+        return 3;
+    for (k = 0; k < PATCH; k++)
+        for (j = 0; j < PATCH; j++)
+        {
+            const int kk = mirrored ? PATCH - 1 - k : k;
+            const float *o = out + (size_t)PATCH * (j + (size_t)PATCH * kk);
+            const size_t to = patch_row(PATCHES[p], j, k);
+            const float gjk = g[j] * g[k];
+
+            for (i = 0; i < PATCH; i++)
+            {
+                sum[to + i] += o[i] * (gjk * g[i]);
+                weight[to + i] += gjk * g[i];
+            }
+        }
+    return 0;
+}
+
+/* The label map refined patch by patch: sum on return. */
+static int
+refine(const float *x, const float *coarse, const CAT_Net *net, float *sum)
+{
+    const size_t n = (size_t)SEEN[0] * SEEN[1] * SEEN[2], np = (size_t)PATCH * PATCH * PATCH;
+    float *in = (float *)malloc(sizeof(float) * np * 2);
+    float *out = (float *)malloc(sizeof(float) * np);
+    float *weight = (float *)calloc(n, sizeof(float));
+    int ret = (in && out && weight) ? 0 : 2, p;
+    float g[PATCH];
+    size_t i;
+
+    for (p = 0; p < PATCH; p++)
+    {
+        const float d = ((float)p - 0.5f * (PATCH - 1)) / 30.0f;
+
+        g[p] = expf(-0.5f * d * d);
+    }
+    memset(sum, 0, sizeof(float) * n);
+    for (p = 0; p < N_PATCHES && !ret; p++)
+        ret = refine_patch(x, coarse, net, p, g, in, out, sum, weight);
+    for (i = 0; i < n && !ret; i++)
+        if (weight[i] > 0.0f)
+            sum[i] /= weight[i];
+    free(in);
+    free(out);
+    free(weight);
+    return ret;
+}
+
+/* CSF in the holes of the brain (label above 0.9). */
+static int
+close_label(float *label, const int dims[3])
+{
+    const size_t n = (size_t)dims[0] * dims[1] * dims[2];
+    unsigned char *inside = (unsigned char *)malloc(n);
+    size_t i;
+    int ret = 2;
+
+    if (!inside)
+        return 2;
+    for (i = 0; i < n; i++)
+        inside[i] = (label[i] > 0.9f);
+    if (!fill_voids(inside, dims))
+    {
+        for (i = 0; i < n; i++)
+            if (inside[i] && !(label[i] > 0.9f))
+                label[i] = 1.0f;
+        ret = 0;
+    }
+    free(inside);
+    return ret;
+}
+
+/* Between the working grid with x fastest and the part of it the networks see
+   in their order: 1 into seen, 0 back into work, whose other voxels are left. */
+static void
+crop(float *work, float *seen, int into)
+{
+    int i, j, k;
+
+    for (k = 0; k < SEEN[2]; k++)
+        for (j = 0; j < SEEN[1]; j++)
+        {
+            float *w = work + (SEEN_START[2] + k) + (size_t)WORK[2] * (SEEN_START[1] + j +
+                                                                (size_t)WORK[1] * SEEN_START[0]);
+            const size_t step = (size_t)WORK[2] * WORK[1];
+
+            for (i = 0; i < SEEN[0]; i++, w += step, seen++)
+                if (into)
+                    *seen = *w;
+                else
+                    *w = *seen;
+        }
+}
+
+/**
+ * \brief Segment a brain on the working grid with deepmriprep's networks.
+ *
+ * See CAT_BrainNet.h.
+ *
+ * \param brain (in)  skull-stripped image on the working grid, x fastest
+ * \param mask  (in)  optional (NULL): the label is 0 where it is 0
+ * \param dims  (in)  its dimensions, those of the working grid
+ * \param net   (in)  runs the networks
+ * \param label (out) label map with partial volumes: 0 background, 1 CSF, 2 GM,
+ *                    3 WM
+ * \return 0 on success, 1 for invalid arguments, 2 if memory ran out, 3 if a
+ *         network failed, 4 if there is no brain in the image
+ */
+int
+CAT_BrainNetSegment(const float *brain, const unsigned char *mask, const int dims[3],
+                    const CAT_Net *net, float *label)
+{
+    const size_t n = (size_t)SEEN[0] * SEEN[1] * SEEN[2];
+    const size_t nwork = (size_t)WORK[0] * WORK[1] * WORK[2];
+    float *x, *coarse, *refined = NULL;
+    size_t i;
+    int ret;
+
+    if (!brain || !net || !net->run || !label || dims[0] != WORK[2] || dims[1] != WORK[1] ||
+        dims[2] != WORK[0])
+        return 1;
+    x = (float *)malloc(sizeof(float) * n);
+    coarse = (float *)malloc(sizeof(float) * n);
+    ret = (x && coarse) ? 0 : 2;
+    if (!ret)
+    {
+        /* label is the way into the order of the networks, so that brain stays */
+        for (i = 0; i < nwork; i++)
+            label[i] = isfinite(brain[i]) ? brain[i] : 0.0f;
+        crop(label, x, 1);
+        ret = scale_intensity(x, n, coarse);
+    }
+    if (!ret)
+        ret = coarse_label(x, net, coarse);
+    if (!ret)
+    {
+        refined = (float *)malloc(sizeof(float) * n);
+        ret = refined ? refine(x, coarse, net, refined) : 2;
+    }
+    if (!ret)
+        ret = close_label(refined, SEEN);
+    if (!ret)
+    {
+        memset(label, 0, sizeof(float) * nwork);
+        crop(label, refined, 0);
+        for (i = 0; mask && i < nwork; i++)
+            if (!mask[i])
+                label[i] = 0.0f;
+    }
+    free(x);
+    free(coarse);
+    free(refined);
     return ret;
 }

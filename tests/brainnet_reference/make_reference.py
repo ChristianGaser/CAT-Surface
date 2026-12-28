@@ -1,11 +1,12 @@
 """The reference values of tests/test_brainnet.c, from T1Prep's own code.
 
-Prints three tables of the test.  REFERENCE: T1Prep's BrainExtraction
+Prints the tables of the test.  REFERENCE: T1Prep's BrainExtraction
 (stages/skullstrip.py) with the stand-in networks of the test in place of the
 trained ones, on the test's synthetic heads.  BOXES: its box of the head for
 blocks whose centre or size ends in .5.  NEAREST: voxels torch's mode
-"nearest-exact" takes where double precision would take another one.  Needs an
-environment in which T1Prep runs:
+"nearest-exact" takes where double precision would take another one.  LABEL:
+voxels of the label map of BrainSegmentation (stages/segmentation.py), again
+with stand-in networks.  INTENSITY: its scaling of the image.  Needs an environment in which T1Prep runs:
 
     python tests/brainnet_reference/make_reference.py
 """
@@ -14,22 +15,25 @@ import nibabel as nib
 import numpy as np
 import torch
 import torch.nn.functional as F
+from t1prep._intensity import scale_intensity
+from t1prep.stages import segmentation
 from t1prep.stages.skullstrip import BrainExtraction, _bounding_box
 from t1prep.utils import reoriented_nifti
 
 
 def head(dims):
-    """The head of the test in RAS order (make_head() there); all integers."""
+    """The head of the test in RAS order (make_head() there)."""
     g = [2 * np.arange(n, dtype=np.int64) - (n - 1) for n in dims]
     x, y, z = np.meshgrid(*g, indexing="ij")
     nx, ny, nz = (np.int64(n) for n in dims)
 
     def inside(cx, cy, cz, r):
         """Ellipsoid of r percent of the half axes around a centre in percent."""
-        a = (100 * x - cx * nx) ** 2 * (ny * nz) ** 2
-        b = (100 * y - cy * ny) ** 2 * (nx * nz) ** 2
-        c = (100 * z - cz * nz) ** 2 * (nx * ny) ** 2
-        return (a + b + c).astype(np.float64) <= float(r * r) * float(nx * ny * nz) ** 2
+        # the products are exact; their squares need double on the working grid
+        a = ((100 * x - cx * nx) * ny * nz).astype(np.float64)
+        b = ((100 * y - cy * ny) * nx * nz).astype(np.float64)
+        c = ((100 * z - cz * nz) * nx * ny).astype(np.float64)
+        return a * a + b * b + c * c <= float(r * r) * float(nx * ny * nz) ** 2
 
     img = np.zeros(dims, dtype=np.float32)
     img[inside(5, -3, 8, 80)] = 40  # scalp
@@ -52,6 +56,46 @@ def checksum(values):
     for b in np.asarray(values, dtype=np.uint8).tobytes(order="F"):
         h = ((h ^ b) * 16777619) & 0xFFFFFFFF
     return h
+
+
+def coarse_network(x):
+    """The stand-in of the coarse network: three times the image, up to 3."""
+    return 3 * x.clamp(0, 1)
+
+
+def patch_network(i):
+    """The stand-in of patch network i: it shows which network saw which side."""
+
+    def run(x):
+        side = torch.arange(128, dtype=torch.float32)[None, None, :, None, None]
+        label = 0.5 * (3 * x[:, :1].clamp(0, 1) + x[:, 1:])
+        return label * (1 + 0.01 * i) + 0.001 * side * (label > 0.5)
+
+    return run
+
+
+def label_table():
+    """(x, y, z, label) of voxels all over the working grid."""
+    stage = segmentation.BrainSegmentation.__new__(segmentation.BrainSegmentation)
+    stage.device = torch.device("cpu")
+    stage.coarse_model = coarse_network
+    stage.patch_models = [patch_network(i) for i in range(18)]
+    corners = np.loadtxt(segmentation.PATCHES_CSV, delimiter=",", skiprows=1, dtype=int)
+    stage.patch_slices = [
+        (slice(None),) * 2 + tuple(slice(int(c), int(c) + 128) for c in corner)
+        for corner in corners
+    ]
+    stage.patch_weights = segmentation._patch_weights(
+        stage.patch_slices, (336, 384, 336), (128,) * 3, 30.0 * torch.ones(3)
+    )
+    stage.fill_holes, stage.chunk_conv = True, False
+    img = torch.from_numpy(head((339, 411, 339)))[None, None]
+    label = stage(img)[0, 0].numpy()
+    rng = np.random.default_rng(0)
+    inside = np.argwhere(label > 0.5)
+    yield from ((*p, label[tuple(p)]) for p in inside[rng.integers(len(inside), size=24)])
+    for p in ((169, 205, 169), (203, 225, 186), (0, 200, 100), (1, 15, 0), (338, 410, 338)):
+        yield *p, label[p]
 
 
 #: dimensions in RAS order, and the axes of the stored image as nibabel codes
@@ -92,6 +136,13 @@ if __name__ == "__main__":
     print("NEAREST")
     for row in nearest_table():
         print(f"    {{{', '.join(map(str, row))}}},")
+    print("LABEL")
+    for x, y, z, value in label_table():
+        print(f"    {{{x}, {y}, {z}, {value:.6f}f}},")
+    print("INTENSITY")
+    ramp = scale_intensity(torch.arange(-100, 4900, dtype=torch.float32) ** 2 / 1000)
+    for i in (0, 100, 101, 1000, 4000, 4870, 4880, 4999):
+        print(f"    {{{i}, {ramp[i].item():.7f}f}},")
     print("REFERENCE")
     strip = BrainExtraction.__new__(BrainExtraction)
     strip.device = torch.device("cpu")

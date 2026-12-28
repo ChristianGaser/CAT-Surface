@@ -3809,6 +3809,25 @@ T1Prep filters the image with SANLM before, which the tool leaves to `CAT_VolSan
 it in RAS storage order, `CAT_VolSanlm` in that of the file, and the filter depends on the order:
 a chain that has to give T1Prep's result reorders the image first.
 
+### The segmentation (`CAT_BrainNetSegment()`)
+
+A port of T1Prep's `stages/segmentation.py`, which is deepmriprep's: the coarse network, then 18
+patch networks on 27 patches. No tool calls it yet: it starts from the bias-corrected brain on
+T1Prep's working grid (339 x 411 x 339 voxels, `CAT_SegmentGridTemplate()`), and T1Prep's affine
+registration and bias correction that make it are not ported.
+
+On HR075 (masked with its label, not registered) 13 of 14.5 million rounded labels differ from
+T1Prep's with torch, as many as between T1Prep's own two backends (10); CSF, GM and WM agree to
+0.0001 ml. It takes 53 s on four cores of a 2.1 GHz Xeon, against 247 s with torch, and
+3.0 GB, nearly all of it for the coarse network.
+
+- **The last nine patches run on the first nine networks, mirrored** in and out. The corners in
+  `PATCHES` are `patches.csv` of T1Prep, right, anterior, superior.
+- The resize has the corner voxels on each other (torch's `align_corners`), the skull-strip's has
+  the edges.
+- The patches are blended by the sum of the weighted labels over the sum of the weights, where
+  T1Prep normalises the weights first: a volume less, and the last digits.
+
 ## Architecture rules
 
 1. **Library-first:** All non-trivial logic belongs in `Lib/`, not `Progs/`.

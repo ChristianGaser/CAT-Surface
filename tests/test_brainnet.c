@@ -39,6 +39,60 @@ static const int NEAREST[][4] = {
     {256, 245, 122, 127}
 };
 
+/* Voxels of T1Prep's label map of the head on its working grid, with the
+   stand-in networks of the segmentation: right, anterior, superior, label. */
+static const struct
+{
+    int x, y, z;
+    float label;
+} LABEL[] = {
+    {247, 187, 193, 3.198740f},
+    {203, 56, 173, 1.000000f},
+    {179, 351, 219, 1.100045f},
+    {134, 307, 217, 2.591631f},
+    {142, 178, 78, 1.000000f},
+    {75, 189, 158, 1.000000f},
+    {87, 299, 195, 0.981832f},
+    {63, 125, 201, 0.933083f},
+    {114, 236, 223, 3.279112f},
+    {238, 238, 203, 3.233292f},
+    {205, 164, 107, 3.346668f},
+    {264, 145, 229, 1.000000f},
+    {178, 233, 145, 3.463000f},
+    {197, 170, 192, 3.417136f},
+    {285, 253, 251, 0.905261f},
+    {220, 307, 139, 1.000000f},
+    {202, 103, 166, 3.316209f},
+    {185, 302, 147, 3.560000f},
+    {188, 289, 183, 3.510194f},
+    {271, 187, 170, 3.170000f},
+    {136, 179, 82, 1.000000f},
+    {239, 140, 293, 0.766305f},
+    {209, 182, 292, 1.000000f},
+    {50, 212, 203, 0.951912f},
+    {169, 205, 169, 3.454000f},
+    {203, 225, 186, 1.000000f},
+    {0, 200, 100, 0.000000f},
+    {1, 15, 0, 0.000000f},
+    {338, 410, 338, 0.000000f}
+};
+
+/* T1Prep's scaling of (i - 100)^2 / 1000, i from 0 to 4999. */
+static const struct
+{
+    int i;
+    float value;
+} INTENSITY[] = {
+    {0, 0.0004138f},
+    {100, -0.0000071f},
+    {101, -0.0000071f},
+    {1000, 0.0340898f},
+    {4000, 0.6402575f},
+    {4870, 0.9577756f},
+    {4880, 0.9617957f},
+    {4999, 1.0044420f}
+};
+
 /* =========================================================================
  * Stand-in networks
  * ========================================================================= */
@@ -95,6 +149,54 @@ run_stand_in(void *ctx, const char *name, const int idims[4], const float *in,
     return 0;
 }
 
+typedef struct
+{
+    int coarse, patch[18]; /* how often each network ran */
+    int fail, calls;       /* the call that fails, from 1 */
+    int wrong;             /* an unknown name or other dimensions */
+} stand_in_seg;
+
+/* The coarse network gives three times the image, up to 3.  Patch network i
+   gives the mean of that and of the coarse label, times 1 + i / 100, and in
+   the brain a thousandth of the position from left to right: a patch that ran
+   on another network, or was not mirrored, has another label. */
+static int
+run_stand_in_seg(void *ctx, const char *name, const int idims[4], const float *in,
+                 const int odims[4], float *out)
+{
+    stand_in_seg *s = (stand_in_seg *)ctx;
+    const size_t n = (size_t)odims[1] * odims[2] * odims[3];
+    int patch = -1;
+    size_t i;
+
+    if (!strcmp(name, "segmentation_model"))
+        s->coarse++;
+    else if (sscanf(name, "segmentation_patch_%d_model", &patch) == 1 && patch >= 0 && patch < 18)
+        s->patch[patch]++;
+    else
+        s->wrong++;
+    s->wrong += (patch < 0) ? (idims[0] != 1 || idims[1] != 224 || idims[2] != 256 ||
+                               idims[3] != 224 || odims[1] != 224 || odims[2] != 256)
+                            : (idims[0] != 2 || idims[1] != 128 || idims[3] != 128);
+    if (s->wrong || odims[0] != 1 || ++s->calls == s->fail)
+        return 1;
+    for (i = 0; i < n; i++)
+    {
+        const float v = (in[i] > 1.0f) ? 3.0f : (in[i] > 0.0f) ? 3.0f * in[i] : 0.0f;
+
+        out[i] = v;
+        if (patch >= 0)
+        {
+            const float label = 0.5f * (v + in[n + i]);
+
+            out[i] = label * (1.0f + 0.01f * patch);
+            if (label > 0.5f)
+                out[i] += 0.001f * (float)(i / (128 * 128));
+        }
+    }
+    return 0;
+}
+
 /* =========================================================================
  * Heads
  * ========================================================================= */
@@ -102,12 +204,12 @@ run_stand_in(void *ctx, const char *name, const int idims[4], const float *in,
 static int
 inside(const long long p[3], const long long n[3], int cx, int cy, int cz, int r)
 {
-    const long long a = (100 * p[0] - cx * n[0]) * n[1] * n[2];
-    const long long b = (100 * p[1] - cy * n[1]) * n[0] * n[2];
-    const long long c = (100 * p[2] - cz * n[2]) * n[0] * n[1];
+    const double a = (double)((100 * p[0] - cx * n[0]) * n[1] * n[2]);
+    const double b = (double)((100 * p[1] - cy * n[1]) * n[0] * n[2]);
+    const double c = (double)((100 * p[2] - cz * n[2]) * n[0] * n[1]);
     const double v = (double)n[0] * n[1] * n[2];
 
-    return (double)(a * a + b * b + c * c) <= (double)(r * r) * v * v;
+    return a * a + b * b + c * c <= (double)(r * r) * (v * v);
 }
 
 /* Voxel-to-world matrix of an image whose axes run to codes; dims are the
@@ -414,6 +516,74 @@ test_largest_component(void)
 }
 
 static void
+test_intensity(void)
+{
+    static float x[5000], work[5000];
+    size_t c;
+    int i;
+
+    for (i = 0; i < 5000; i++)
+        x[i] = (float)(i - 100) * (float)(i - 100) / 1000.0f;
+    MU_ASSERT("scaling", scale_intensity(x, 5000, work) == 0);
+    for (c = 0; c < sizeof(INTENSITY) / sizeof(INTENSITY[0]); c++)
+        MU_ASSERT("scaled intensity", fabsf(x[INTENSITY[c].i] - INTENSITY[c].value) < 1e-6f);
+    for (i = 0; i < 5000; i++)
+        x[i] = (i < 2500) ? 0.0f : 7.0f;
+    MU_ASSERT("one intensity", scale_intensity(x, 5000, work) == 4);
+}
+
+/* The label map of T1Prep on its working grid. */
+static void
+test_segment(void)
+{
+    const int d[3] = {CAT_BRAINNET_NX, CAT_BRAINNET_NY, CAT_BRAINNET_NZ};
+    const int other[3] = {CAT_BRAINNET_NX, CAT_BRAINNET_NY, CAT_BRAINNET_NZ + 1};
+    const size_t n = (size_t)d[0] * d[1] * d[2];
+    stand_in_seg s;
+    const CAT_Net net = {run_stand_in_seg, &s};
+    float *label = (float *)malloc(sizeof(float) * n), *img;
+    unsigned char *mask = (unsigned char *)malloc(n);
+    double mat[16];
+    int sd[3], p;
+    size_t c, i;
+
+    orientation("RAS", d, sd, mat);
+    img = make_head(d, sd, mat);
+    memset(&s, 0, sizeof(s));
+    for (i = 0; i < n; i++)
+        mask[i] = (i % d[0]) < 200;
+    MU_ASSERT("segment", CAT_BrainNetSegment(img, mask, d, &net, label) == 0);
+    MU_ASSERT("a network was not called as expected", s.coarse == 1 && !s.wrong);
+    for (p = 0; p < 18; p++)
+        MU_ASSERT("the first nine networks run twice", s.patch[p] == ((p < 9) ? 2 : 1));
+    for (c = 0; c < sizeof(LABEL) / sizeof(LABEL[0]); c++)
+    {
+        i = LABEL[c].x + d[0] * (LABEL[c].y + (size_t)d[1] * LABEL[c].z);
+        MU_ASSERT("label outside the mask", mask[i] || label[i] == 0.0f);
+        MU_ASSERT("label", !mask[i] || fabsf(label[i] - LABEL[c].label) < 5e-5f);
+    }
+    memset(&s, 0, sizeof(s));
+    MU_ASSERT("segment", CAT_BrainNetSegment(img, NULL, d, &net, label) == 0);
+    for (c = 0; c < sizeof(LABEL) / sizeof(LABEL[0]); c++)
+        MU_ASSERT("label without a mask",
+                  fabsf(label[LABEL[c].x + d[0] * (LABEL[c].y + (size_t)d[1] * LABEL[c].z)] -
+                        LABEL[c].label) < 5e-5f);
+
+    MU_ASSERT("another grid", CAT_BrainNetSegment(img, NULL, other, &net, label) == 1);
+    memset(&s, 0, sizeof(s));
+    s.fail = 1;
+    MU_ASSERT("coarse network", CAT_BrainNetSegment(img, NULL, d, &net, label) == 3);
+    s.calls = 0;
+    s.fail = 2;
+    MU_ASSERT("patch network", CAT_BrainNetSegment(img, NULL, d, &net, label) == 3);
+    memset(img, 0, sizeof(float) * n);
+    MU_ASSERT("empty image", CAT_BrainNetSegment(img, NULL, d, &net, label) == 4);
+    free(img);
+    free(label);
+    free(mask);
+}
+
+static void
 test_quantile(void)
 {
     enum { N = 5000 };
@@ -458,6 +628,8 @@ main(void)
     MU_RUN_TEST(test_nearest);
     MU_RUN_TEST(test_largest_component);
     MU_RUN_TEST(test_quantile);
+    MU_RUN_TEST(test_intensity);
+    MU_RUN_TEST(test_segment);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
 }
