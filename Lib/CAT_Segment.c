@@ -71,6 +71,7 @@ void CAT_SegmentOptionsInit(CAT_SegmentOpts *opt)
     opt->uniseg.shoot.step_control = 1;
     opt->grid = 0.5;
     opt->denoise = 1;
+    opt->dura = 1;
     CAT_LasOptionsInit(&opt->las);
     opt->amap = 0;
     CAT_SegmentAmapOptionsInit(&opt->amap_opts);
@@ -362,6 +363,8 @@ int CAT_SegmentAmap(const float *src, const float *label0, const int dims[3],
     return 0;
 }
 
+static int affine_inverse(const double m[16], double inv[16]);
+
 /* An atlas on the grid of the image, through the positions in mm, and its
    roles added.  guard: the roles of the guard atlas instead of the aseg ones.
    Returns 0, or 2 if memory ran out. */
@@ -380,6 +383,56 @@ add_roles(const unsigned short *atlas, const int adims[3], const double world2vo
         CAT_PartitionRolesAseg(a, n, roles);
     free(a);
     return 0;
+}
+
+/* Strips of dura and veins at the skull that the label map calls white matter
+   become CSF, in the cerebrum as the roles say it.  mm: the positions in
+   template space; pve6: optional (NULL), the fractions, which follow.  moved:
+   the GM and WM that went from them to the CSF, in voxels.  The return value
+   is that of CAT_DuraRemove(). */
+static int
+remove_dura(float *lab, const float *cor, const float *mm, const unsigned char *mask,
+            const unsigned short *roles, const int dims[3], const double vox[3],
+            const CAT_SegmentPriors *priors, unsigned char *pve6, double moved[2],
+            CAT_DuraResult *res)
+{
+    const size_t n = (size_t)dims[0] * dims[1] * dims[2];
+    unsigned char *region = (unsigned char *)malloc(n), *gone = (unsigned char *)malloc(n);
+    double w2v[16];
+    size_t i;
+    int k, rc;
+
+    if (!region || !gone)
+        rc = 2;
+    else if (affine_inverse(priors->tmat, w2v))
+        rc = 1;
+    else
+    {
+        for (i = 0; i < n; i++)
+            region[i] = (roles[i] & (CAT_PART_LEFT | CAT_PART_RIGHT))           ? 1
+                        : (roles[i] & (CAT_PART_EXCLUDE | CAT_PART_BRAINSTEM)) ? 2
+                                                                               : 0;
+        rc = CAT_DuraRemove(lab, cor, mm, mask, region, dims, vox,
+                            priors->templates[CAT_SHOOT_NTEMPLATES - 1], priors->tdims, w2v, gone,
+                            res);
+    }
+    for (i = 0; !rc && pve6 && i < n; i++)
+    {
+        int csf = pve6[2 * n + i];
+
+        if (!gone[i])
+            continue;
+        for (k = 0; k < 2; k++)
+        {
+            moved[k] += pve6[k * n + i] / 255.0;
+            csf += pve6[k * n + i];
+            pve6[k * n + i] = 0;
+        }
+        pve6[2 * n + i] = (unsigned char)(csf < 255 ? csf : 255);
+    }
+    free(region);
+    free(gone);
+    return rc;
 }
 
 /* Whether an atlas, in its own space, holds labels of both hemispheres in
@@ -452,23 +505,26 @@ segment_image(const float *src, const int dims[3], const double mat[16], const d
     float *lab = NULL, *cor = NULL, *lasb = NULL, *iyb = NULL, *lh = NULL, *rh = NULL;
     unsigned char *pve6 = NULL;
     unsigned short *roles = NULL;
-    double voxvol, t0, t1;
-    int k, rc, ret = 0, need_las, need_part, have_d;
+    double voxvol, t0, t1, dura[2] = {0.0, 0.0};
+    int k, rc, ret = 0, need_las, need_part, need_cor, need_dura, have_d;
     size_t n, i;
 
     n = (size_t)dims[0] * dims[1] * dims[2];
     voxvol = vox[0] * vox[1] * vox[2] / 1000.0;
     need_las = o->amap || las != NULL;
     need_part = priors->atlas != NULL;
+    need_dura = o->dura && need_part;
+    need_cor = need_las || need_dura;
     have_d = priors->deform_templates[0] != NULL;
     t0 = wall_time();
 
     lab = label ? label : (float *)malloc(sizeof(float) * n);
-    cor = corrected ? corrected : (need_las ? (float *)malloc(sizeof(float) * n) : NULL);
-    if (prob && !o->amap)
+    cor = corrected ? corrected : (need_cor ? (float *)malloc(sizeof(float) * n) : NULL);
+    if ((prob || need_dura) && !o->amap)
         pve6 = (unsigned char *)malloc((size_t)CAT_USEG_NCLASSES * n);
     iyb = iy ? iy : (need_part ? (float *)malloc(sizeof(float) * 3 * n) : NULL);
-    if (!lab || (need_las && !cor) || (prob && !o->amap && !pve6) || (need_part && !iyb))
+    if (!lab || (need_cor && !cor) || ((prob || need_dura) && !o->amap && !pve6) ||
+        (need_part && !iyb))
     {
         ret = 2;
         goto done;
@@ -517,13 +573,24 @@ segment_image(const float *src, const int dims[3], const double mat[16], const d
                    : 2;
         if (!rc && priors->guard)
             rc = add_roles(priors->guard, priors->gdims, priors->g_world2vox, mm, n, 1, roles);
+        res->time_part += wall_time() - t1;
+        if (!rc && o->dura)
+        {
+            t1 = wall_time();
+            rc = remove_dura(lab, cor, mm, mask, roles, dims, vox, priors, pve6, dura, &res->dura);
+            res->dura_done = !rc;
+            res->time_dura = wall_time() - t1;
+            if (!rc && o->verbose)
+                printf("Dura: %d strips at the skull, %.2f ml of white matter and %.2f ml of "
+                       "tissue became CSF\n",
+                       res->dura.n_strips, res->dura.wm_ml, res->dura.tissue_ml);
+        }
         free(mm);
         if (rc)
         {
             ret = rc;
             goto done;
         }
-        res->time_part += wall_time() - t1;
     }
 
     /* 2. local normalisation */
@@ -611,9 +678,9 @@ segment_image(const float *src, const int dims[3], const double mat[16], const d
     else
     {
         /* a posterior mean does not: a voxel that is CSF or WM reads as GM */
-        res->volume[0] = res->uniseg.pve_volume[2];
-        res->volume[1] = res->uniseg.pve_volume[0];
-        res->volume[2] = res->uniseg.pve_volume[1];
+        res->volume[0] = res->uniseg.pve_volume[2] + (dura[0] + dura[1]) * voxvol;
+        res->volume[1] = res->uniseg.pve_volume[0] - dura[0] * voxvol;
+        res->volume[2] = res->uniseg.pve_volume[1] - dura[1] * voxvol;
     }
 
     /* 4. the hemisphere maps */
@@ -702,6 +769,8 @@ scale_volumes(CAT_SegmentResult *res, double f)
         res->volume[k] *= f;
     }
     res->las.region_ml *= f;
+    res->dura.wm_ml *= f;
+    res->dura.tissue_ml *= f;
     res->amap_changed_ml *= f;
     res->amap_limited_ml *= f;
     res->part.fill_ml *= f;
@@ -1010,7 +1079,8 @@ report:
         res->uniseg.head_coverage = ra.head_coverage;
         res->uniseg.time_affine = ra.time_affine;
         res->time_total = wall_time() - t0;
-        res->time_useg = res->time_total - res->time_las - res->time_amap - res->time_part;
+        res->time_useg = res->time_total - res->time_dura - res->time_las -
+                         res->time_amap - res->time_part;
     }
 
 done:
@@ -1414,7 +1484,11 @@ int CAT_SegmentWriteJson(const char *file, const CAT_SegmentResult *res,
     for (k = 0; k < 16; k++)
         fprintf(fp, "%.9g%s", res->uniseg.affine[k], (k < 15) ? ", " : "]},\n");
 
-    fprintf(fp, "  \"las\": {\"done\": %d", res->las_done);
+    fprintf(fp, "  \"dura\": {\"done\": %d", res->dura_done);
+    if (res->dura_done)
+        fprintf(fp, ", \"strips\": %d, \"wm_ml\": %.3f, \"tissue_ml\": %.3f", res->dura.n_strips,
+                res->dura.wm_ml, res->dura.tissue_ml);
+    fprintf(fp, "},\n  \"las\": {\"done\": %d", res->las_done);
     if (res->las_done)
     {
         fprintf(fp, ", \"strength\": %g, ", o.las.strength);
@@ -1443,8 +1517,9 @@ int CAT_SegmentWriteJson(const char *file, const CAT_SegmentResult *res,
                 res->part.euler[0], res->part.euler[1], res->lh.dims[0], res->lh.dims[1],
                 res->lh.dims[2], res->rh.dims[0], res->rh.dims[1], res->rh.dims[2]);
     }
-    fprintf(fp, "},\n  \"seconds\": {\"unified_seg\": %.2f, \"las\": %.2f, \"amap\": %.2f, "
-                "\"partition\": %.2f, \"total\": %.2f}\n}\n",
-            res->time_useg, res->time_las, res->time_amap, res->time_part, res->time_total);
+    fprintf(fp, "},\n  \"seconds\": {\"unified_seg\": %.2f, \"dura\": %.2f, \"las\": %.2f, "
+                "\"amap\": %.2f, \"partition\": %.2f, \"total\": %.2f}\n}\n",
+            res->time_useg, res->time_dura, res->time_las, res->time_amap, res->time_part,
+            res->time_total);
     return fclose(fp) ? 1 : 0;
 }

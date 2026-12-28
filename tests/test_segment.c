@@ -691,7 +691,10 @@ test_chain(void)
     MU_ASSERT("the chain without AMAP runs", rc == 0);
     if (rc)
         goto done;
-    MU_ASSERT("it says what it did", res.las_done && !res.amap_done && res.part_done);
+    MU_ASSERT("it says what it did",
+              res.las_done && !res.amap_done && res.part_done && res.dura_done);
+    MU_ASSERT("dura was looked for by default, and the phantom has none",
+              res.dura.n_strips == 0 && res.dura.tissue_ml == 0.0);
     MU_ASSERT("grey and white matter are recovered",
               label_dice(label, truth, 0) > 0.90 && label_dice(label, truth, 1) > 0.95);
 
@@ -893,6 +896,8 @@ test_chain_without_atlas(void)
     MU_ASSERT("the chain runs without an atlas", rc == 0);
     MU_ASSERT("... and makes no hemisphere maps",
               !res.part_done && res.lh.map == NULL && res.rh.map == NULL);
+    MU_ASSERT("... nor looks for dura, which it could not tell from the cerebellum",
+              o.dura == 1 && !res.dura_done);
     MU_ASSERT("without AMAP and without a request for it the local normalisation is skipped",
               !res.las_done && !res.amap_done);
     if (!rc)
