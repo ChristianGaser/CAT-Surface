@@ -189,12 +189,14 @@ read_model(const char *dir, const char *name, size_t *size)
     return data;
 }
 
-/* Copies the output of a network to out if it has the expected dimensions. */
+/* Copies the output of a network to out if it has the expected dimensions and
+   is in single precision: the data comes as it is stored, unconverted. */
 static int
 copy_output(const OrtApi *api, OrtValue *value, const char *name, const int odims[4], float *out)
 {
     const int64_t want[5] = {1, odims[0], odims[1], odims[2], odims[3]};
     int64_t dims[5] = {0, 0, 0, 0, 0};
+    ONNXTensorElementDataType type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
     OrtTensorTypeAndShapeInfo *info = NULL;
     float *data = NULL;
     size_t rank = 0;
@@ -202,7 +204,8 @@ copy_output(const OrtApi *api, OrtValue *value, const char *name, const int odim
 
     if (failed(api, api->GetTensorTypeAndShape(value, &info), name))
         return 1;
-    bad = failed(api, api->GetDimensionsCount(info, &rank), name);
+    bad = failed(api, api->GetTensorElementType(info, &type), name) ||
+          failed(api, api->GetDimensionsCount(info, &rank), name);
     if (!bad && rank == 5)
         bad = failed(api, api->GetDimensions(info, dims, 5), name);
     api->ReleaseTensorTypeAndShapeInfo(info);
@@ -212,6 +215,11 @@ copy_output(const OrtApi *api, OrtValue *value, const char *name, const int odim
     {
         fprintf(stderr, "Error: the output of the network %s has other dimensions than expected.\n",
                 name);
+        return 1;
+    }
+    if (type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+    {
+        fprintf(stderr, "Error: the output of the network %s is not in single precision.\n", name);
         return 1;
     }
     if (failed(api, api->GetTensorMutableData(value, (void **)&data), name))
