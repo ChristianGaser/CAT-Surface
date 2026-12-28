@@ -315,17 +315,24 @@ CAT-Surface; every other tool works without them:
   version 1.17 or newer (`libonnxruntime.so`, `libonnxruntime.dylib` or `onnxruntime.dll`):
   in the folder of the tool, or named by `-onnxruntime` or the environment variable
   `CAT_ONNXRUNTIME`. Versions up to 1.23 run on Macs with an Intel processor;
-- the networks as ONNX files, in the folder `-models` or `CAT_MODEL_DIR` names. T1Prep
-  writes them: `python -m t1prep.nn.onnx_graph --out-dir onnx` (needs
-  `pip install "T1Prep[onnx]"`).
+- the networks as ONNX files, in the folder `-models` or `CAT_MODEL_DIR` names.
+  [`scripts/CAT_DownloadTemplates networks_onnx`](#downloads-scriptscat_downloadtemplates)
+  downloads them (109 MB) to `data/networks_onnx`. Without bash, unpack
+  `networks_onnx.tar.gz` from the
+  [release](https://github.com/ChristianGaser/T1Prep/releases/tag/onnx-2026.12) yourself.
+
+The networks are those of [deepbet](https://github.com/wwu-mmll/deepbet) and
+[deepmriprep](https://github.com/wwu-mmll/deepmriprep) (MIT License) in another file
+format; please cite [Fisch et al.](https://doi.org/10.48550/arXiv.2408.10656) when you
+use them.
 
 ```bash
 CAT_VolSanlm sub.nii nsub.nii
-CAT_VolSkullstrip -models onnx -mask mask.nii nsub.nii brain.nii
+CAT_VolSkullstrip -models data/networks_onnx -mask mask.nii nsub.nii brain.nii
 
 # the whole segmentation with T1Prep's networks (deepmriprep), from the head to
 # the hemisphere maps of CAT_SurfEstimate
-CAT_VolSegment -models onnx -label p0.nii -corrected m.nii \
+CAT_VolSegment -models data/networks_onnx -label p0.nii -corrected m.nii \
     -atlas IBSR.nii.gz -guard Neuromorphometrics.nii.gz -lh lh.nii -rh rh.nii \
     sub.nii Template_0_GS_6class.nii
 ```
@@ -336,23 +343,27 @@ other options and outputs stay. The networks run on the CPU. On four cores a
 skull-strip takes about 3 s and 0.7 GB, the label map of a 1 mm scan about 80 s
 and 3.6 GB.
 
-### Templates and atlases: `scripts/CAT_DownloadTemplates`
+### Downloads: `scripts/CAT_DownloadTemplates`
 
 The templates and atlases are shared with T1Prep and kept in
-[CAT-Templates](https://github.com/ChristianGaser/CAT-Templates).
-`scripts/CAT_DownloadTemplates` downloads the four sets `CAT_Preprocess` reads
-(58 MB) from the release this version uses, checked against its SHA-256, into
-`data/`. `CAT_Preprocess` calls it by itself; call it directly to prepare a
-machine without internet, to fill another folder, or to get further sets:
+[CAT-Templates](https://github.com/ChristianGaser/CAT-Templates), the neural
+networks in a [release of T1Prep](https://github.com/ChristianGaser/T1Prep/releases/tag/onnx-2026.12).
+`scripts/CAT_DownloadTemplates` downloads the four sets of templates and atlases
+that `CAT_Preprocess` reads (58 MB) and the networks (109 MB) into `data/`, from the
+releases this version uses and checked against their SHA-256. `CAT_Preprocess`
+calls it by itself for its four sets; it does not use the networks. Call the
+script directly to get the networks, to prepare a machine without internet, to
+fill another folder, or to get further sets:
 
 ```bash
-scripts/CAT_DownloadTemplates                          # what CAT_Preprocess needs
+scripts/CAT_DownloadTemplates                          # templates, atlases and networks
+scripts/CAT_DownloadTemplates networks_onnx            # the networks alone
 scripts/CAT_DownloadTemplates --list                   # all sets with their sizes
 scripts/CAT_DownloadTemplates --data-dir /shared/data  # then CAT_Preprocess --data-dir /shared/data
 scripts/CAT_DownloadTemplates templates_surfaces_164k  # a further set
 ```
 
-The files have [licenses of their own](https://github.com/ChristianGaser/CAT-Templates/blob/main/LICENSES.md),
+The templates and atlases have [licenses of their own](https://github.com/ChristianGaser/CAT-Templates/blob/main/LICENSES.md),
 some for non-commercial use only.
 
 ### External binary GIFTI files

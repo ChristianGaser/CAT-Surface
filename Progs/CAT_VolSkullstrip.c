@@ -65,12 +65,13 @@ voxel size.\n\
 T1Prep denoises the image first, with the filter of CAT_VolSanlm:\n\
 \n\
     CAT_VolSanlm sub.nii nsub.nii\n\
-    %s -models onnx -mask mask.nii nsub.nii brain.nii\n\
+    %s -models data/networks_onnx -mask mask.nii \\\n\
+        nsub.nii brain.nii\n\
 \n\
 The networks are run by ONNX Runtime (https://onnxruntime.ai), which is not\n\
-part of CAT.  T1Prep writes the files of -models:\n\
+part of CAT.  The script CAT_DownloadTemplates gets the files of -models:\n\
 \n\
-    python -m t1prep.nn.onnx_graph --out-dir onnx\n";
+    CAT_DownloadTemplates --data-dir data networks_onnx\n";
 
 static const CAT_Usage usage = {synopsis, description, argTable};
 

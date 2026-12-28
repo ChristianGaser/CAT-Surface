@@ -2,15 +2,18 @@
 #
 # CAT_DownloadTemplates
 #
-# Downloads the templates and atlases that CAT-Surface needs from a release of
-# https://github.com/ChristianGaser/CAT-Templates into data/ beside the folder
-# of this script, where CAT_Preprocess looks for them.  CAT_Preprocess calls
-# this script itself when files are missing.
+# Downloads what CAT-Surface needs into data/ beside the folder of this script:
 #
-# The release is pinned below by the checksum of its manifest (templates.tsv),
-# which holds the checksums of all archives and files.  Sets whose files are
-# already there are not downloaded again.  Runs in bash 3.2 (macOS), on Linux,
-# and in Git Bash, MSYS2 or Cygwin on Windows.
+# - the templates and atlases from a release of
+#   https://github.com/ChristianGaser/CAT-Templates.  CAT_Preprocess looks for
+#   them there and calls this script itself when files are missing;
+# - the neural networks of CAT_VolSkullstrip and CAT_VolSegment -models from a
+#   release of https://github.com/ChristianGaser/T1Prep.
+#
+# Each release is pinned below by the checksum of its manifest (templates.tsv,
+# networks.tsv), which holds the checksums of all archives and files.  Sets
+# whose files are already there are not downloaded again.  Runs in bash 3.2
+# (macOS), on Linux, and in Git Bash, MSYS2 or Cygwin on Windows.
 #
 # ______________________________________________________________________
 #
@@ -24,13 +27,23 @@ prog=CAT_DownloadTemplates
 
 # The release of CAT-Templates and the SHA-256 of its templates.tsv, as its
 # tools/make_release.py prints it.  Change both together.
-release=2026.12
-manifest_sha256=c9ca8755b417b5eb328c89720b02e2450187f9b2c871fd9e30d333042ca820ed
+templates_release=2026.12
+templates_sha256=c9ca8755b417b5eb328c89720b02e2450187f9b2c871fd9e30d333042ca820ed
+templates_url="${CAT_TEMPLATE_URL:-https://github.com/ChristianGaser/CAT-Templates/releases/download/${templates_release}}"
 
-url="${CAT_TEMPLATE_URL:-https://github.com/ChristianGaser/CAT-Templates/releases/download/${release}}"
+# The release of T1Prep with the networks as ONNX files and the SHA-256 of its
+# networks.tsv, as T1Prep's scripts/make_onnx_release.py prints it.  Change
+# both together.
+networks_release=onnx-2026.12
+networks_sha256=7ed071da61b3d09b13e8e1ae358347ebd3c505c4afaa0232548fee469ad14eb1
+networks_url="${CAT_NETWORKS_URL:-https://github.com/ChristianGaser/T1Prep/releases/download/${networks_release}}"
 
-# What CAT_Preprocess reads; the other sets are for T1Prep and its viewers
-default_sets="shooting_templates atlases_volumes templates_surfaces_32k atlases_surfaces_32k"
+# The one set of that release; every other set is one of CAT-Templates
+networks_set=networks_onnx
+
+# What CAT_Preprocess reads (it asks for these sets itself) and the networks;
+# the other sets are for T1Prep and its viewers
+default_sets="shooting_templates atlases_volumes templates_surfaces_32k atlases_surfaces_32k $networks_set"
 
 data_dir=""             # target; empty: data/ beside scripts/
 sets=""                 # sets to download; empty: default_sets
@@ -57,28 +70,35 @@ help()
     cat <<END
 Usage: ${prog} [options] [<set> ...]
 
-Downloads templates and atlases of CAT-Templates, release ${release}, for
-CAT_Preprocess, which also does it by itself when files are missing. Files that
-are already there and unchanged are not downloaded again.
+Downloads the templates and atlases of CAT-Templates (release ${templates_release})
+and T1Prep's neural networks (release ${networks_release}). Files that are already
+there and unchanged are not downloaded again.
 
-Without a set it gets those CAT_Preprocess reads:
+Without a set it gets those CAT-Surface uses:
 
   shooting_templates       templates of the segmentation and deformation
   atlases_volumes          volume atlases
   templates_surfaces_32k   average surfaces and spheres
   atlases_surfaces_32k     surface atlases
+  networks_onnx            networks of CAT_VolSkullstrip and CAT_VolSegment:
+                           -models <data-dir>/networks_onnx
+
+CAT_Preprocess gets the first four by itself when files are missing; it does not
+use the networks. These also need ONNX Runtime, which is not downloaded here:
+https://github.com/microsoft/onnxruntime/releases
 
 Options:
-  --all              Every set of the release.
+  --all              Every set of both releases.
   --list             List the sets with their sizes and exit.
   --data-dir <dir>   Folder to download to. [default: data/ beside this
                      script's folder]
   -h, --help         Print this help and exit.
-  --version          Print the release and exit.
+  --version          Print the releases and exit.
 
-The files have different licenses, some for non-commercial use only: see
-LICENSES.md in the folder. CAT_TEMPLATE_URL replaces the address of the
-release, e.g. by a mirror or a file:// folder.
+The templates and atlases have different licenses, some for non-commercial use
+only: see LICENSES.md in the folder. The networks are under the MIT License.
+CAT_TEMPLATE_URL and CAT_NETWORKS_URL replace the addresses of the two releases,
+e.g. by a mirror or a file:// folder.
 END
 }
 
@@ -116,18 +136,24 @@ fetch() # name, file
 #           "file <sha256> <bytes> <archive> <path>", separated by tabs
 # ----------------------------------------------------------------------
 
+# The release at hand, set by use_release
+release=""
+url=""
 manifest=""
 
-find_manifest() # writable folder for a download
+use_release() # templates or networks
 {
-    manifest="${data_dir}/templates.tsv"
-    if [ -f "$manifest" ] && [ "$(sha256_of "$manifest")" = "$manifest_sha256" ]; then
-        return
-    fi
-    manifest="$1/templates.tsv"
-    fetch templates.tsv "$manifest"
-    [ "$(sha256_of "$manifest")" = "$manifest_sha256" ] ||
-        die "templates.tsv from ${url} is not that of release ${release}"
+    local sum
+    case "$1" in
+        templates) release=$templates_release url=$templates_url sum=$templates_sha256 ;;
+        networks) release=$networks_release url=$networks_url sum=$networks_sha256 ;;
+    esac
+    for manifest in "${data_dir}/$1.tsv" "${tmp}/$1.tsv"; do
+        [ -f "$manifest" ] && [ "$(sha256_of "$manifest")" = "$sum" ] && return
+    done
+    fetch "$1.tsv" "$manifest"
+    [ "$(sha256_of "$manifest")" = "$sum" ] ||
+        die "$1.tsv from ${url} is not that of release ${release}"
 }
 
 all_sets()
@@ -201,7 +227,6 @@ cleanup()
 list_sets()
 {
     local name mark
-    echo "CAT-Templates ${release}; * = downloaded by default"
     for name in $(all_sets); do
         case " $default_sets " in
             *" $name "*) mark="*" ;;
@@ -213,9 +238,31 @@ list_sets()
     done
 }
 
+# gets the sets of one release and keeps its manifest beside them
+get_sets() # templates or networks, sets
+{
+    local kind="$1" name known
+    shift
+    use_release "$kind"
+    known=" $(all_sets | tr '\n' ' ')"
+    for name in "$@"; do
+        case "$known" in
+            *" $name "*) ;;
+            *) usage_error "no set '${name}' in release ${release}; --list shows them" ;;
+        esac
+    done
+    for name in "$@"; do
+        is_complete "$name" "$data_dir" || get_set "$name"
+    done
+    if [ "$manifest" != "${data_dir}/${kind}.tsv" ]; then
+        mv -f "$manifest" "${data_dir}/${kind}.tsv" ||
+            die "could not write ${data_dir}/${kind}.tsv"
+    fi
+}
+
 main()
 {
-    local all=0 list=0 name known
+    local all=0 list=0 networks=0 name templates=""
 
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -227,7 +274,9 @@ main()
                 shift ;;
             --data-dir=?*) data_dir="${1#*=}" ;;
             -h|--help) help; exit 0 ;;
-            --version) echo "${prog} (CAT-Templates ${release})"; exit 0 ;;
+            --version)
+                echo "${prog} (CAT-Templates ${templates_release}, networks ${networks_release})"
+                exit 0 ;;
             -*) usage_error "unrecognized option '$1'" ;;
             *) sets="${sets} ${1%.tar.gz}" ;;
         esac
@@ -241,7 +290,11 @@ main()
 
     if [ $list -eq 1 ]; then
         tmp="$(mktemp -d)" || die "could not make a temporary folder"
-        find_manifest "$tmp"
+        use_release templates
+        echo "CAT-Templates ${release}; * = downloaded by default"
+        list_sets
+        use_release networks
+        echo "Networks ${release}"
         list_sets
         exit 0
     fi
@@ -249,29 +302,27 @@ main()
     mkdir -p "$data_dir" 2>/dev/null && data_dir="$(cd "$data_dir" && pwd)" &&
         tmp="$(mktemp -d "${data_dir}/.download.XXXXXX" 2>/dev/null)" ||
         die "cannot write to ${data_dir}; choose another folder with --data-dir"
-    find_manifest "$tmp"
 
-    known=" $(all_sets | tr '\n' ' ')"
     if [ $all -eq 1 ]; then
-        sets="$known"
+        use_release templates
+        sets="$(all_sets | tr '\n' ' ') $networks_set"
     elif [ -z "$sets" ]; then
         sets="$default_sets"
     fi
     for name in $sets; do
-        case "$known" in
-            *" $name "*) ;;
-            *) usage_error "no set '${name}' in release ${release}; --list shows them" ;;
+        case "$name" in
+            "$networks_set") networks=1 ;;
+            *) templates="${templates} ${name}" ;;
         esac
     done
 
-    for name in $sets; do
-        is_complete "$name" "$data_dir" || get_set "$name"
-    done
-    if [ "$manifest" != "${data_dir}/templates.tsv" ]; then
-        mv -f "$manifest" "${data_dir}/templates.tsv" ||
-            die "could not write ${data_dir}/templates.tsv"
-    fi
-    echo "Templates and atlases (CAT-Templates ${release}) are in ${data_dir}"
+    # shellcheck disable=SC2086 # names of sets have no spaces
+    [ -z "$templates" ] || get_sets templates $templates
+    [ $networks -eq 0 ] || get_sets networks "$networks_set"
+    [ -z "$templates" ] ||
+        echo "Templates and atlases (CAT-Templates ${templates_release}) are in ${data_dir}"
+    [ $networks -eq 0 ] ||
+        echo "Networks (${networks_release}) for -models are in ${data_dir}/${networks_set}"
 }
 
 main "$@"

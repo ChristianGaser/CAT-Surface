@@ -154,10 +154,14 @@ runs its stages:\n\
 \n\
 With -models the networks of T1Prep (deepmriprep) take the place of stage 1:\n\
 \n\
-    %s -models onnx -label p0.nii sub.nii Template_0_GS_6class.nii\n\
+    %s -models data/networks_onnx -label p0.nii \\\n\
+        sub.nii Template_0_GS_6class.nii\n\
 \n\
 They are run by ONNX Runtime (https://onnxruntime.ai), which is not part of\n\
-CAT; T1Prep writes them (python -m t1prep.nn.onnx_graph --out-dir onnx).\n\
+CAT; the script CAT_DownloadTemplates gets the networks:\n\
+\n\
+    CAT_DownloadTemplates --data-dir data networks_onnx\n\
+\n\
 -corrected is the brain alone then.\n\
 \n\
 <Template_0> names a series of five shooting templates with six classes (GM,\n\

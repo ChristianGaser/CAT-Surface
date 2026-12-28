@@ -524,6 +524,10 @@ look_for_data()
     fi
 }
 
+# The sets of CAT_DownloadTemplates that look_for_data looks into; its default
+# also has the networks, which are not used here
+data_sets=(shooting_templates atlases_volumes templates_surfaces_32k atlases_surfaces_32k)
+
 find_data()
 {
     local missing="" loader="${script_dir}/CAT_DownloadTemplates"
@@ -534,7 +538,7 @@ find_data()
         # A folder that CAT_DownloadTemplates filled has its manifest: it is
         # held against the release this version is made for
         if [ -n "$missing" ] || [ -f "${data_dir}/templates.tsv" ]; then
-            "$loader" --data-dir "$data_dir" >&2 ||
+            "$loader" --data-dir "$data_dir" "${data_sets[@]}" >&2 ||
                 die "templates and atlases could not be downloaded; get them with" \
                     "CAT_DownloadTemplates --data-dir <dir> and give that folder with --data-dir"
         fi
