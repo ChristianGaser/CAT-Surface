@@ -429,8 +429,8 @@ now, `~/Dropbox/T1` without ADHD200 and BUSS02, both hemispheres, at the offsets
 - The difference lh - rh follows CAT26's better (r 0.84 -> 0.89 over 17 scans, most of it one scan,
   Aarhus: -0.039 -> +0.035 mm, CAT26 +0.050) and FreeSurfer's as before (0.90).
 
-**The gate factor stays at 1.2 in the chain.** Unified label maps, new filter, 9 scans, MAE with the
-offset that suits each factor best:
+**The gate factor stays at 1.2 in the chain for label maps without AMAP.** Unified label maps, new
+filter, 9 scans, MAE with the offset that suits each factor best:
 
 | `barrier_gmtfactor` | 1.0 | **1.2** | 1.35 | 1.5 |
 | --- | --- | --- | --- | --- |
@@ -440,6 +440,26 @@ offset that suits each factor best:
 
 r prefers a looser gate, the MAE and the upper tail a tighter one. Of the library default of 1.5 that
 says it is on the loose side.
+
+**For a label map that AMAP refined it is 1.5** (`CAT_SURFEST_BARRIER_GMTFACTOR_AMAP`:
+`CAT_SurfEstimate -amap`, the mirror's `amap=True`, and so T1Prep's `--amap`; option
+`barrier_gmtfactor` of the chain). AMAP opens the sulci the gate is meant to find, so at 1.2 it mostly
+cuts into cortex that is thick, the temporal lobe above all. Label maps of `CAT_VolSegment -amap`, offset
+0.25, the whole surface chain without the sphere, final thickness at the vertices of the reference:
+
+| 8 scans (FreeSurfer 8: 7) | 1.2 | **1.5** |
+| --- | --- | --- |
+| CAT26: bias / MAE / r | -0.069 / 0.255 / 0.775 | -0.022 / 0.241 / 0.809 |
+| FreeSurfer 8: bias / MAE / r | -0.025 / 0.408 / 0.598 | +0.013 / 0.403 / 0.619 |
+| glued fraction | 1.10% | 0.95% |
+| vertices above 1.6x the median (CAT26 0.64%, FreeSurfer 2.8%) | 0.01% | 0.29% |
+
+r rises in 7 of 8 scans against CAT26 and in 7 of 7 against FreeSurfer. The MAE falls in 6 of 8 and
+in 5 of 7 (worse: yv98 0.258 -> 0.273 and Schneider sub-03 0.293 -> 0.296 against CAT26, sub-03
+0.410 -> 0.418 against FreeSurfer; sii39 is the same there). The temporal lobe of Schneider sub-02
+goes from -0.39 to -0.27 mm. In the PBT maps 1.35 lies in between. A gate that follows the regional
+thickness (`-barrier-local 30`) gains nothing over the global one: in the PBT map r is 0.839 / 0.664 at
+1.35 with it and 0.831 / 0.663 at 1.5 without.
 
 ### What does not work
 
@@ -3117,22 +3137,23 @@ Measured and not done:
 ## The segmentation chain (`CAT_VolSegment`, `Include/CAT_Segment.h`)
 
 `CAT_VolSegment` runs the stages in the order CAT12 runs them (`cat_main1639.m`): unified
-segmentation, LAS, AMAP on the LAS image, partition into hemisphere maps. It is a thin
-wrapper around `CAT_Segment()`, and its options are deliberately few: the outputs (`-label`,
-`-prob`, `-corrected`, `-las`, `-lh`, `-rh`, `-y`, `-iy`, `-mwp1`, `-mwp2`, `-rp1`, `-rp2`,
-`-report`, `-params`), the atlases
-(`-atlas`, `-guard`, `-deform-template`), `-no-las`, `-amap`, `-skullstripped`,
-`-no-sanlm`, `-mask`, `-grid`, `-vox`, `-threads`, `-verbose`. The unified segmentation runs
-with T1Prep's settings and on T1Prep's working grid (next section), the other stages with
-their library defaults; whoever needs another setting chains the single tools.
+segmentation, LAS, AMAP on the LAS image, partition into hemisphere maps; before LAS, dura and
+veins at the skull are taken out of the label map (below). It is a thin wrapper around
+`CAT_Segment()`, and its options are deliberately few: the outputs (`-label`, `-prob`,
+`-corrected`, `-las`, `-lh`, `-rh`, `-y`, `-iy`, `-mwp1`, `-mwp2`, `-rp1`, `-rp2`, `-report`,
+`-params`), the atlases (`-atlas`, `-guard`, `-deform-template`), `-no-dura`, `-no-las`,
+`-amap`, `-skullstripped`, `-no-sanlm`, `-mask`, `-grid`, `-vox`, `-threads`, `-verbose`. The
+unified segmentation runs with T1Prep's settings and on T1Prep's working grid (next section),
+the other stages with their library defaults; whoever needs another setting chains the single
+tools.
 
 **Without `-amap` LAS changes no result.** Only AMAP and the `-las` output read the LAS image;
 label map, class maps and hemisphere maps come from the unified segmentation, so LAS does not
 even run by default (`"las": {"done": 0}` in the report). `-no-las` without one of the two is
 therefore refused; it used to be accepted and to change nothing.
 
-**With `grid` 0, `denoise` 0 and without AMAP it is the chain of the single tools bit for
-bit**, given the same options. On IXI199 the label map,
+**With `grid` 0, `denoise` 0, `dura` 0 and without AMAP it is the chain of the single tools bit
+for bit**, given the same options. On IXI199 the label map,
 corrected image, `iy` and LAS image equal the files of `CAT_VolUnifiedSeg` and `CAT_VolLas`
 byte for byte, and `-lh` / `-rh` those of `CAT_VolPartition -vox 0.5 -iy -guard` on that
 label map (checked with the library defaults the tool had before the working grid). The
@@ -3310,6 +3331,61 @@ and zooming affine, and a deformation equal to that affine. It checks that the a
 linear function is exact, that the warped map equals the affine one, that modulation divides
 by the zoom cubed whatever the sign of the Jacobian, and that a smooth ball keeps its volume
 to 0.05%.
+
+### Dura and veins at the skull (`CAT_DuraRemove()`, `Include/CAT_Dura.h`, `-no-dura`)
+
+Dura and veins at the skull can be as bright as white matter, and the unified segmentation then
+labels them so. AMAP cannot take that back: its limit only keeps it from *adding* tissue. On
+sii39 it was 5.5 ml of "white matter" and 13 ml of tissue on top of the brain, and the surfaces
+ran around it. With `-atlas`, `CAT_Segment()` now makes such strips CSF before LAS, in the label
+map and in the fractions, with or without AMAP (`dura`, default 1). All millilitres in this
+section count at the size of the template, as the log does; the report has those of the image
+(sii39: 13.0 against 9.6 ml).
+
+A strip starts from voxels with a label of at least 2.5 and at least 95% of the intensity of
+white matter, up to 3 mm below the hull (the label map closed by 8 mm), where the deformed
+template has less than 5% white matter and at least 10% CSF, **and where the label falls to CSF
+or grey matter (at most 2.05) within 3 mm towards the inside**. It goes on through connected
+voxels under looser limits, needs 10 mm^3 to start from, and takes with it the tissue within
+1 mm on its outer side. Only where the nearest voxel the atlas names is cerebrum: in 002 it took
+1 ml of the cerebellum before.
+
+**No single limit keeps the rule off the cortex.** Tissue (label >= 1.5) it takes from inside and
+from outside CAT26's pial surface, by more than 0.5 mm, summed over 19 scans, with a Python
+version of the rule; the library's takes 0.7 and 24.1 ml:
+
+| | inside (largest scan) | outside |
+| --- | --- | --- |
+| **all limits** | 0.6 (0.1) ml | 24.2 ml |
+| without the label underneath | 3.0 (0.7) ml | 30.4 ml |
+| without the CSF of the template | 2.4 (0.5) ml | 29.8 ml |
+| without the minimum size | 5.5 (1.3) ml | 50.7 ml |
+| without any of the three | 46.1 (15.8) ml | 67.2 ml |
+
+The limits were set on ten of these scans. On the nine others it removes 0 to 0.5 ml (nothing in
+the 7 T scan and the R1 map), all of it outside CAT26's pial surface; in the motion scan
+(ADHD200) 1.7 ml, vessels and tissue at the skull base, 0.04 ml of it inside, and in the infant
+0.3 ml of the orbit. Largest amounts: sii39 13.0 ml, yv98 8.0, sbg52 3.1, sub-02 2.1; FreeSurfer's
+pial surface lies further out than CAT26's in the first two and has 1.4 and 1.2 ml of it inside.
+
+**It cleans up surfaces and does not make the thickness more accurate.** The surface chain on the
+16 scans whose maps change (AMAP, gate 1.5, without the sphere), without -> with:
+
+- sii39: glued vertices 3.3 / 2.4% -> 0.6 / 1.3% (lh / rh), surface area -2.7 / -1.4%, 3.4 / 1.8% of
+  the vertices move by more than 1 mm. The errors barely move: against CAT26 MAE 0.247 -> 0.244 mm
+  and r 0.772 -> 0.777, against FreeSurfer 8 0.439 -> 0.440 mm and 0.605 -> 0.600.
+- All 16 against CAT26: MAE 0.308 -> 0.308 mm, r 0.788 -> 0.789; eight against FreeSurfer 8: 0.415
+  and 0.604 both. The mean thickness of a hemisphere changes by at most 0.006 mm. The glued fraction
+  falls from 0.79 to 0.68% on average, but rises in sub-02 rh (2.8 -> 3.4%).
+- Single vertices move more than the rule accounts for, because the strength of the folding
+  correction reacts to small changes of the mesh: in ADNI_AD lh, where 0.5 ml go, its SD goes from
+  0.051 to 0.091 mm and 18% of the vertices change by more than 0.1 mm, no more often near the
+  removed tissue than far from it (the PBT thickness: 4.5%). Not looked into.
+
+Weaknesses: dura that is labelled grey matter stays, and so does everything without an atlas. It
+takes 5.5 s on the 0.5 mm grid. `-no-dura` gives the maps of the version before byte for byte
+(16 hemisphere maps). `tests/test_dura.c` puts a strip on a phantom, cortex that is as bright
+beside it, and the strip over the cerebellum.
 
 ### AMAP after LAS (`CAT_SegmentAmap()`, off by default since 32ea298, `-amap`)
 
@@ -3755,13 +3831,21 @@ Things that are easy to break:
   `"amap": {"done": ...}` in `report/CATseg_<name>.json` of the run that made the hemisphere maps
   (`maps_from_amap()`) and ignores its own option; without that report it takes the option and
   says so. The `mwp` and `rp` maps are AMAP's too.
+- **The progress bar reads the logs of the tools.** On a terminal with colours the script draws one
+  bar over all images with `scripts/progress_bar_multi.sh`, T1Prep's with small changes (a state
+  folder of its own, a redraw does not restart the ETA). `image_progress()` finds the stage of an
+  image from the last known message in its log (`Working grid`, `Template level`, `LAS: peaks`,
+  `Partition: steps`, ..., the step names of `CAT_SurfEstimate`), so both tools always run with `-verbose`,
+  and a changed message there leaves the bar at the stage before. `CAT_VolSegment` and
+  `CAT_SurfEstimate` buffer stdout by line with `-verbose`, or a log would come in blocks of
+  kilobytes. Into a pipe or a file the script prints lines without a bar.
 - Exit status 2 of `CAT_SurfEstimate` (no spherical map) is a warning, not a failure; the
   hemisphere maps are removed after the surfaces unless `--hemi` is given or the surfaces failed
   (then they are kept for a rerun with `--no-seg`).
 
 Tested with stub binaries (shell scripts that create the outputs and sleep) for the pool limit,
 the summary, `--gz`/`--rp`/`--debug` and interrupts in both phases, under bash 3.2 and 5.2 on
-macOS; Linux and Windows are not tested.
+macOS (the bar in a pseudo-terminal of 60 to 100 columns, bash 3.2 only); Linux and Windows are not tested.
 
 ## Neural networks (`CAT_BrainNet`, `CAT_NetOnnx`, `CAT_VolSkullstrip`)
 

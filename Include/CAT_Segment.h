@@ -16,6 +16,7 @@
 #include <stddef.h>
 
 #include "CAT_UnifiedSeg.h"
+#include "CAT_Dura.h"
 #include "CAT_Las.h"
 #include "CAT_Partition.h"
 
@@ -97,6 +98,14 @@ extern "C"
                                         it.  With 0 and grid 0 the unified
                                         segmentation runs once, as
                                         CAT_VolUnifiedSeg does */
+        int dura;                  /**< 1 (default): strips of dura and veins at
+                                        the skull that the unified
+                                        segmentation called white matter
+                                        become CSF before the next stage
+                                        (CAT_DuraRemove()).  It needs the
+                                        atlas, which tells the cerebrum from
+                                        the cerebellum, and does nothing
+                                        without; 0: they stay */
         CAT_LasOptions las;        /**< the local normalisation; strength 0 is
                                         the global mapping through the tissue
                                         peaks alone */
@@ -169,6 +178,8 @@ extern "C"
     {
         CAT_UnifiedSegResult uniseg; /**< parameters and summary of the unified
                                         segmentation */
+        int dura_done;             /**< the strips of dura were looked for */
+        CAT_DuraResult dura;       /**< what was removed */
         int las_done;              /**< the local normalisation ran */
         CAT_LasResult las;         /**< its summary */
         int amap_done;             /**< AMAP ran */
@@ -193,6 +204,7 @@ extern "C"
         CAT_SegmentHemi rh;        /**< right hemisphere map */
         double time_useg;          /**< seconds, wall clock: unified
                                         segmentation */
+        double time_dura;          /**< removal of the dura */
         double time_las;           /**< local normalisation */
         double time_amap;          /**< AMAP */
         double time_part;          /**< partition and resampling */
@@ -286,6 +298,9 @@ extern "C"
      *    CAT_SegmentGridTemplate()): bias correction, the six classes of the
      *    templates, a label map with partial volumes, cleaned up, and the
      *    deformation.
+     *    With an atlas, strips of dura and veins at the skull that its label
+     *    map calls white matter then become CSF, in the label map and the
+     *    fractions (CAT_DuraRemove(), opts->dura).
      * 2. CAT_Las() on the bias-corrected image and that label map: tissue
      *    levels that vary over the image (opts->las; strength 0 is the
      *    global mapping).  It runs only if AMAP runs or the las output is
@@ -303,10 +318,10 @@ extern "C"
      * come back by trilinear sampling; the hemisphere maps are resampled from
      * the working grid directly and lose nothing by it.
      *
-     * With opts->grid 0 and opts->denoise 0 every stage runs once on the grid
-     * of the image, and the result is that of the chain CAT_VolUnifiedSeg,
-     * CAT_VolLas, CAT_VolPartition with the same options, given the files
-     * these tools write; AMAP differs from CAT_VolAmap as CAT_SegmentAmap()
+     * With opts->grid, opts->denoise and opts->dura 0 every stage runs once
+     * on the grid of the image, and the result is that of the chain
+     * CAT_VolUnifiedSeg, CAT_VolLas, CAT_VolPartition with the same options,
+     * given the files these tools write; AMAP differs from CAT_VolAmap as CAT_SegmentAmap()
      * describes.
      *
      * Volumes are stored x fastest; matrices are 4x4, row-major, NIfTI

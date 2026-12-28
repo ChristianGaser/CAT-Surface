@@ -3178,6 +3178,7 @@ def test_surf_estimate_options():
     for name, keywords in (
             ("a negative median_filter", dict(median_filter=-1)),
             ("a pre_fwhm that is not finite", dict(pre_fwhm=np.nan)),
+            ("a barrier_gmtfactor of 0", dict(barrier_gmtfactor=0.0)),
             ("contra and barrier_ref_contra", dict(contra=vol, barrier_ref_contra=ref)),
             ("a template without its sphere", dict(template=(own["central"], None))),
             ("a template without the sphere of the subject",
@@ -3195,12 +3196,13 @@ def test_surf_estimate_defaults():
     check("surf_estimate_defaults() holds the values of "
           "CAT_SurfEstimateOptionsInit()",
           d == dict(vessel=True, median_filter=1, pre_fwhm=2.0,
-                    correct_thickness=-0.05, pial_white=True,
+                    correct_thickness=-0.05, barrier_gmtfactor=1.2, pial_white=True,
                     correct_folding=True, sphere=True), str(d))
     refined = cat_surf.surf_estimate_defaults(amap=True)
-    check("a label map that AMAP refined takes another thickness correction, "
-          "and nothing else",
-          refined == {**d, "correct_thickness": 0.25}, str(refined))
+    check("a label map that AMAP refined takes another thickness correction "
+          "and barrier gate, and nothing else",
+          refined == {**d, "correct_thickness": 0.25, "barrier_gmtfactor": 1.5},
+          str(refined))
     params = inspect.signature(cat_surf.surf_estimate).parameters
     check("every default is a keyword of surf_estimate that is None",
           all(k in params and params[k].default is None for k in d))
@@ -3327,7 +3329,7 @@ def test_cli_surf_estimate():
         cli.surf_estimate(path("small.nii"), amap=True, **fast)
         refined = cat_surf.read_values(path("e.pbt"))
         direct = cat_surf.surf_estimate((small, small_affine), pial_white=False, sphere=False,
-                                        correct_thickness=0.25)["pbt"]
+                                        correct_thickness=0.25, barrier_gmtfactor=1.5)["pbt"]
         check("amap=True is a thickness correction of 0.25 instead of -0.05 mm",
               np.array_equal(refined, direct.astype(np.float32)) and
               abs(refined.mean() - plain.mean() - 0.3) < 0.03,

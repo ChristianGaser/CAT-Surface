@@ -381,6 +381,7 @@ noinst_HEADERS = \
     Include/CAT_GeodesicShoot.h \
     Include/CAT_UnifiedSeg.h \
     Include/CAT_Cat12Utils.h \
+    Include/CAT_Dura.h \
     Include/CAT_Cat12Approx.h \
     Include/CAT_Las.h \
     Include/CAT_Partition.h \
@@ -506,6 +507,7 @@ libCAT_la_SOURCES = \
     Lib/CAT_SphereRelax.c \
     Lib/CAT_SphereUntangle.c \
     Lib/CAT_Cat12Utils.c \
+    Lib/CAT_Dura.c \
     Lib/CAT_GeodesicShoot.c \
     Lib/CAT_UnifiedSeg.c \
     Lib/CAT_Cat12Approx.c \

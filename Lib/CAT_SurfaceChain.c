@@ -313,6 +313,7 @@ CAT_SurfEstimateOptionsInit(CAT_SurfEstimateOptions *opts)
     opts->median_filter = 1;
     opts->pre_fwhm = 2.0;
     opts->correct_thickness = CAT_SURFEST_CORRECT_THICKNESS;
+    opts->barrier_gmtfactor = CAT_SURFEST_BARRIER_GMTFACTOR;
     opts->barrier_ref_contra = 0.0;
     opts->initial = NULL;
     opts->pial_white = 1;
@@ -342,7 +343,7 @@ CAT_SurfEstimatePbtOptions(const CAT_SurfEstimateOptions *opts,
     pbt->median_subsample = SE_PBT_MEDIAN_SUBSAMPLE;
     pbt->range = SE_PBT_RANGE;
     pbt->sulcal_barrier = 1;
-    pbt->barrier_gmtfactor = CAT_SURFEST_BARRIER_GMTFACTOR;
+    pbt->barrier_gmtfactor = opts->barrier_gmtfactor;
     pbt->barrier_gmtpct = SE_PBT_BARRIER_GMTPCT;
     pbt->barrier_q = SE_PBT_BARRIER_Q;
     pbt->barrier_ramp = SE_PBT_BARRIER_RAMP;
@@ -766,6 +767,7 @@ CAT_SurfEstimate(float *label, nifti_image *nii,
     if (!check_volume(label, dims, vx) || opts.median_filter < 0 ||
         !isfinite(opts.pre_fwhm) || opts.pre_fwhm < 0.0 ||
         !isfinite(opts.correct_thickness) ||
+        !isfinite(opts.barrier_gmtfactor) || opts.barrier_gmtfactor <= 0.0 ||
         !isfinite(opts.barrier_ref_contra) || opts.barrier_ref_contra < 0.0)
     {
         fprintf(stderr, "CAT_SurfEstimate: invalid input or option\n");

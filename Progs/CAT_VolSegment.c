@@ -87,6 +87,8 @@ static ArgvInfo argTable[] = {
      "Template_0 of the deformation (a series by _0_, or all five,\n\t\t\tcomma-separated), GM and WM first.  Without it: the Template_*_GS\n\t\t\tseries next to a Template_*_GS_6class series, else the GM and WM of\n\t\t\tthe six-class templates."},
 
     {NULL, ARGV_HELP, NULL, NULL, "Stages:"},
+    {"-no-dura", ARGV_CONSTANT, (char *)0, (char *)&opts.dura,
+     "Keep strips of dura and veins at the skull that are labelled white matter;\n\t\t\twithout -atlas they always stay."},
     {"-no-las", ARGV_CONSTANT, (char *)1, (char *)&no_las,
      "Global instead of local intensity normalisation for -amap and -las, one of\n\t\t\twhich it needs: nothing else reads the normalised image."},
     {"-amap", ARGV_CONSTANT, (char *)1, (char *)&opts.amap,
@@ -126,7 +128,8 @@ runs its stages:\n\
      runs it: affine registration of the image as it is, SANLM filter, and\n\
      the segmentation on a 0.5 mm grid in template space (-grid): bias\n\
      correction, a label map with partial volumes and the deformation to\n\
-     template space;\n\
+     template space.  With -atlas, strips of dura and veins at the skull\n\
+     that are labelled white matter become CSF (-no-dura keeps them);\n\
   2. with -amap or -las: local adaptive segmentation (CAT_VolLas), tissue\n\
      levels that vary over the image;\n\
   3. with -amap: AMAP on the locally normalised image gives the final label\n\

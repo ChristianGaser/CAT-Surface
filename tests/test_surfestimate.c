@@ -411,6 +411,7 @@ static void test_invalid_input(void)
     object_struct *obj = create_object(POLYGONS);
     CAT_SurfEstimateOptions opts;
     CAT_SurfEstimateResult res;
+    CAT_PbtOptions pbt;
 
     make_sphere(get_polygons_ptr(obj), 8.0);
     CAT_SurfEstimateOptionsInit(&opts);
@@ -429,7 +430,16 @@ static void test_invalid_input(void)
     CAT_SurfEstimateOptionsInit(&opts);
     opts.barrier_ref_contra = NAN;
     MU_ASSERT("reference not finite", CAT_SurfEstimate(vol, nim, NULL, NULL, &opts, &res) == 1);
+    CAT_SurfEstimateOptionsInit(&opts);
+    opts.barrier_gmtfactor = 0.0;
+    MU_ASSERT("no barrier gate", CAT_SurfEstimate(vol, nim, NULL, NULL, &opts, &res) == 1);
     MU_ASSERT("a failed call leaves an empty result", res.central == NULL && res.pbt == NULL);
+
+    CAT_SurfEstimateOptionsInit(&opts);
+    opts.barrier_gmtfactor = CAT_SURFEST_BARRIER_GMTFACTOR_AMAP;
+    CAT_SurfEstimatePbtOptions(&opts, &pbt);
+    MU_ASSERT("the gate reaches PBT",
+              pbt.barrier_gmtfactor == CAT_SURFEST_BARRIER_GMTFACTOR_AMAP);
 
     delete_object(obj);
     free(vol);

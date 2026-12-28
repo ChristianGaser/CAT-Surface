@@ -49,6 +49,11 @@ extern "C"
     of the pial-white distance best; see CLAUDE.md. */
 #define CAT_SURFEST_BARRIER_GMTFACTOR 1.2
 
+/** The same for a label map that AMAP refined.  Its cortex is thinner and its
+    sulci are opener, so that 1.2 cuts into cortex that is thick, not fused:
+    the thickness of the temporal lobe above all; see CLAUDE.md. */
+#define CAT_SURFEST_BARRIER_GMTFACTOR_AMAP 1.5
+
     /**
      * \brief Called by CAT_SurfEstimate() when a step begins and when it is
      *        done, in the thread that called it.
@@ -90,6 +95,11 @@ extern "C"
                                        (default CAT_SURFEST_CORRECT_THICKNESS;
                                        CAT_SURFEST_CORRECT_THICKNESS_AMAP for
                                        a label map refined by AMAP) */
+        double barrier_gmtfactor; /**< gate of the sulcal barrier as a multiple
+                                       of the reference thickness (default
+                                       CAT_SURFEST_BARRIER_GMTFACTOR;
+                                       CAT_SURFEST_BARRIER_GMTFACTOR_AMAP for a
+                                       label map refined by AMAP) */
         double barrier_ref_contra; /**< reference thickness of the other
                                        hemisphere in mm, from
                                        CAT_SurfEstimateBarrierReference(); both

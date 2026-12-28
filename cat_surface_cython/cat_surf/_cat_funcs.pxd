@@ -860,6 +860,7 @@ cdef extern from "CAT_SurfaceQA.h":
 # ---------------------------------------------------------------------------
 cdef extern from "CAT_SurfaceChain.h":
     double CAT_SURFEST_CORRECT_THICKNESS_AMAP
+    double CAT_SURFEST_BARRIER_GMTFACTOR_AMAP
 
     ctypedef int (*CAT_SurfEstimateStepFn)(const char *name, double seconds,
                                            void *data) noexcept
@@ -869,6 +870,7 @@ cdef extern from "CAT_SurfaceChain.h":
         int    median_filter
         double pre_fwhm
         double correct_thickness
+        double barrier_gmtfactor
         double barrier_ref_contra
         polygons_struct *initial
         int    pial_white

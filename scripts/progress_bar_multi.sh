@@ -144,7 +144,7 @@ single_job_bar() {
       echo "|${COLOR}${bar}${NC}| ${percent}% $label"
     fi
   fi
-  
+
 }
 
 # ----------------------------------------------------------------------
@@ -240,19 +240,19 @@ multi_job_bar() {
       all_done=false
       fi
     done
-    
+
     if [ $overall -eq 1 ]; then
       if [ "$total_items_sum" -gt 0 ]; then
         percent=$((100 * total_done / total_items_sum))
         filled=$((width * total_done / total_items_sum))
-      
+
         # Compute ETA
         if [ $total_done -gt 0 ] && [ $total_done -lt $total_items_sum ]; then
           now=$(date +%s)
           elapsed=$((now - start_time))
           # Remaining time = elapsed * (total/so_far - 1)
           remaining=$((elapsed * (total_items_sum - total_done) / total_done))
-      
+
           # Format as HH:MM:SS
           ETA=$(printf "%02d:%02d:%02d" $((remaining/3600)) $(( (remaining/60)%60 )) $((remaining%60)))
           ETA_str="ETA"
@@ -266,11 +266,11 @@ multi_job_bar() {
         ETA=""
         ETA_str=""
       fi
-      
+
       unfilled=$((width - filled))
       bar=$(printf "%${filled}s" "" | awk '{gsub(/ /,"█"); print}')
       bar+=$(printf "%${unfilled}s")
-      printf "|${DEFAULT_COLOR}${bar}${NC}| %4d%% %s %s %s\n" "$percent" "$job_name" "$ETA_str" "$ETA"      
+      printf "|${DEFAULT_COLOR}${bar}${NC}| %4d%% %s %s %s\n" "$percent" "$job_name" "$ETA_str" "$ETA"
     fi
 
     $all_done && break

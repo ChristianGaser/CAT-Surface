@@ -173,7 +173,8 @@ cdef dict _result_dict(C.CAT_SurfEstimateResult *r, const int *dims, bint sphere
 
 
 cdef int _set_options(C.CAT_SurfEstimateOptions *o, vessel, median_filter,
-                      pre_fwhm, correct_thickness) except -1:
+                      pre_fwhm, correct_thickness,
+                      barrier_gmtfactor=None) except -1:
     """The library defaults and the keywords that are not None."""
     C.CAT_SurfEstimateOptionsInit(o)
     if vessel is not None:
@@ -190,6 +191,10 @@ cdef int _set_options(C.CAT_SurfEstimateOptions *o, vessel, median_filter,
         if not np.isfinite(correct_thickness):
             raise ValueError("correct_thickness must be finite")
         o.correct_thickness = correct_thickness
+    if barrier_gmtfactor is not None:
+        if not (np.isfinite(barrier_gmtfactor) and barrier_gmtfactor > 0.0):
+            raise ValueError("barrier_gmtfactor must be more than 0")
+        o.barrier_gmtfactor = barrier_gmtfactor
     return 0
 
 
@@ -214,8 +219,9 @@ def surf_estimate_defaults(amap=False):
     amap : bool
         The settings for a label map that AMAP refined, as ``CAT_SurfEstimate
         -amap`` has them: ``correct_thickness`` is then
-        ``CAT_SURFEST_CORRECT_THICKNESS_AMAP``.  :func:`surf_estimate` does
-        not know how its label map was made, so the value has to be given.
+        ``CAT_SURFEST_CORRECT_THICKNESS_AMAP`` and ``barrier_gmtfactor``
+        ``CAT_SURFEST_BARRIER_GMTFACTOR_AMAP``.  :func:`surf_estimate` does
+        not know how its label map was made, so the values have to be given.
 
     Returns
     -------
@@ -227,11 +233,13 @@ def surf_estimate_defaults(amap=False):
     C.CAT_SurfEstimateOptionsInit(&o)
     if amap:
         o.correct_thickness = C.CAT_SURFEST_CORRECT_THICKNESS_AMAP
+        o.barrier_gmtfactor = C.CAT_SURFEST_BARRIER_GMTFACTOR_AMAP
     return {
         "vessel": bool(o.vessel),
         "median_filter": o.median_filter,
         "pre_fwhm": o.pre_fwhm,
         "correct_thickness": o.correct_thickness,
+        "barrier_gmtfactor": o.barrier_gmtfactor,
         "pial_white": bool(o.pial_white),
         "correct_folding": bool(o.correct_folding),
         "sphere": bool(o.sphere),
@@ -273,7 +281,8 @@ def surf_estimate_barrier_reference(label, vessel=None, median_filter=None,
 
 def surf_estimate(label, contra=None, initial=None, template=None, *,
                   barrier_ref_contra=None, vessel=None, median_filter=None,
-                  pre_fwhm=None, correct_thickness=None, pial_white=None,
+                  pre_fwhm=None, correct_thickness=None,
+                  barrier_gmtfactor=None, pial_white=None,
                   correct_folding=None, sphere=None, bint volumes=False,
                   step=None, bint verbose=False, _report=None):
     """
@@ -311,6 +320,10 @@ def surf_estimate(label, contra=None, initial=None, template=None, *,
         Additive thickness correction of PBT in mm.  The default is that of
         a label map AMAP did not refine; for one it did, give
         ``surf_estimate_defaults(amap=True)["correct_thickness"]``.
+    barrier_gmtfactor : float, optional
+        Gate of the sulcal barrier as a multiple of the reference thickness.
+        As for ``correct_thickness`` a label map that AMAP refined takes
+        another value.
     pial_white : bool, optional
         Make the pial and white surfaces and replace the central surface by
         their average.
@@ -382,7 +395,8 @@ def surf_estimate(label, contra=None, initial=None, template=None, *,
     if contra is not None and barrier_ref_contra is not None:
         raise ValueError("give contra or barrier_ref_contra, not both")
 
-    _set_options(&o, vessel, median_filter, pre_fwhm, correct_thickness)
+    _set_options(&o, vessel, median_filter, pre_fwhm, correct_thickness,
+                 barrier_gmtfactor)
     if pial_white is not None:
         o.pial_white = bool(pial_white)
     if correct_folding is not None:

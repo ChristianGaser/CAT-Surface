@@ -311,7 +311,7 @@ def surf_estimate(label_file, central_file=None, pial_file=None,
         (:func:`cat_surf.surf_estimate_defaults`).
     amap : bool
         ``-amap``: the label map was refined by AMAP, which takes another
-        additive thickness correction
+        additive thickness correction and gate of the sulcal barrier
         (``surf_estimate_defaults(amap=True)``).
     vessel, pial_white, correct_folding : bool, optional
         False for ``-no-vessel``, ``-no-pial-white``, ``-no-correct-folding``.
@@ -379,15 +379,15 @@ def surf_estimate(label_file, central_file=None, pial_file=None,
                              f"{len(template[1][0])} vertices")
 
     failure = None
+    refined = _surf_estimate_defaults(amap=True) if amap else {}
     try:
         res = _surf_estimate(
             label_file,
             contra=None if contra_file is None else os.fspath(contra_file),
             initial=initial, template=template, vessel=vessel,
             median_filter=median_filter, pre_fwhm=pre_fwhm,
-            correct_thickness=(
-                _surf_estimate_defaults(amap=True)["correct_thickness"]
-                if amap else None),
+            correct_thickness=refined.get("correct_thickness"),
+            barrier_gmtfactor=refined.get("barrier_gmtfactor"),
             pial_white=pial_white,
             correct_folding=correct_folding,
             sphere=sphere_file is not None or registration,
