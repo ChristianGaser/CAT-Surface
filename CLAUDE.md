@@ -3839,11 +3839,17 @@ metadata holds the output path). The quality measures go to `report/CATsurf_{lh,
 rebuilt.
 
 The templates and atlases come from [CAT-Templates](https://github.com/ChristianGaser/CAT-Templates), which
-T1Prep uses too. `scripts/CAT_DownloadTemplates` pins a release of it (`release`, `manifest_sha256`)
-and fills `data/`; `find_data` calls it when the default folder lacks a file, or was filled by it
+T1Prep uses too. `scripts/CAT_DownloadTemplates` pins a release of it (`templates_release`,
+`templates_sha256`) and fills `data/`; `find_data` calls it when the default folder lacks a file, or was filled by it
 (`data/templates.tsv` is there) and so has to match the pinned release. A folder given with
 `--data-dir` or filled by hand is never written to. To move to another release, publish it first,
 then change both pins; `tests/test_download_templates.sh` tests the script without the network.
+
+The same script gets the networks (`data/networks_onnx`) from a release of T1Prep, pinned the same way
+(`networks_release`, `networks_sha256`); T1Prep's `scripts/make_onnx_release.py` builds it and prints
+the checksum. They are among the default sets, but `CAT_Preprocess` has no use for them and names its
+four sets itself (`data_sets`; the test compares the two lists): otherwise every first run would
+download another 109 MB. Each release is asked for only when one of its sets is wanted.
 
 Things that are easy to break:
 
@@ -3901,7 +3907,8 @@ three layers, and the split is what makes both possible:
 - **The header is that of 1.17 on purpose** (`3rdparty/onnxruntime/README.md`): the API is only
   extended, and a newer header would refuse the last libraries for Intel Macs (1.23). MinGW's
   `specstrings.h` lacks `_Frees_ptr_opt_`, which `CAT_NetOnnx.c` therefore defines.
-- **The ONNX files come from T1Prep** (`python -m t1prep.nn.onnx_graph`). Do not export the
+- **The ONNX files come from T1Prep** (`python -m t1prep.nn.onnx_graph`; released as `onnx-<YYYY.MM>`,
+  which `scripts/CAT_DownloadTemplates` gets). Do not export the
   networks with torch's exporter: it writes `InstanceNormalization`, whose CPU kernel in ONNX
   Runtime is too inaccurate for whole volumes (label errors up to 0.28 in the coarse
   segmentation network).
