@@ -3847,9 +3847,14 @@ then change both pins; `tests/test_download_templates.sh` tests the script witho
 
 The same script gets the networks (`data/networks_onnx`) from a release of T1Prep, pinned the same way
 (`networks_release`, `networks_sha256`); T1Prep's `scripts/make_onnx_release.py` builds it and prints
-the checksum. They are among the default sets, but `CAT_Preprocess` has no use for them and names its
-four sets itself (`data_sets`; the test compares the two lists): otherwise every first run would
-download another 109 MB. Each release is asked for only when one of its sets is wanted.
+the checksum. The set `onnxruntime` is Microsoft's library for this system
+(`onnxruntime/<system>/`), pinned per system by the checksums of the archive and of the library
+(`runtime_table`). 1.23.2 on purpose: the last version with a library for Intel Macs, in one file
+for both processors, and on Linux it gives the label map of 1.32. To move on, download the four
+archives, compare the checksums and test the networks. Both sets are among the defaults of the
+script, but `CAT_Preprocess` names its four sets itself (`data_sets`; the test compares the lists)
+and asks for these two only with `--networks`: otherwise every first run would download another
+120 to 190 MB. Each release is asked for only when one of its sets is wanted.
 
 Things that are easy to break:
 
@@ -3873,6 +3878,26 @@ Things that are easy to break:
   `"amap": {"done": ...}` in `report/CATseg_<name>.json` of the run that made the hemisphere maps
   (`maps_from_amap()`) and ignores its own option; without that report it takes the option and
   says so. The `mwp` and `rp` maps are AMAP's too.
+- **`--networks` turns AMAP off** unless `--amap` is given, as T1Prep segments by default; the
+  thickness correction follows from `use_amap` as above. `find_runtime()` prefers `CAT_ONNXRUNTIME`
+  and a library beside the binaries, where `CAT_VolSegment` looks by itself, to the one in the data
+  folder. `check_runtime()` calls `CAT_VolSegment` with an image that does not exist: it opens ONNX
+  Runtime before it looks for the image, so a library the system cannot load (glibc, macOS version)
+  stops the script and not every image. `tests/test_preprocess.sh` tests all this with stand-ins
+  for the binaries.
+  **`--networks` against the default, HR075 at an RF field of 45 / 90** (WM SNR 25; left hemisphere,
+  whose thickness from the true labels is 2.22 mm):
+
+  | | soft Dice GM | soft Dice WM | WM volume | thickness | r with the truth |
+  | --- | --- | --- | --- | --- | --- |
+  | unified + AMAP (default) | 0.894 / 0.886 | 0.941 / 0.933 | +5.9 / +7.2% | 2.48 / 2.47 mm | 0.929 / 0.918 |
+  | `--networks` | 0.889 / 0.888 | 0.933 / 0.932 | +2.9 / +3.1% | 2.30 / 2.30 mm | 0.927 / 0.926 |
+  | `--networks --amap` | 0.894 / 0.893 | 0.939 / 0.937 | +4.8 / +5.2% | 2.50 / 2.50 mm | 0.925 / 0.922 |
+
+  So neither is clearly more accurate, on one anatomy whose truth comes from SPM's unified
+  segmentation. The level of the thickness is not comparable with and without AMAP (+0.25 against
+  -0.05 mm, the truth without). The networks take less than half the time (156 against 355 s for a
+  1 mm scan on four cores of Linux) and as much memory (3.7 against 3.5 GB).
 - **The progress bar reads the logs of the tools.** On a terminal with colours the script draws one
   bar over all images with `scripts/progress_bar_multi.sh`, T1Prep's with small changes (a state
   folder of its own, a redraw does not restart the ETA). `image_progress()` finds the stage of an

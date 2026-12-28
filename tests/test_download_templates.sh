@@ -3,7 +3,8 @@
 # scripts/CAT_DownloadTemplates against a small release in a folder: it gets
 # the sets asked for, leaves complete ones alone, repairs damaged files, and
 # keeps nothing of an archive or a manifest that is not the pinned one.  The
-# networks come from a release of their own, needed only when they are asked for.
+# networks and ONNX Runtime come from releases of their own, needed only when
+# they are asked for.
 #
 # SCRIPTS_DIR is the folder of the script (set by tests/Makefile.am).
 
@@ -52,16 +53,28 @@ echo "network" > "$tmp/src/$net/model.onnx"
     printf 'file\t%s\t8\t%s.tar.gz\t%s/model.onnx\n' "$(sha "$tmp/src/$net/model.onnx")" $net $net
 } > "$tmp/netrelease/networks.tsv"
 
+# and one of ONNX Runtime, the same archive for every system
+rt=onnxruntime
+mkdir -p "$tmp/rtrelease" "$tmp/src/ort-1/lib"
+echo "library" > "$tmp/src/ort-1/lib/libort.1"
+echo "symbols" > "$tmp/src/ort-1/lib/symbols"
+echo "terms" > "$tmp/src/ort-1/LICENSE"
+echo "notices" > "$tmp/src/ort-1/ThirdPartyNotices.txt"
+(cd "$tmp/src" && tar -czf "$tmp/rtrelease/ort-1.tgz" ort-1)
+table="ort-1.tgz 1000 $(sha "$tmp/rtrelease/ort-1.tgz") ort-1/lib/libort.1 $(sha "$tmp/src/ort-1/lib/libort.1")"
+
 # the script, made for these releases
 script=$tmp/bin/scripts/CAT_DownloadTemplates
 sed -e "s/^templates_sha256=.*/templates_sha256=$(sha "$tmp/release/templates.tsv")/" \
     -e "s/^networks_sha256=.*/networks_sha256=$(sha "$tmp/netrelease/networks.tsv")/" \
-    -e 's/^default_sets=.*/default_sets="one $networks_set"/' \
+    -e "s|^\\([A-Z][A-Za-z0-9]*\\) onnxruntime-[^\"]*|\\1 $table|" \
+    -e 's/^default_sets=.*/default_sets="one $networks_set $runtime_set"/' \
     "$SCRIPTS_DIR/CAT_DownloadTemplates" > "$script"
 data=$tmp/bin/data
 CAT_TEMPLATE_URL=file://$tmp/release
 CAT_NETWORKS_URL=file://$tmp/netrelease
-export CAT_TEMPLATE_URL CAT_NETWORKS_URL
+CAT_ONNXRUNTIME_URL=file://$tmp/rtrelease
+export CAT_TEMPLATE_URL CAT_NETWORKS_URL CAT_ONNXRUNTIME_URL
 
 run()
 {
@@ -73,9 +86,13 @@ cmp -s "$tmp/src/one/a b.txt" "$data/one/a b.txt" || fail "default set not there
 [ -f "$data/LICENSE" ] || fail "terms not there"
 [ ! -e "$data/two" ] || fail "a set nobody asked for"
 cmp -s "$tmp/src/$net/model.onnx" "$data/$net/model.onnx" || fail "networks not there"
+lib=$(find "$data/$rt" -name "*onnxruntime.*")
+[ -n "$lib" ] && cmp -s "$tmp/src/ort-1/lib/libort.1" "$lib" || fail "ONNX Runtime not there"
+grep -q "$lib\$" "$tmp/log" || fail "no word on where ONNX Runtime is"
+[ "$(find "$data/$rt" -type f | wc -l)" -eq 3 ] || fail "ONNX Runtime without its license or with more"
 
 run --list || fail "--list: exit status $?"
-for set in one two $net; do
+for set in one two $net $rt; do
     grep -q " $set " "$tmp/log" || fail "--list without $set"
 done
 
@@ -88,6 +105,7 @@ run && cmp -s "$tmp/src/one/a b.txt" "$data/one/a b.txt" || fail "damaged file n
 
 mv "$tmp/release" "$tmp/gone"
 mv "$tmp/netrelease" "$tmp/netgone"
+mv "$tmp/rtrelease" "$tmp/rtgone"
 run --all || fail "complete sets need the network"
 rm "$data/two/c.txt"
 run two && fail "no release, but exit status 0"
@@ -95,7 +113,8 @@ mv "$tmp/gone" "$tmp/release"
 
 # either release alone
 run --data-dir "$tmp/t" one || fail "templates need the release of the networks"
-[ ! -e "$tmp/t/$net" ] && [ ! -e "$tmp/t/networks.tsv" ] || fail "networks nobody asked for"
+[ ! -e "$tmp/t/$net" ] && [ ! -e "$tmp/t/networks.tsv" ] && [ ! -e "$tmp/t/$rt" ] ||
+    fail "networks nobody asked for"
 rm "$data/$net/model.onnx"
 run && fail "no networks, but exit status 0"
 mv "$tmp/netgone" "$tmp/netrelease"
@@ -103,6 +122,24 @@ mv "$tmp/release" "$tmp/gone"
 run --data-dir "$tmp/n" $net || fail "networks need the release of the templates"
 [ -f "$tmp/n/$net/model.onnx" ] && [ ! -e "$tmp/n/templates.tsv" ] || fail "networks alone"
 mv "$tmp/gone" "$tmp/release"
+echo damaged > "$lib"
+run $rt && fail "no ONNX Runtime, but exit status 0"
+mv "$tmp/rtgone" "$tmp/rtrelease"
+run $rt && cmp -s "$tmp/src/ort-1/lib/libort.1" "$lib" || fail "damaged library not replaced"
+
+# a system without ONNX Runtime gets the rest, unless it asks for it by name
+mkdir "$tmp/other_system"
+printf '#!/bin/sh\necho Other\n' > "$tmp/other_system/uname"
+chmod +x "$tmp/other_system/uname"
+PATH=$tmp/other_system:$PATH run --data-dir "$tmp/o" && [ -f "$tmp/o/$net/model.onnx" ] ||
+    fail "nothing for a system without ONNX Runtime"
+PATH=$tmp/other_system:$PATH run --data-dir "$tmp/o" $rt && fail "no library, but exit status 0"
+
+echo more >> "$tmp/rtrelease/ort-1.tgz"
+rm "$lib"
+run $rt && fail "changed archive of ONNX Runtime accepted"
+grep -q "ort-1.tgz is damaged or not that of" "$tmp/log" || fail "archive of ONNX Runtime not checked"
+[ ! -e "$lib" ] || fail "library of a changed archive kept"
 
 echo more >> "$tmp/release/two.tar.gz"
 run two && fail "changed archive accepted"
@@ -121,9 +158,10 @@ run --data-dir "$tmp/other" $net && fail "changed manifest of the networks accep
 run nonsense && fail "unknown set accepted"
 [ -z "$(find "$tmp/bin" "$tmp/other" -name '.download*')" ] || fail "temporary folder left"
 
-# CAT_Preprocess asks for the default sets but the networks, which it has no use for
+# CAT_Preprocess asks for the default sets but the networks and what runs them,
+# which it needs with --networks only
 used=$(sed -n 's/^data_sets=(\(.*\))$/\1/p' "$SCRIPTS_DIR/CAT_Preprocess")
-default=$(sed -n 's/^default_sets="\(.*\) $networks_set"$/\1/p' "$SCRIPTS_DIR/CAT_DownloadTemplates")
+default=$(sed -n 's/^default_sets="\(.*\) $networks_set $runtime_set"$/\1/p' "$SCRIPTS_DIR/CAT_DownloadTemplates")
 [ -n "$used" ] && [ "$used" = "$default" ] || fail "CAT_Preprocess asks for other sets"
 
 [ $n_fail -eq 0 ] && echo "CAT_DownloadTemplates: all checks passed"

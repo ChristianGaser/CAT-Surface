@@ -284,7 +284,10 @@ both hemispheres at once on any number of T1 images, several images in
 parallel, and writes the results to `mri/`, `surf/` and `report/` with T1Prep's
 names. The label map is refined by local adaptive segmentation and AMAP
 (`-amap`), unlike the default of `CAT_VolSegment` itself; `--no-amap` leaves them
-out. Like the shell script of T1Prep it takes the binaries for the system and
+out. `--networks` segments with T1Prep's [neural networks](#neural-networks-cat_volskullstrip-cat_volsegment--models)
+instead of the unified segmentation, without AMAP unless `--amap` is given, and
+downloads them and ONNX Runtime on the first run. The two ways give different
+thickness and volumes: use one of them for all images of a study. Like the shell script of T1Prep it takes the binaries for the system and
 processor from `bin/<system>` beside its own folder (`MacOS`, `MacOSIntel`,
 `Linux`, `LinuxARM64`, `Windows`), else from the PATH or `--bin-dir`; the
 templates and atlases come from `data/` beside its folder, where it downloads
@@ -296,6 +299,7 @@ distribution and what became of the sphere.
 
 ```bash
 scripts/CAT_Preprocess --out-dir results --multi -1 sub-*.nii.gz
+scripts/CAT_Preprocess --networks --out-dir results_networks sub-*.nii.gz
 ```
 
 `--multi -1` (the default) runs as many images at once as half the cores and
@@ -316,10 +320,13 @@ CAT-Surface; every other tool works without them:
   in the folder of the tool, or named by `-onnxruntime` or the environment variable
   `CAT_ONNXRUNTIME`. Versions up to 1.23 run on Macs with an Intel processor;
 - the networks as ONNX files, in the folder `-models` or `CAT_MODEL_DIR` names.
-  [`scripts/CAT_DownloadTemplates networks_onnx`](#downloads-scriptscat_downloadtemplates)
-  downloads them (109 MB) to `data/networks_onnx`. Without bash, unpack
-  `networks_onnx.tar.gz` from the
-  [release](https://github.com/ChristianGaser/T1Prep/releases/tag/onnx-2026.12) yourself.
+
+`scripts/CAT_Preprocess --networks` gets both by itself. For the tools alone
+[`scripts/CAT_DownloadTemplates networks_onnx onnxruntime`](#downloads-scriptscat_downloadtemplates)
+downloads them to `data/` and prints the file for `-onnxruntime`. ONNX Runtime 1.23.2, which it
+gets, needs macOS 13.4 or, on Linux, glibc 2.27. Without bash, unpack `networks_onnx.tar.gz` from the
+[release](https://github.com/ChristianGaser/T1Prep/releases/tag/onnx-2026.12) and the archive
+of ONNX Runtime for your system yourself.
 
 The networks are those of [deepbet](https://github.com/wwu-mmll/deepbet) and
 [deepmriprep](https://github.com/wwu-mmll/deepmriprep) (MIT License) in another file
@@ -348,23 +355,25 @@ and 3.6 GB.
 The templates and atlases are shared with T1Prep and kept in
 [CAT-Templates](https://github.com/ChristianGaser/CAT-Templates), the neural
 networks in a [release of T1Prep](https://github.com/ChristianGaser/T1Prep/releases/tag/onnx-2026.12).
-`scripts/CAT_DownloadTemplates` downloads the four sets of templates and atlases
-that `CAT_Preprocess` reads (58 MB) and the networks (109 MB) into `data/`, from the
-releases this version uses and checked against their SHA-256. `CAT_Preprocess`
-calls it by itself for its four sets; it does not use the networks. Call the
-script directly to get the networks, to prepare a machine without internet, to
-fill another folder, or to get further sets:
+`scripts/CAT_DownloadTemplates` downloads into `data/` the four sets of templates and
+atlases that `CAT_Preprocess` reads (58 MB), the networks (109 MB) and Microsoft's
+[ONNX Runtime](https://github.com/microsoft/onnxruntime) for the system (Linux 7 to
+8 MB, macOS 43 MB, Windows 78 MB), from the releases this version uses and checked
+against their SHA-256. `CAT_Preprocess` calls it by itself for its four sets, and with
+`--networks` for the other two. Call the script directly to use the networks with
+the tools themselves, to prepare a machine without internet, to fill another folder,
+or to get further sets:
 
 ```bash
-scripts/CAT_DownloadTemplates                          # templates, atlases and networks
-scripts/CAT_DownloadTemplates networks_onnx            # the networks alone
+scripts/CAT_DownloadTemplates                          # all of these
+scripts/CAT_DownloadTemplates networks_onnx onnxruntime  # what -models needs
 scripts/CAT_DownloadTemplates --list                   # all sets with their sizes
 scripts/CAT_DownloadTemplates --data-dir /shared/data  # then CAT_Preprocess --data-dir /shared/data
 scripts/CAT_DownloadTemplates templates_surfaces_164k  # a further set
 ```
 
 The templates and atlases have [licenses of their own](https://github.com/ChristianGaser/CAT-Templates/blob/main/LICENSES.md),
-some for non-commercial use only.
+some for non-commercial use only. The networks and ONNX Runtime are under the MIT License.
 
 ### External binary GIFTI files
 

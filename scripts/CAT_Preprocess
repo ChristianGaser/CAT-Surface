@@ -9,7 +9,9 @@
 #                      grid in template space, as T1Prep --unified-seg runs
 #                      it, local adaptive segmentation and AMAP (not with
 #                      --no-amap), the modulated warped GM/WM maps and the two
-#                      hemisphere maps on 0.5 mm voxels;
+#                      hemisphere maps on 0.5 mm voxels; with --networks
+#                      T1Prep's neural networks in place of the unified
+#                      segmentation, without AMAP;
 #   CAT_SurfEstimate   per hemisphere, both at once: PBT thickness with the
 #                      sulcal barrier, central, pial and white surfaces, the
 #                      folding-corrected thickness, area, spherical
@@ -50,7 +52,8 @@ save_pial_white=1       # pial and white surfaces
 save_mwp=1              # modulated warped GM/WM
 save_rp=0               # affine-registered GM/WM
 save_hemi=0             # keep the hemisphere maps after the surfaces
-use_amap=1              # AMAP after LAS
+networks=0              # neural networks instead of the unified segmentation
+use_amap=""             # AMAP after LAS; empty: 1, with the networks 0
 correct_folding=1       # folding correction of the thickness
 vessel=1                # blood-vessel correction before PBT
 pre_fwhm=2              # smoothing before marching cubes, mm
@@ -163,7 +166,8 @@ CAT-Surface binaries of this system:
   CAT_VolSegment     unified segmentation with geodesic shooting as T1Prep
                      --unified-seg runs it, local adaptive segmentation and
                      AMAP (not with --no-amap), modulated warped GM/WM and the
-                     hemisphere maps;
+                     hemisphere maps; with --networks T1Prep's neural networks
+                     in place of the unified segmentation;
   CAT_SurfEstimate   per hemisphere, both at once: PBT thickness, central,
                      pial and white surfaces, folding-corrected thickness,
                      area, spherical registration and surface atlases, as
@@ -178,7 +182,8 @@ Results go to mri/, surf/ and report/ in the output folder, named as T1Prep
 names them:
 
   mri/p0<name>.nii           label map (CSF 1, GM 2, WM 3, partial volumes)
-  mri/m<name>.nii            denoised and bias-corrected image
+  mri/m<name>.nii            denoised and bias-corrected image, with --networks
+                             the brain alone
   mri/mwp1<name>.nii         grey matter, warped and modulated (also mwp2)
   mri/rp1<name>.nii          grey matter, affine only (--rp; also rp2)
   mri/lh.seg.<name>.nii      hemisphere map, kept with --hemi (also rh)
@@ -208,9 +213,16 @@ Options:
                         together. [default: ${min_memory}]
   --threads <n>         Threads of each segmentation; 0: the cores divided by
                         the number of jobs. [default: ${threads}]
-  --no-amap             No local adaptive segmentation and no AMAP: the label
-                        map of the unified segmentation, as T1Prep
-                        --unified-seg has it without --amap.
+  --networks            Segment with the neural networks of T1Prep instead of
+                        the unified segmentation, without AMAP, as T1Prep does
+                        by default. Thickness and volumes differ from those of
+                        the unified segmentation: use one of them for all
+                        images of a study. The networks and ONNX Runtime, which
+                        runs them, are downloaded like the templates (109 MB,
+                        and 7 to 78 MB for the system).
+  --amap, --no-amap     Refine the label map by local adaptive segmentation and
+                        AMAP, or leave it as it is. [default: --amap, with
+                        --networks --no-amap]
   --no-seg              No segmentation: surfaces from the hemisphere maps of
                         an earlier run with --hemi. Whether AMAP refined them,
                         which sets the thickness correction, is read from
@@ -238,7 +250,8 @@ Options:
                         script's folder, else the PATH]
   --data-dir <dir>      Templates and atlases, laid out as CAT-Templates.
                         [default: data/ beside this script's folder, filled by
-                        CAT_DownloadTemplates when files are missing]
+                        CAT_DownloadTemplates when files are missing]. With
+                        --networks also networks_onnx/ and onnxruntime/.
   -h, --help            Print this help and exit.
   --version             Print the version and exit.
 
@@ -254,6 +267,10 @@ The data folder needs:
 Example:
 
   ${prog} --out-dir results --multi 4 sub-*.nii.gz
+
+With --networks a library of ONNX Runtime that the environment variable
+CAT_ONNXRUNTIME names, or that lies in the folder of the binaries, is used
+instead of the downloaded one.
 
 The exit status is 1 if an image failed, else 0. An image whose sphere could
 not be made keeps every other result and counts as a warning.
@@ -333,7 +350,8 @@ parse_args()
                 median_filter=$val ;;
             --bin-dir) bin_dir=$val ;;
             --data-dir) data_dir=$val ;;
-            --amap) use_amap=1 ;; # the default
+            --networks) networks=1 ;;
+            --amap) use_amap=1 ;;
             --no-amap) use_amap=0 ;;
             --no-seg|--no-segmentation) estimate_seg=0 ;;
             --no-surf) estimate_surf=0 ;;
@@ -437,6 +455,9 @@ find_binaries()
        ! CAT_VolSegment -help 2>/dev/null | grep -q -- "-grid"; then
         die "$(command -v CAT_VolSegment) is too old: it has no -grid"
     fi
+    if [ $networks -eq 1 ] && ! CAT_VolSegment -help 2>/dev/null | grep -q -- "-models"; then
+        die "$(command -v CAT_VolSegment) is too old: it has no -models for --networks"
+    fi
     if [ $estimate_surf -eq 1 ] &&
        ! CAT_SurfEstimate -help 2>/dev/null | grep -q -- "-report"; then
         die "$(command -v CAT_SurfEstimate) is too old: it has no -report"
@@ -478,12 +499,15 @@ find_nifti()
     return 1
 }
 
-# Sets the templates and atlases this run needs and what of them is missing
+# Sets the templates, atlases and networks this run needs and what is missing of
+# the templates and atlases, of the networks, and ONNX Runtime
 look_for_data()
 {
     local tpl_dir h f atl
 
     missing=""
+    missing_networks=""
+    missing_runtime=""
     tpl_dir="${data_dir}/templates_MNI152NLin2009cAsym"
     surf_tpl_dir="${data_dir}/templates_surfaces_32k"
     atlas_dir="${data_dir}/atlases_surfaces_32k"
@@ -522,6 +546,51 @@ look_for_data()
             done
         done
     fi
+
+    if [ $networks -eq 1 ]; then
+        # all of them: CAT_VolSegment reads each only when its turn has come
+        for f in brain_extraction_bbox brain_extraction segmentation segmentation_patch_{0..17}; do
+            [ -f "${data_dir}/networks_onnx/${f}_model.onnx" ] ||
+                missing_networks="${missing_networks}
+  ${data_dir}/networks_onnx/${f}_model.onnx"
+        done
+        find_runtime
+    fi
+}
+
+# Sets the library of ONNX Runtime in the data folder; empty: CAT_VolSegment
+# finds one by itself, in CAT_ONNXRUNTIME or beside it
+find_runtime()
+{
+    local dir name=libonnxruntime.so
+    runtime=""
+    [ -z "$CAT_ONNXRUNTIME" ] || return
+    dir="${bin_dir:-$(dirname "$(command -v CAT_VolSegment)")}"
+    case "$system" in
+        MacOS*) name=libonnxruntime.dylib ;;
+        Windows) name=onnxruntime.dll ;;
+    esac
+    [ ! -f "${dir}/${name}" ] || return
+    # one library for both processors of the Macs
+    runtime="${data_dir}/onnxruntime/${system%Intel}/${name}"
+    [ -f "$runtime" ] || missing_runtime="
+  ${runtime}"
+}
+
+# ONNX Runtime needs a newer system than the binaries do. CAT_VolSegment opens it
+# before it looks for the image: if it misses the image, it has ONNX Runtime,
+# and anything else it says every image would get to hear
+check_runtime()
+{
+    local dir error
+    dir=$(mktemp -d) || die "could not make a temporary folder"
+    error=$(CAT_VolSegment "${net_options[@]}" -label "${dir}/p0.nii" \
+        "${dir}/no-such-image.nii" "$template0" 2>&1)
+    rm -rf "$dir"
+    case "$error" in
+        *no-such-image*) ;;
+        *) die "--networks cannot run here: ${error}" ;;
+    esac
 }
 
 # The sets of CAT_DownloadTemplates that look_for_data looks into; its default
@@ -530,16 +599,27 @@ data_sets=(shooting_templates atlases_volumes templates_surfaces_32k atlases_sur
 
 find_data()
 {
-    local missing="" loader="${script_dir}/CAT_DownloadTemplates"
+    local missing="" missing_networks="" missing_runtime="" sets
+    local loader="${script_dir}/CAT_DownloadTemplates"
 
     if [ -z "$data_dir" ]; then
         data_dir="${root_dir}/data"
         look_for_data
-        # A folder that CAT_DownloadTemplates filled has its manifest: it is
-        # held against the release this version is made for
+        # What CAT_DownloadTemplates filled has its manifest: it is held
+        # against the release this version is made for
+        sets=()
         if [ -n "$missing" ] || [ -f "${data_dir}/templates.tsv" ]; then
-            "$loader" --data-dir "$data_dir" "${data_sets[@]}" >&2 ||
-                die "templates and atlases could not be downloaded; get them with" \
+            sets+=("${data_sets[@]}")
+        fi
+        if [ $networks -eq 1 ]; then
+            if [ -n "$missing_networks" ] || [ -f "${data_dir}/networks.tsv" ]; then
+                sets+=(networks_onnx)
+            fi
+            [ -z "$runtime" ] || sets+=(onnxruntime)
+        fi
+        if [ ${#sets[@]} -gt 0 ]; then
+            "$loader" --data-dir "$data_dir" "${sets[@]}" >&2 ||
+                die "the data could not be downloaded; get them with" \
                     "CAT_DownloadTemplates --data-dir <dir> and give that folder with --data-dir"
         fi
     fi
@@ -548,6 +628,15 @@ find_data()
     data_dir="$(cd "$data_dir" && pwd)"
     look_for_data
     [ -z "$missing" ] || die "missing in the data folder:${missing}"
+    [ -z "${missing_networks}${missing_runtime}" ] ||
+        die "missing for --networks:${missing_networks}${missing_runtime}
+CAT_DownloadTemplates --data-dir ${data_dir} networks_onnx onnxruntime gets them"
+
+    if [ $networks -eq 1 ]; then
+        net_options=(-models "${data_dir}/networks_onnx")
+        [ -z "$runtime" ] || net_options+=(-onnxruntime "$runtime")
+        check_runtime
+    fi
 }
 
 # ----------------------------------------------------------------------
@@ -719,6 +808,13 @@ maps_from_amap()
     fi
 }
 
+segmentation_name()
+{
+    local name="unified segmentation"
+    [ $networks -eq 0 ] || name="neural networks"
+    if [ $use_amap -eq 1 ]; then echo "${name} and AMAP"; else echo "${name}, no AMAP"; fi
+}
+
 # One hemisphere; runs as a background job of process_image.
 # Exit status: 0, 1 failed, 2 surfaces but no sphere.
 surface_hemi()
@@ -793,6 +889,7 @@ process_image()
         echo "System: $(uname -a)"
         echo "Binaries: ${bin_dir:-$(dirname "$(command -v CAT_SurfEstimate 2>/dev/null || command -v CAT_VolSegment)")}"
         echo "Data: ${data_dir}"
+        [ $estimate_seg -eq 0 ] || echo "Segmentation: $(segmentation_name)"
         echo "Input: ${input}"
     } > "$log"
     rm -f "${log}.lh" "${log}.rh" # of a run that was stopped
@@ -816,6 +913,7 @@ process_image()
             cmd+=(-rp1 "${mri}/rp1${name}.${nii_ext}"
                   -rp2 "${mri}/rp2${name}.${nii_ext}")
         fi
+        [ $networks -eq 1 ] && cmd+=("${net_options[@]}")
         [ $use_amap -eq 1 ] && cmd+=(-amap)
         cmd+=("$input" "$template0")
 
@@ -924,7 +1022,7 @@ image_progress()
 
     cat "$log" "${log}.lh" "${log}.rh" 2>/dev/null |
     awk -v seg=$estimate_seg -v surf=$estimate_surf -v pw=$save_pial_white \
-        -v reg=$estimate_spherereg '
+        -v reg=$estimate_spherereg -v net=$networks -v amap=$use_amap '
         function stage(re, sec, what) {
             n++; pat[n] = re; at[n] = sec; lab[n] = what
         }
@@ -934,7 +1032,15 @@ image_progress()
         }
         BEGIN {
             label = "Registration and denoising"
-            if (seg) {
+            if (seg && net) {
+                stage("^SANLM filter", 6, "Skull-stripping and registration")
+                stage("^Networks: brain", 7, "Networks")
+                stage("^Networks: CSF", 24, "Deformation")
+                if (amap) stage("^LAS: peaks", 38, "Local normalisation and AMAP")
+                stage("^Partition: steps", 38 + 10 * amap, "Hemisphere maps")
+                stage("^Final segmentation", 40 + 10 * amap, "Hemisphere maps")
+                total = 40 + 10 * amap
+            } else if (seg) {
                 stage("^Working grid", 8, "Segmentation")
                 stage("^Template level 1 ", 10, "Segmentation, level 1 of 5")
                 stage("^Template level 2 ", 14, "Segmentation, level 2 of 5")
@@ -948,6 +1054,7 @@ image_progress()
                 stage("^Final segmentation", 90, "Hemisphere maps")
                 total = 90
             } else label = "Cortical thickness"
+            segmented = total
             if (surf) {
                 step("projection-based thickness", 14, 1)
                 step("marching cubes", 12, 1)
@@ -967,7 +1074,7 @@ image_progress()
             next
         }
         /^\$ CAT_SurfEstimate/ {
-            if (!started++) { base = seg ? 90 : 0; label = "Cortical thickness" }
+            if (!started++) { base = segmented; label = "Cortical thickness" }
             next
         }
         {
@@ -1128,6 +1235,9 @@ main()
     [ $estimate_seg -eq 1 ] || [ $estimate_surf -eq 1 ] ||
         usage_error "--no-seg and --no-surf leave nothing to do"
     [ ${#inputs[@]} -gt 0 ] || usage_error "no image given"
+    [ $networks -eq 0 ] || [ $estimate_seg -eq 1 ] ||
+        usage_error "--networks is for the segmentation, which --no-seg leaves out"
+    [ -n "$use_amap" ] || use_amap=$((1 - networks))
 
     find_binaries
     find_data
@@ -1137,6 +1247,7 @@ main()
     echo "${BOLD}${prog} (CAT-Surface ${version})${NC}"
     echo "Binaries: ${bin_dir:-PATH} (${system})"
     echo "Data:     ${data_dir}"
+    [ $estimate_seg -eq 0 ] || echo "Segment:  $(segmentation_name)"
     if [ $jobs -gt 1 ]; then
         echo "Images:   ${#inputs[@]}, ${jobs} at once, ${seg_threads} threads each (${cores} cores)"
     else
