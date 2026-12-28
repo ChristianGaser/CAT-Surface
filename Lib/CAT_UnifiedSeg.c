@@ -2861,6 +2861,9 @@ model_update(void *ctx, const CAT_VolShootLevel *lv, float *f, double *logw)
     c.f = f;
     if (lv->start)
     {
+        /* one line per level, the only sign of life for most of the run */
+        if (S->o.verbose)
+            printf("Template level %d of %d\n", lv->level + 1, NLEV);
         tpl_load(&S->tpl, lv->level, S->nthreads);
         if (n > S->nreg)
         {

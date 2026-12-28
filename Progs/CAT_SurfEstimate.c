@@ -321,6 +321,10 @@ int main(int argc, char *argv[])
     prog = argv[0];
     CAT_SurfEstimateOptionsInit(&opts);
     cat_parse_args(&argc, argv, &usage, 1, 1);
+    /* line by line into a log file too: CAT_Preprocess reads the stages from
+       it while the tool runs */
+    if (opts.verbose)
+        setvbuf(stdout, NULL, _IOLBF, BUFSIZ);
 
     if (!central_file && !pial_file && !white_file && !thickness_file &&
         !pbt_file && !area_file && !sphere_file && !sphere_reg_file &&

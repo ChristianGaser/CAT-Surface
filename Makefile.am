@@ -70,6 +70,7 @@ EXTRA_DIST = \
     Doxyfile \
     scripts/generate_doxygen_docs.sh \
     scripts/CAT_Preprocess \
+    scripts/progress_bar_multi.sh \
     scripts/CAT_DownloadTemplates \
     3rdparty/gifticlib/LICENSE.gifti \
     3rdparty/gifticlib/README.gifti \

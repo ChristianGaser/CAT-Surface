@@ -300,8 +300,10 @@ scripts/CAT_Preprocess --out-dir results --multi -1 sub-*.nii.gz
 `--multi -1` (the default) runs as many images at once as half the cores and
 the memory allow (`--min-memory`, 6 GB per image by default: the segmentation
 needs about 6 GB, because its working grid has 0.5 mm voxels whatever the image,
-and the two hemispheres together about 3 GB). Ctrl-C stops every running tool. `--help`
-lists the options.
+and the two hemispheres together about 3 GB). On a terminal T1Prep's progress bar
+shows the stage that runs, or how many of the images are done, and an estimate of
+the remaining time; into a file or a pipe the stages are written line by line.
+Ctrl-C stops every running tool. `--help` lists the options.
 
 ### Templates and atlases: `scripts/CAT_DownloadTemplates`
 

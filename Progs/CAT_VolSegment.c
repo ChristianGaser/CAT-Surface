@@ -173,6 +173,10 @@ int main(int argc, char *argv[])
 
     CAT_SegmentOptionsInit(&opts);
     cat_parse_args(&argc, argv, &usage, 2, 2);
+    /* line by line into a log file too: CAT_Preprocess reads the stages from
+       it while the tool runs */
+    if (opts.verbose)
+        setvbuf(stdout, NULL, _IOLBF, BUFSIZ);
     if (!label_file && !prob_file && !corrected_file && !las_file && !lh_file && !rh_file &&
         !y_file && !iy_file && !mwp1_file && !mwp2_file && !rp1_file && !rp2_file &&
         !report_file && !params_file)
