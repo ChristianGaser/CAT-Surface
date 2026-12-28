@@ -3706,7 +3706,7 @@ static void correct_bias_label(float *src, float *biasfield, unsigned char *labe
     /* get bias field by ratio between actual values and respective mean of label class */
     for (i = 0; i < nvox; i++)
         if (mask[i] > 0)
-            biasfield[i] += (src[i] / (float)mean_label[label[i] - 1]);
+            biasfield[i] = src[i] / (float)mean_label[label[i] - 1];
         else
             biasfield[i] = 0.0;
 
