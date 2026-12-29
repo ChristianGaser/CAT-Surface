@@ -550,6 +550,7 @@ void CAT_LasOptionsInit(CAT_LasOptions *opt)
     opt->subcortical = 0;
     opt->sub_max = 0.75;
     opt->grad_hom = 0.05;
+    opt->hold_peaks = 0;
     opt->verbose = 0;
 }
 
@@ -606,7 +607,7 @@ las_window(double l, double pure, float *w)
  * kernel holds too few samples; (5) the level of grey matter the same way as
  * a ratio to it, and that of CSF as the global ratio unless fwhm_csf > 0;
  * (6) the piecewise linear mapping onto background 0, CSF 1/3, GM 2/3, WM 1.
- * The local levels are not scaled to the global ones.
+ * The local levels are only scaled to given global ones with hold_peaks.
  *
  * \param src       (in)  image, x fastest; NaN, Inf and values that are not
  *                        > 0 are no data: no samples, and mapped to 0
@@ -654,7 +655,7 @@ int CAT_Las(const float *src, const float *label, const unsigned char *atlas, co
     las_pass pass;
     size_t n, i;
     long cnt[3] = {0, 0, 0}, nb = 0, nover = 0, c;
-    double T[3], bg = 0.0, voxvol, divlim = 0.0, subcap, sumw[3][2];
+    double T[3], hold[3] = {1.0, 1.0, 1.0}, bg = 0.0, voxvol, divlim = 0.0, subcap, sumw[3][2];
     double gcap, glow, ccap, lsum[3] = {0, 0, 0}, lsq[3] = {0, 0, 0};
     float *ym, *grel, *div, *wgt, *buf, *Fw, *Fg, *Fc = NULL;
     unsigned char *tis;
@@ -868,7 +869,11 @@ int CAT_Las(const float *src, const float *label, const unsigned char *atlas, co
     }
     for (t = 0; t < 3; t++)
         if (opt.peaks[t] > 0.0 && isfinite(opt.peaks[t]))
+        {
+            if (opt.hold_peaks && T[t] > 0.0)
+                hold[t] = opt.peaks[t] / T[t];
             T[t] = opt.peaks[t];
+        }
     if (!(T[0] > 0.0 && T[0] < T[1] && T[1] < T[2]))
     {
         free(tis);
@@ -934,8 +939,9 @@ int CAT_Las(const float *src, const float *label, const unsigned char *atlas, co
                         G = glow;
                     if (C > ccap * G)
                         C = ccap * G;
-                    G *= W;
-                    C *= W;
+                    G *= W * hold[1];
+                    C *= W * hold[0];
+                    W *= hold[2];
                     if (opt.strength < 1.0)
                     {
                         W = T[2] * pow(W / T[2], opt.strength);
