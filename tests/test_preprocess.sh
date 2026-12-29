@@ -136,7 +136,7 @@ run --no-amap && ! has "-amap" && ! has "-models" || fail "--no-amap"
 
 # a library of the user, or beside the binaries, comes first
 : > "$tmp/mine"
-CAT_ONNXRUNTIME=$tmp/mine run --networks && ! has "-onnxruntime" || fail "CAT_ONNXRUNTIME ignored"
+(CAT_ONNXRUNTIME=$tmp/mine; export CAT_ONNXRUNTIME; run --networks) && ! has "-onnxruntime" || fail "CAT_ONNXRUNTIME ignored"
 touch "$tmp/bin/libonnxruntime.so" "$tmp/bin/libonnxruntime.dylib" "$tmp/bin/onnxruntime.dll"
 run --networks && ! has "-onnxruntime" || fail "library beside the binaries ignored"
 rm "$tmp/bin/libonnxruntime.so" "$tmp/bin/libonnxruntime.dylib" "$tmp/bin/onnxruntime.dll"
