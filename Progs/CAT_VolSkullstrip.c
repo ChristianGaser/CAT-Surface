@@ -69,9 +69,10 @@ T1Prep denoises the image first, with the filter of CAT_VolSanlm:\n\
         nsub.nii brain.nii\n\
 \n\
 The networks are run by ONNX Runtime (https://onnxruntime.ai), which is not\n\
-part of CAT.  The script CAT_DownloadTemplates gets the files of -models:\n\
+part of CAT.  The script CAT_DownloadTemplates gets both; it prints the file\n\
+for -onnxruntime:\n\
 \n\
-    CAT_DownloadTemplates --data-dir data networks_onnx\n";
+    CAT_DownloadTemplates --data-dir data networks_onnx onnxruntime\n";
 
 static const CAT_Usage usage = {synopsis, description, argTable};
 

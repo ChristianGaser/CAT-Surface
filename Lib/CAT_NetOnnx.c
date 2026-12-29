@@ -127,9 +127,10 @@ open_api(const char *library)
     if (!get)
     {
         fprintf(stderr,
-                "Error: ONNX Runtime was not found.  Put its shared library (%s, from\n"
-                "https://github.com/microsoft/onnxruntime/releases) into the folder of this\n"
-                "program, or name it in the environment variable CAT_ONNXRUNTIME.\n",
+                "Error: ONNX Runtime was not found.  Get it with the script CAT_DownloadTemplates\n"
+                "or from https://github.com/microsoft/onnxruntime/releases, and put its shared\n"
+                "library (%s) into the folder of this program, or name it in the\n"
+                "environment variable CAT_ONNXRUNTIME.\n",
                 names[sizeof(names) / sizeof(names[0]) - 1]);
         return NULL;
     }

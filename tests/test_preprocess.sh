@@ -1,0 +1,169 @@
+#!/bin/sh
+#
+# scripts/CAT_Preprocess with stand-ins for the binaries, which note how they
+# are called: the options of the segmentation with and without --networks, what
+# AMAP means for the thickness, and what is refused before the first image.  Only
+# a library that cannot be loaded is tried with the real CAT_VolSegment as well.
+#
+# SCRIPTS_DIR is the folder of the script, PROGS_DIR that of the tools (set by
+# tests/Makefile.am).
+
+SCRIPTS_DIR=${SCRIPTS_DIR:-../scripts}
+PROGS_DIR=${PROGS_DIR:-../Progs}
+command -v bash >/dev/null 2>&1 || exit 77
+
+tmp=$(mktemp -d) || exit 99
+trap 'rm -rf "$tmp"' EXIT
+n_fail=0
+unset CAT_ONNXRUNTIME
+
+fail()
+{
+    echo "FAIL: $*"
+    cat "$tmp/log"
+    n_fail=$((n_fail + 1))
+}
+
+# the binaries: a run without the image is the test of ONNX Runtime
+mkdir -p "$tmp/bin" "$tmp/scripts"
+cat > "$tmp/bin/CAT_VolSegment" <<'END'
+#!/bin/sh
+case $1 in
+    -help) cat "$0.help"; exit 0 ;;
+    -version) echo "CAT_VolSegment (CAT-Surface) 1.0"; exit 0 ;;
+esac
+amap=0
+report=
+args=$*
+case " $* " in
+    *" -label "*) ;;
+    *) echo "CAT_VolSegment: at least one output is required" >&2; exit 1 ;;
+esac
+while [ $# -gt 0 ]; do
+    case $1 in
+        -amap) amap=1 ;;
+        -report) report=$2 ;;
+        -lh|-rh) echo map > "$2" ;;
+        -onnxruntime) grep -q broken "$2" && { echo "Error: $2 could not be loaded: GLIBC" >&2; exit 1; } ;;
+        */no-such-image.nii) echo "Error: cannot read $1" >&2; exit 1 ;;
+    esac
+    shift
+done
+echo "$args" >> "$CALLS"
+echo "{\"amap\": {\"done\": $amap}}" > "$report"
+END
+printf -- '-grid\n-models\n' > "$tmp/bin/CAT_VolSegment.help"
+cat > "$tmp/bin/CAT_SurfEstimate" <<'END'
+#!/bin/sh
+[ "$1" = -help ] && { echo "-report"; exit 0; }
+echo "surface $*" >> "$CALLS"
+END
+# what the download would bring, as empty files
+cat > "$tmp/fill" <<'END'
+dir=$1
+shift
+for set in "$@"; do
+    case $set in
+        shooting_templates)
+            t=$dir/templates_MNI152NLin2009cAsym
+            mkdir -p "$t" && : > "$t/Template_0_GS.nii.gz" && : > "$t/IBSR.nii.gz" &&
+                : > "$t/Neuromorphometrics.nii.gz" ;;
+        networks_onnx)
+            mkdir -p "$dir/$set" || exit 1
+            for n in brain_extraction_bbox brain_extraction segmentation; do
+                : > "$dir/$set/${n}_model.onnx"
+            done
+            i=0
+            while [ $i -lt 18 ]; do
+                : > "$dir/$set/segmentation_patch_${i}_model.onnx"
+                i=$((i + 1))
+            done ;;
+        onnxruntime)
+            for s in Linux LinuxARM64 MacOS Windows; do
+                mkdir -p "$dir/$set/$s" && : > "$dir/$set/$s/libonnxruntime.so" &&
+                    : > "$dir/$set/$s/libonnxruntime.dylib" && : > "$dir/$set/$s/onnxruntime.dll"
+            done ;;
+    esac
+done
+END
+cp "$SCRIPTS_DIR"/CAT_Preprocess "$SCRIPTS_DIR"/progress_bar_multi.sh "$tmp/scripts/" || exit 99
+# notes the sets it is asked for
+cat > "$tmp/scripts/CAT_DownloadTemplates" <<'END'
+#!/bin/sh
+dir=$2
+shift 2
+echo "$*" > "$SETS"
+sh "$FILL" "$dir" "$@"
+END
+chmod +x "$tmp"/bin/* "$tmp/scripts/CAT_DownloadTemplates"
+: > "$tmp/sub.nii"
+CALLS=$tmp/calls
+SETS=$tmp/sets
+FILL=$tmp/fill
+export CALLS SETS FILL
+
+# segmentation and surfaces without the sphere, whose templates are not needed
+run()
+{
+    rm -f "$CALLS" "$SETS"
+    bash "$tmp/scripts/CAT_Preprocess" --bin-dir "$tmp/bin" --out-dir "$tmp/out" --no-sphere-reg \
+        "$@" "$tmp/sub.nii" > "$tmp/log" 2>&1
+}
+
+has()
+{
+    grep -q -- "$1" "$CALLS" 2>/dev/null
+}
+
+templates="shooting_templates atlases_volumes templates_surfaces_32k atlases_surfaces_32k"
+
+run || fail "default: exit status $?"
+[ "$(cat "$SETS")" = "$templates" ] || fail "default: other sets downloaded"
+has "-amap" && ! has "-models" || fail "default is not the unified segmentation with AMAP"
+has "surface .*-amap" || fail "surfaces do not know of AMAP"
+
+run --networks || fail "--networks: exit status $?"
+[ "$(cat "$SETS")" = "networks_onnx onnxruntime" ] || fail "--networks: other sets downloaded"
+has "-models $tmp/data/networks_onnx -onnxruntime $tmp/data/onnxruntime/" ||
+    fail "networks or library not given"
+has "-amap" && fail "AMAP is on with the networks"
+has "^surface" || fail "no surfaces with the networks"
+
+run --networks --amap || fail "--networks --amap: exit status $?"
+has "-models .*-amap" && has "surface .*-amap" || fail "--networks --amap without AMAP"
+run --amap --networks && has "-models .*-amap" || fail "the order of the options matters"
+run --no-amap && ! has "-amap" && ! has "-models" || fail "--no-amap"
+
+# a library of the user, or beside the binaries, comes first
+: > "$tmp/mine"
+CAT_ONNXRUNTIME=$tmp/mine run --networks && ! has "-onnxruntime" || fail "CAT_ONNXRUNTIME ignored"
+touch "$tmp/bin/libonnxruntime.so" "$tmp/bin/libonnxruntime.dylib" "$tmp/bin/onnxruntime.dll"
+run --networks && ! has "-onnxruntime" || fail "library beside the binaries ignored"
+rm "$tmp/bin/libonnxruntime.so" "$tmp/bin/libonnxruntime.dylib" "$tmp/bin/onnxruntime.dll"
+
+# refused before the first image, and nothing is written to a folder that was given
+run --networks --no-seg && fail "--networks without segmentation accepted"
+sh "$FILL" "$tmp/given" shooting_templates
+run --data-dir "$tmp/given" || fail "--data-dir without networks: exit status $?"
+run --networks --data-dir "$tmp/given" && fail "missing networks accepted"
+grep -q "segmentation_patch_17_model.onnx" "$tmp/log" || fail "a missing network is not named"
+grep -q "CAT_DownloadTemplates --data-dir $tmp/given networks_onnx onnxruntime" "$tmp/log" ||
+    fail "no word on how to get them"
+[ ! -e "$SETS" ] && [ ! -e "$tmp/given/networks_onnx" ] || fail "download into a given folder"
+sh "$FILL" "$tmp/given" networks_onnx onnxruntime
+for lib in "$tmp"/given/onnxruntime/*/*; do echo broken > "$lib"; done
+run --networks --data-dir "$tmp/given" && fail "a library that cannot be loaded accepted"
+grep -q "cannot run here.*GLIBC" "$tmp/log" || fail "no word on why the library fails"
+[ ! -e "$CALLS" ] || fail "an image was started without a library"
+if [ -x "$PROGS_DIR/CAT_VolSegment" ]; then
+    run --networks --data-dir "$tmp/given" --bin-dir "$PROGS_DIR" &&
+        fail "CAT_VolSegment ran without a library"
+    grep -q "cannot run here.*could not be loaded" "$tmp/log" ||
+        fail "the real CAT_VolSegment was not asked for the library"
+fi
+echo "-grid" > "$tmp/bin/CAT_VolSegment.help"
+run --networks && fail "a binary without networks accepted"
+run || fail "a binary without networks refused for the unified segmentation"
+
+[ $n_fail -eq 0 ] && echo "CAT_Preprocess: all checks passed"
+[ $n_fail -eq 0 ]

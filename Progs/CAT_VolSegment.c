@@ -158,9 +158,10 @@ With -models the networks of T1Prep (deepmriprep) take the place of stage 1:\n\
         sub.nii Template_0_GS_6class.nii\n\
 \n\
 They are run by ONNX Runtime (https://onnxruntime.ai), which is not part of\n\
-CAT; the script CAT_DownloadTemplates gets the networks:\n\
+CAT; the script CAT_DownloadTemplates gets both and prints the file for\n\
+-onnxruntime:\n\
 \n\
-    CAT_DownloadTemplates --data-dir data networks_onnx\n\
+    CAT_DownloadTemplates --data-dir data networks_onnx onnxruntime\n\
 \n\
 -corrected is the brain alone then.\n\
 \n\

@@ -8,12 +8,15 @@
 #   https://github.com/ChristianGaser/CAT-Templates.  CAT_Preprocess looks for
 #   them there and calls this script itself when files are missing;
 # - the neural networks of CAT_VolSkullstrip and CAT_VolSegment -models from a
-#   release of https://github.com/ChristianGaser/T1Prep.
+#   release of https://github.com/ChristianGaser/T1Prep;
+# - ONNX Runtime, the library that runs them, for this system from Microsoft's
+#   release at https://github.com/microsoft/onnxruntime.
 #
-# Each release is pinned below by the checksum of its manifest (templates.tsv,
-# networks.tsv), which holds the checksums of all archives and files.  Sets
-# whose files are already there are not downloaded again.  Runs in bash 3.2
-# (macOS), on Linux, and in Git Bash, MSYS2 or Cygwin on Windows.
+# The first two releases are pinned below by the checksum of their manifests
+# (templates.tsv, networks.tsv), which hold the checksums of all archives and
+# files, the library by its own.  Sets whose files are already there are not
+# downloaded again.  Runs in bash 3.2 (macOS), on Linux, and in Git Bash, MSYS2
+# or Cygwin on Windows.
 #
 # ______________________________________________________________________
 #
@@ -38,12 +41,24 @@ networks_release=onnx-2026.12
 networks_sha256=7ed071da61b3d09b13e8e1ae358347ebd3c505c4afaa0232548fee469ad14eb1
 networks_url="${CAT_NETWORKS_URL:-https://github.com/ChristianGaser/T1Prep/releases/download/${networks_release}}"
 
-# The one set of that release; every other set is one of CAT-Templates
-networks_set=networks_onnx
+# ONNX Runtime.  Per system: the archive, its size and SHA-256, the library in
+# it and the SHA-256 of that.  1.23 is the last version for Macs with an Intel
+# processor; its file for macOS holds both processors.
+runtime_release=1.23.2
+runtime_url="${CAT_ONNXRUNTIME_URL:-https://github.com/microsoft/onnxruntime/releases/download/v${runtime_release}}"
+runtime_table="\
+Linux onnxruntime-linux-x64-1.23.2.tgz 8309231 1fa4dcaef22f6f7d5cd81b28c2800414350c10116f5fdd46a2160082551c5f9b onnxruntime-linux-x64-1.23.2/lib/libonnxruntime.so.1.23.2 13ab8084954fa4a47c777880180b90810d6020f021441395712b48a75b74c68b
+LinuxARM64 onnxruntime-linux-aarch64-1.23.2.tgz 7254068 7c63c73560ed76b1fac6cff8204ffe34fe180e70d6582b5332ec094810241e5c onnxruntime-linux-aarch64-1.23.2/lib/libonnxruntime.so.1.23.2 648ffa64fbe027ae27139109410900cf776a030dec2dbbac51053318cc44c286
+MacOS onnxruntime-osx-universal2-1.23.2.tgz 42818339 49ae8e3a66ccb18d98ad3fe7f5906b6d7887df8a5edd40f49eb2b14e20885809 ./onnxruntime-osx-universal2-1.23.2/lib/libonnxruntime.1.23.2.dylib 6fee21a0dbcaa98fe082cb4f7ed07ec5def439df36198f47b61dc205e7d2a1fa
+Windows onnxruntime-win-x64-1.23.2.zip 78127794 0b38df9af21834e41e73d602d90db5cb06dbd1ca618948b8f1d66d607ac9f3cd onnxruntime-win-x64-1.23.2/lib/onnxruntime.dll dec964ab1ee36cc9b0ae247d13b376627992fc57dec0454354017ab8fd84f1ea"
 
-# What CAT_Preprocess reads (it asks for these sets itself) and the networks;
-# the other sets are for T1Prep and its viewers
-default_sets="shooting_templates atlases_volumes templates_surfaces_32k atlases_surfaces_32k $networks_set"
+# The sets that are not of CAT-Templates
+networks_set=networks_onnx
+runtime_set=onnxruntime
+
+# What CAT_Preprocess reads (it asks for these sets itself), the networks and
+# what runs them; the other sets are for T1Prep and its viewers
+default_sets="shooting_templates atlases_volumes templates_surfaces_32k atlases_surfaces_32k $networks_set $runtime_set"
 
 data_dir=""             # target; empty: data/ beside scripts/
 sets=""                 # sets to download; empty: default_sets
@@ -70,9 +85,10 @@ help()
     cat <<END
 Usage: ${prog} [options] [<set> ...]
 
-Downloads the templates and atlases of CAT-Templates (release ${templates_release})
-and T1Prep's neural networks (release ${networks_release}). Files that are already
-there and unchanged are not downloaded again.
+Downloads the templates and atlases of CAT-Templates (release ${templates_release}),
+T1Prep's neural networks (release ${networks_release}) and ONNX Runtime
+${runtime_release}, which runs them. Files that are already there and unchanged are not
+downloaded again.
 
 Without a set it gets those CAT-Surface uses:
 
@@ -82,13 +98,15 @@ Without a set it gets those CAT-Surface uses:
   atlases_surfaces_32k     surface atlases
   networks_onnx            networks of CAT_VolSkullstrip and CAT_VolSegment:
                            -models <data-dir>/networks_onnx
+  onnxruntime              the library that runs them, for this system: the
+                           path printed at the end is for -onnxruntime or the
+                           environment variable CAT_ONNXRUNTIME
 
-CAT_Preprocess gets the first four by itself when files are missing; it does not
-use the networks. These also need ONNX Runtime, which is not downloaded here:
-https://github.com/microsoft/onnxruntime/releases
+CAT_Preprocess gets the first four by itself when files are missing, and with
+--networks the other two. ONNX Runtime needs macOS 13.4 or, on Linux, glibc 2.27.
 
 Options:
-  --all              Every set of both releases.
+  --all              Every set.
   --list             List the sets with their sizes and exit.
   --data-dir <dir>   Folder to download to. [default: data/ beside this
                      script's folder]
@@ -96,9 +114,9 @@ Options:
   --version          Print the releases and exit.
 
 The templates and atlases have different licenses, some for non-commercial use
-only: see LICENSES.md in the folder. The networks are under the MIT License.
-CAT_TEMPLATE_URL and CAT_NETWORKS_URL replace the addresses of the two releases,
-e.g. by a mirror or a file:// folder.
+only: see LICENSES.md in the folder. The networks and ONNX Runtime are under the
+MIT License. CAT_TEMPLATE_URL, CAT_NETWORKS_URL and CAT_ONNXRUNTIME_URL replace
+the addresses of the three releases, e.g. by a mirror or a file:// folder.
 END
 }
 
@@ -177,7 +195,7 @@ is_complete() # set, folder
 
 get_set() # set
 {
-    local archive="${tmp}/$1.tar.gz" mb path
+    local archive="${tmp}/$1.tar.gz" mb
     mb=$((($(archive_field "$1" 3) + 500000) / 1000000))
     if [ "$mb" -eq 0 ]; then mb="<1"; fi
     echo "Downloading $1 (${mb} MB) ..."
@@ -191,13 +209,94 @@ get_set() # set
         die "could not unpack $1.tar.gz"
     is_complete "$1" "${tmp}/unpacked" || die "$1.tar.gz does not hold the files of its set"
 
-    # file by file, each in one step: another run may read the folder
+    move_unpacked
+    rm -f "$archive"
+}
+
+# file by file, each in one step: another run may read the folder
+move_unpacked()
+{
+    local path
     (cd "${tmp}/unpacked" && find . -type f) > "${tmp}/unpacked.txt"
     while IFS= read -r path; do
         mkdir -p "${data_dir}/$(dirname "$path")" &&
             mv -f "${tmp}/unpacked/${path}" "${data_dir}/${path}" ||
             die "could not write ${data_dir}/${path#./}"
     done < "${tmp}/unpacked.txt"
+}
+
+# ----------------------------------------------------------------------
+# ONNX Runtime
+# ----------------------------------------------------------------------
+
+runtime_system=""       # as CAT_Preprocess names it; one library for all Macs
+runtime_archive=""
+runtime_bytes=""
+runtime_sha256=""
+runtime_member=""       # the library in the archive
+library_sha256=""
+library=""              # the library in the data folder
+
+# what there is for this system; 1: nothing
+use_runtime()
+{
+    case "$(uname -s) $(uname -m)" in
+        Linux*\ x86_64|Linux*\ amd64) runtime_system=Linux library=libonnxruntime.so ;;
+        Linux*\ aarch64|Linux*\ arm64) runtime_system=LinuxARM64 library=libonnxruntime.so ;;
+        Darwin*) runtime_system=MacOS library=libonnxruntime.dylib ;;
+        CYGWIN*|MINGW*|MSYS*) runtime_system=Windows library=onnxruntime.dll ;;
+        *) return 1 ;;
+    esac
+    library="${runtime_set}/${runtime_system}/${library}"
+    # shellcheck disable=SC2046 # the fields have no spaces
+    set -- $(printf '%s\n' "$runtime_table" | awk -v s="$runtime_system" '$1 == s')
+    runtime_archive=$2 runtime_bytes=$3 runtime_sha256=$4 runtime_member=$5 library_sha256=$6
+}
+
+is_library() # file
+{
+    [ -f "$1" ] && [ "$(sha256_of "$1")" = "$library_sha256" ]
+}
+
+# archive, folder, files: the archives hold far more than the library, that for
+# Windows 380 MB of debugging symbols
+unpack_some()
+{
+    local archive="$1" dir="$2"
+    shift 2
+    case "$archive" in
+        *.zip)
+            if command -v unzip >/dev/null 2>&1; then
+                unzip -q "$archive" "$@" -d "$dir"
+            else
+                bsdtar -xf "$archive" -C "$dir" "$@" # MSYS2 has it for its packages
+            fi ;;
+        *) tar -xzf "$archive" -C "$dir" "$@" ;;
+    esac
+}
+
+get_runtime()
+{
+    local archive top new="${tmp}/unpacked/${library%/*}"
+    if is_library "${data_dir}/${library}"; then return; fi
+
+    archive="${tmp}/${runtime_archive}"
+    top="${runtime_member%/lib/*}"
+    echo "Downloading ${runtime_set} ($(((runtime_bytes + 500000) / 1000000)) MB) ..."
+    url=$runtime_url
+    fetch "$runtime_archive" "$archive"
+    [ "$(sha256_of "$archive")" = "$runtime_sha256" ] ||
+        die "${runtime_archive} is damaged or not that of ONNX Runtime ${runtime_release}"
+    rm -rf "${tmp}/unpacked" "${tmp}/runtime"
+    mkdir -p "$new" "${tmp}/runtime" &&
+        unpack_some "$archive" "${tmp}/runtime" "$runtime_member" "${top}/LICENSE" \
+            "${top}/ThirdPartyNotices.txt" &&
+        mv "${tmp}/runtime/${runtime_member}" "${tmp}/unpacked/${library}" &&
+        mv "${tmp}/runtime/${top}/LICENSE" "${tmp}/runtime/${top}/ThirdPartyNotices.txt" "$new" ||
+        die "could not unpack ${runtime_archive}"
+    is_library "${tmp}/unpacked/${library}" ||
+        die "${runtime_archive} does not hold the library of ONNX Runtime ${runtime_release}"
+    move_unpacked
     rm -f "$archive"
 }
 
@@ -224,17 +323,21 @@ cleanup()
     [ -z "$tmp" ] || rm -rf "$tmp"
 }
 
+list_set() # set, bytes
+{
+    local mark=" "
+    case " $default_sets " in
+        *" $1 "*) mark="*" ;;
+    esac
+    awk -v name="$1" -v bytes="$2" -v mark="$mark" \
+        'BEGIN { printf "%s %-26s %5.1f MB\n", mark, name, bytes / 1e6 }'
+}
+
 list_sets()
 {
-    local name mark
+    local name
     for name in $(all_sets); do
-        case " $default_sets " in
-            *" $name "*) mark="*" ;;
-            *) mark=" " ;;
-        esac
-        archive_field "$name" 3 |
-            awk -v name="$name" -v mark="$mark" \
-                '{ printf "%s %-26s %5.1f MB\n", mark, name, $1 / 1e6 }'
+        list_set "$name" "$(archive_field "$name" 3)"
     done
 }
 
@@ -262,7 +365,7 @@ get_sets() # templates or networks, sets
 
 main()
 {
-    local all=0 list=0 networks=0 name templates=""
+    local all=0 list=0 networks=0 runtime=0 name templates=""
 
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -275,7 +378,8 @@ main()
             --data-dir=?*) data_dir="${1#*=}" ;;
             -h|--help) help; exit 0 ;;
             --version)
-                echo "${prog} (CAT-Templates ${templates_release}, networks ${networks_release})"
+                echo "${prog} (CAT-Templates ${templates_release}, networks ${networks_release}," \
+                    "ONNX Runtime ${runtime_release})"
                 exit 0 ;;
             -*) usage_error "unrecognized option '$1'" ;;
             *) sets="${sets} ${1%.tar.gz}" ;;
@@ -296,8 +400,19 @@ main()
         use_release networks
         echo "Networks ${release}"
         list_sets
+        if use_runtime; then
+            echo "ONNX Runtime ${runtime_release} for ${runtime_system}"
+            list_set "$runtime_set" "$runtime_bytes"
+        fi
         exit 0
     fi
+
+    # asked for by name it has to be there; else the rest is worth having
+    case " $sets " in
+        *" $runtime_set "*)
+            use_runtime ||
+                die "ONNX Runtime ${runtime_release} has no library for $(uname -s) on $(uname -m)" ;;
+    esac
 
     mkdir -p "$data_dir" 2>/dev/null && data_dir="$(cd "$data_dir" && pwd)" &&
         tmp="$(mktemp -d "${data_dir}/.download.XXXXXX" 2>/dev/null)" ||
@@ -305,13 +420,14 @@ main()
 
     if [ $all -eq 1 ]; then
         use_release templates
-        sets="$(all_sets | tr '\n' ' ') $networks_set"
+        sets="$(all_sets | tr '\n' ' ') $networks_set $runtime_set"
     elif [ -z "$sets" ]; then
         sets="$default_sets"
     fi
     for name in $sets; do
         case "$name" in
             "$networks_set") networks=1 ;;
+            "$runtime_set") if use_runtime; then runtime=1; fi ;;
             *) templates="${templates} ${name}" ;;
         esac
     done
@@ -319,10 +435,13 @@ main()
     # shellcheck disable=SC2086 # names of sets have no spaces
     [ -z "$templates" ] || get_sets templates $templates
     [ $networks -eq 0 ] || get_sets networks "$networks_set"
+    [ $runtime -eq 0 ] || get_runtime
     [ -z "$templates" ] ||
         echo "Templates and atlases (CAT-Templates ${templates_release}) are in ${data_dir}"
     [ $networks -eq 0 ] ||
         echo "Networks (${networks_release}) for -models are in ${data_dir}/${networks_set}"
+    [ $runtime -eq 0 ] ||
+        echo "ONNX Runtime ${runtime_release} for -onnxruntime is ${data_dir}/${library}"
 }
 
 main "$@"
