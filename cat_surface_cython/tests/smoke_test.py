@@ -2031,7 +2031,8 @@ def test_las_partition_defaults():
           las == dict(peaks=[0.0, 0.0, 0.0], strength=1.0, fwhm_wm=8.0,
                       fwhm_gm=12.0, fwhm_csf=0.0, res=2.0, pure=0.25,
                       grad_wm=0.10, grad_gm=0.20, div_pct=85.0, support=100.0,
-                      subcortical=0, sub_max=0.75, grad_hom=0.05, lasstr=1.0),
+                      subcortical=0, sub_max=0.75, grad_hom=0.05,
+                      hold_peaks=False, lasstr=1.0),
           str(las))
     part = cat_surf.vol_partition_defaults()
     check("vol_partition_defaults() holds the values of "
@@ -2066,7 +2067,8 @@ def test_las_partition_defaults():
     wrong = []
     for i, key in enumerate(lib):
         value = {"peaks": [90.0, 310.0, 395.0], "subcortical": 2,
-                 "strength": 0.5, "pure": 0.125, "sub_max": 0.5}.get(key, 0.5 + i)
+                 "strength": 0.5, "pure": 0.125, "sub_max": 0.5,
+                 "hold_peaks": True}.get(key, 0.5 + i)
         if _las_struct(**{key: value}) != dict(lib, **{key: value}):
             wrong.append(key)
     check("every keyword of vol_las sets the field of its name, and only it",
@@ -3355,6 +3357,75 @@ def test_cli_surf_estimate():
                   _raises(call, *errors) and not os.path.exists(path("x")))
 
 
+def test_segment_stages():
+    section("stages of CAT_VolSegment: networks, bias, AMAP, dura, non-cortical GM")
+    n = 60
+    grid = np.indices((n, n, n), dtype=np.float32) - (n - 1) / 2
+    r = np.sqrt((grid ** 2).sum(0))
+    label = np.select([r < 8, r < 9, r < 18, r < 21, r < 24], [1, 2, 3, 2, 1], 0).astype(np.float32)
+    level = np.array([0, 25, 60, 100], np.float32)
+    field = np.exp(0.1 * grid[0] / n)
+    image = level[label.astype(int)] * field
+    vx = (1.0, 1.0, 1.0)
+    affine = np.diag([-1.0, 1.0, 1.0, 1.0])
+    affine[:3, 3] = [n / 2, -n / 2, -n / 2]
+
+    seen = []
+
+    def brighter_half(name, x):
+        seen.append((name, x.shape))
+        bright = (x > 0.5 * x.max()).astype(np.float32)
+        return np.concatenate([1 - bright, bright], axis=1)
+
+    mask, prob = cat_surf.vol_brainnet_strip(image, affine, brighter_half)
+    check("vol_brainnet_strip finds the head on 128^3 voxels and the brain on 256^3",
+          seen == [("brain_extraction_bbox_model", (1, 1, 128, 128, 128)),
+                   ("brain_extraction_model", (1, 1, 256, 256, 256))], str(seen))
+    check("... and returns mask and probability on the grid of the image",
+          mask.shape == prob.shape == image.shape and mask.dtype == np.uint8 and
+          set(np.unique(mask)) == {0, 1})
+    check("what the function raises comes through",
+          _raises(lambda: cat_surf.vol_brainnet_strip(image, affine, lambda name, x: 1 / 0),
+                  ZeroDivisionError))
+    check("a result of the wrong shape is refused",
+          _raises(lambda: cat_surf.vol_brainnet_strip(image, affine, lambda name, x: x),
+                  ValueError))
+
+    big = np.diag([4.0, 4.0, 4.0, 1.0])
+    scaled, scale = cat_surf.vol_brainnet_fit_size(label > 0, big, np.eye(4))
+    ml = (label > 0).sum() * 64 / 1000
+    check("vol_brainnet_fit_size returns the factor and applies it",
+          np.isclose(np.linalg.det(np.asarray(scaled)[:3, :3]), scale ** 3) and
+          0.88 <= scale <= 1.05, f"{ml:.0f} ml, factor {scale}")
+
+    bias = cat_surf.vol_bias_from_label(image, label, vx)
+    wm = label == 3
+    check("vol_bias_from_label makes white matter uniform",
+          (image * bias)[wm].std() < 0.1 * image[wm].std())
+
+    truth = image / field
+    out, info = cat_surf.vol_segment_amap(truth / 100, label, vx)
+    check("vol_segment_amap keeps a label map that is right",
+          np.mean(np.round(out) == label) > 0.98 and len(info["mean"]) == 3)
+
+    nmm = np.full(label.shape, 51, np.uint16)
+    found = cat_surf.vol_noncortical_gm(label, nmm, vx) > 0
+    film = (r >= 8) & (r < 9)
+    check("vol_noncortical_gm finds the wall of the ventricle and not the cortex",
+          found[film].mean() > 0.9 and not found[~film].any())
+    check("... and nothing where the atlas has cortex",
+          not cat_surf.vol_noncortical_gm(label, np.full_like(nmm, 101), vx).any())
+
+    head = np.where((r >= 24) & (r < 25.5), 60, truth).astype(np.float32)
+    rim, info = cat_surf.vol_dura_rim(head, np.where((r >= 24) & (r < 25.5), 1, label), vx)
+    check("vol_dura_rim finds dura outside the CSF and spares tissue",
+          rim[(r >= 24) & (r < 25.5)].mean() > 0.8 and not rim[label >= 2].any() and
+          not info["skipped"] and np.isclose(info["ml"], rim.sum() / 1000), str(info))
+    check("arrays on different grids are refused",
+          _raises(lambda: cat_surf.vol_dura_rim(head, label[1:], vx), ValueError) and
+          _raises(lambda: cat_surf.vol_noncortical_gm(label, nmm[1:], vx), ValueError))
+
+
 def main():
     print(f"cat_surf {cat_surf.__version__} — binding smoke test")
     for test in (test_api_surface, test_sheetness, test_oriented_filters,
@@ -3376,7 +3447,7 @@ def main():
                  test_las_partition_defaults, test_vol_las, test_vol_las_simple,
                  test_atlas_to_image, test_vol_partition,
                  test_vol_partition_resample, test_cli_vol_las,
-                 test_cli_vol_partition, test_surface_qa,
+                 test_cli_vol_partition, test_segment_stages, test_surface_qa,
                  test_surf_estimate_defaults, test_surf_estimate,
                  test_surf_estimate_options, test_cli_surf_estimate):
         try:

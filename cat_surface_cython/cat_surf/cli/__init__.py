@@ -1532,7 +1532,8 @@ def vol_las(t1_file, label_file, las_file=None, global_file=None,
             fields_file=None, samples_file=None, strength=None, fwhm_wm=None,
             fwhm_gm=None, fwhm_csf=None, support=None, res=None, peaks=None,
             pure=None, grad_wm=None, grad_gm=None, div_pct=None,
-            subcortical=None, sub_max=None, grad_hom=None, atlas_file=None,
+            subcortical=None, sub_max=None, grad_hom=None, hold_peaks=None,
+            atlas_file=None,
             iy_file=None, simple=False, prob_file=None, lasstr=None,
             verbose=False):
     """Mirror of ``CAT_VolLas``.
@@ -1554,11 +1555,11 @@ def vol_las(t1_file, label_file, las_file=None, global_file=None,
         and ``-samples`` (the voxels the levels were estimated from, uint8).
         At least one must be given, as for the binary.
     strength, fwhm_wm, fwhm_gm, fwhm_csf, support, res, peaks, pure, grad_wm,
-    grad_gm, div_pct, subcortical, sub_max, grad_hom
+    grad_gm, div_pct, subcortical, sub_max, grad_hom, hold_peaks
         ``-strength``, ``-fwhm-wm``, ``-fwhm-gm``, ``-fwhm-csf``,
         ``-support``, ``-res``, ``-peaks`` (three values: CSF, GM, WM),
         ``-pure``, ``-grad-wm``, ``-grad-gm``, ``-div-pct``, ``-subcortical``,
-        ``-sub-max`` and ``-grad-hom``.  ``None`` uses the library defaults
+        ``-sub-max``, ``-grad-hom`` and ``-hold-peaks``.  ``None`` uses the library defaults
         (:func:`cat_surf.vol_las_defaults`).
     atlas_file, iy_file : str, optional
         ``-atlas`` (CAT's atlas of major structures in template space,
@@ -1598,7 +1599,7 @@ def vol_las(t1_file, label_file, las_file=None, global_file=None,
                 fwhm_gm=fwhm_gm, fwhm_csf=fwhm_csf, res=res, pure=pure,
                 grad_wm=grad_wm, grad_gm=grad_gm, div_pct=div_pct,
                 support=support, subcortical=subcortical, sub_max=sub_max,
-                grad_hom=grad_hom)
+                grad_hom=grad_hom, hold_peaks=hold_peaks)
     # like the binary, every option is checked in either mode
     o = _las_options(lasstr=lasstr, **opts)
     if o["subcortical"] == 1 and (atlas_file is None or iy_file is None):

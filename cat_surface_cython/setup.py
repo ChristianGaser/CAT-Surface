@@ -297,6 +297,11 @@ extensions = [
         **common_kwargs,
     ),
     Extension(
+        "cat_surf._segment",
+        [os.path.join("cat_surf", "_segment" + ext_suffix)],
+        **common_kwargs,
+    ),
+    Extension(
         "cat_surf._chain",
         [os.path.join("cat_surf", "_chain" + ext_suffix)],
         **common_kwargs,

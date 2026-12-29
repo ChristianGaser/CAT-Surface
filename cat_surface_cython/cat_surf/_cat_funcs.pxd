@@ -1117,6 +1117,12 @@ cdef extern from "CAT_UnifiedSeg.h":
                           float *label, unsigned char *pve, float *corrected,
                           float *bias, float *y, float *iy, float *jac,
                           CAT_UnifiedSegResult *res)
+    int  CAT_UnifiedSegAffine(const float *src, const int *dims,
+                              const double *mat, const float **templates,
+                              const int *tdims, const double *tmat,
+                              const unsigned char *mask, const double *affine,
+                              const CAT_UnifiedSegOpts *opts,
+                              CAT_UnifiedSegResult *res)
     int  CAT_UnifiedSegWriteJson(const char *file,
                                  const CAT_UnifiedSegResult *res,
                                  const CAT_UnifiedSegOpts *opts,
@@ -1141,6 +1147,7 @@ cdef extern from "CAT_Las.h":
         CAT_LAS_SAMPLE_REGION
     ctypedef struct CAT_LasOptions:
         double peaks[3]
+        int hold_peaks
         double strength
         double fwhm_wm
         double fwhm_gm
@@ -1250,3 +1257,70 @@ cdef extern from "CAT_Partition.h":
                                const double *voxelsize, double vox,
                                double border, float **out, int *odims,
                                double *start, double *step)
+
+
+# ---------------------------------------------------------------------------
+# CAT_BrainNet.h — the stages around T1Prep's neural networks
+# ---------------------------------------------------------------------------
+cdef extern from "CAT_Net.h":
+    ctypedef struct CAT_Net:
+        int (*run)(void *ctx, const char *name, const int *idims,
+                   const float *input, const int *odims, float *output) noexcept
+        void *ctx
+
+cdef extern from "CAT_BrainNet.h":
+    enum:
+        CAT_BRAINNET_NX
+        CAT_BRAINNET_NY
+        CAT_BRAINNET_NZ
+    int CAT_BrainNetStrip(const float *img, const int *dims, const double *mat,
+                          double threshold, const CAT_Net *net,
+                          unsigned char *mask, float *prob)
+    int CAT_BrainNetFitSize(const unsigned char *mask, const int *dims,
+                            const double *mat, const double *affine,
+                            double *scaled, double *scale)
+    int CAT_BrainNetSegment(const float *brain, const unsigned char *mask,
+                            const int *dims, const double *vx, int correct_bias,
+                            int n_threads, const CAT_Net *net, float *label,
+                            float *bias)
+
+
+# ---------------------------------------------------------------------------
+# CAT_Dura.h, CAT_NoncorticalGm.h, CAT_UnifiedSeg.h, CAT_Segment.h — stages of
+# CAT_VolSegment
+# ---------------------------------------------------------------------------
+cdef extern from "CAT_Dura.h":
+    ctypedef struct CAT_DuraRimResult:
+        double levels[3]
+        double ml
+        int skipped
+    int CAT_DuraRim(const float *src, const float *label, const int *dims,
+                    const double *voxelsize, unsigned char *rim,
+                    CAT_DuraRimResult *res)
+
+cdef extern from "CAT_NoncorticalGm.h":
+    void CAT_NoncorticalGmRegion(const unsigned short *atlas, size_t n,
+                                 unsigned char *region)
+    int CAT_NoncorticalGm(const float *label, const unsigned char *region,
+                          const int *dims, const double *voxelsize,
+                          unsigned char *mask, double *ml)
+
+cdef extern from "CAT_UnifiedSeg.h":
+    double CAT_USEG_LABEL_FWHM
+    int CAT_UnifiedSegBias(const float *src, const float *label, const int *dims,
+                           const double *vx, double biasfwhm, int n_threads,
+                           float *corrected, float *bias)
+
+cdef extern from "CAT_Segment.h":
+    ctypedef struct CAT_SegmentAmapOpts:
+        int n_iters
+        int sub
+        double mrf
+        int n_iters_icm
+        int limit
+        int verbose
+    void CAT_SegmentAmapOptionsInit(CAT_SegmentAmapOpts *opt)
+    int CAT_SegmentAmap(const float *src, const float *label0, const int *dims,
+                        const double *voxelsize, const CAT_SegmentAmapOpts *opt,
+                        float *label, unsigned char *prob, double *mean,
+                        double *changed_ml, double *limited_ml)
