@@ -27,14 +27,15 @@
 #include "CAT_Vol.h"
 #include "onnxruntime_c_api.h"
 
-struct CAT_NetOnnx
+/* CAT_Net::ctx: an open ONNX Runtime and the folder of its models */
+typedef struct
 {
     const OrtApi *api;
     OrtEnv *env;
     OrtSessionOptions *options;
     OrtMemoryInfo *memory;
     char *model_dir;
-};
+} OnnxRuntime;
 
 typedef const OrtApiBase *(ORT_API_CALL *get_api_base_fn)(void);
 
@@ -43,9 +44,9 @@ typedef const OrtApiBase *(ORT_API_CALL *get_api_base_fn)(void);
  * ========================================================================= */
 
 /* The function OrtGetApiBase() of the shared library file, or NULL.  With
-   say the reason is printed. */
+   report the reason is printed. */
 static get_api_base_fn
-load_library(const char *file, int say)
+load_library(const char *file, int report)
 {
     /* the standard has no conversion from an object to a function pointer */
     union
@@ -58,14 +59,14 @@ load_library(const char *file, int say)
     HMODULE lib = LoadLibraryA(file);
 
     entry.function = lib ? (get_api_base_fn)(void *)GetProcAddress(lib, "OrtGetApiBase") : NULL;
-    if (!entry.function && say)
+    if (!entry.function && report)
         fprintf(stderr, "Error: %s could not be loaded (Windows error %lu).\n", file,
                 (unsigned long)GetLastError());
 #else
     void *lib = dlopen(file, RTLD_NOW | RTLD_LOCAL);
 
     entry.object = lib ? dlsym(lib, "OrtGetApiBase") : NULL;
-    if (!entry.object && say)
+    if (!entry.object && report)
         fprintf(stderr, "Error: %s could not be loaded: %s\n", file, dlerror());
 #endif
     return entry.function;
@@ -198,29 +199,24 @@ copy_output(const OrtApi *api, OrtValue *value, const char *name, const int odim
     const int64_t want[5] = {1, odims[0], odims[1], odims[2], odims[3]};
     int64_t dims[5] = {0, 0, 0, 0, 0};
     OrtTensorTypeAndShapeInfo *info = NULL;
+    ONNXTensorElementDataType type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
     float *data = NULL;
     size_t rank = 0;
     int bad;
 
     if (failed(api, api->GetTensorTypeAndShape(value, &info), name))
         return 1;
-    bad = failed(api, api->GetDimensionsCount(info, &rank), name);
-    if (!bad && rank == 5)
-        bad = failed(api, api->GetDimensions(info, dims, 5), name);
-    if (!bad)
-    {
-        ONNXTensorElementDataType type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
-
-        bad = failed(api, api->GetTensorElementType(info, &type), name);
-        if (!bad && type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
-        {
-            fprintf(stderr, "Error: the output of the network %s is not a float tensor.\n", name);
-            bad = 1;
-        }
-    }
+    bad = failed(api, api->GetDimensionsCount(info, &rank), name) ||
+          (rank == 5 && failed(api, api->GetDimensions(info, dims, 5), name)) ||
+          failed(api, api->GetTensorElementType(info, &type), name);
     api->ReleaseTensorTypeAndShapeInfo(info);
     if (bad)
         return 1;
+    if (type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+    {
+        fprintf(stderr, "Error: the output of the network %s is not a float tensor.\n", name);
+        return 1;
+    }
     if (memcmp(dims, want, sizeof(want)))
     {
         fprintf(stderr, "Error: the output of the network %s has other dimensions than expected.\n",
@@ -240,7 +236,7 @@ run(void *ctx, const char *name, const int idims[4], const float *in, const int 
     float *out)
 {
     static const char *const input[1] = {"x"}, *const output[1] = {"y"};
-    const CAT_NetOnnx *o = (const CAT_NetOnnx *)ctx;
+    const OnnxRuntime *o = (const OnnxRuntime *)ctx;
     const OrtApi *api = o->api;
     const int64_t dims[5] = {1, idims[0], idims[1], idims[2], idims[3]};
     const size_t bytes = sizeof(float) * (size_t)idims[0] * idims[1] * idims[2] * idims[3];
@@ -280,23 +276,23 @@ run(void *ctx, const char *name, const int idims[4], const float *in, const int 
  * \param library   (in)  file name of the shared library, or NULL
  * \param model_dir (in)  folder of the models, <name>.onnx
  * \param n_threads (in)  threads per network; <= 0: the default of libCAT
- * \param net       (out) runs the networks; net->ctx is the return value
- * \return the open library, or NULL with a message on stderr
+ * \param net       (out) runs the networks, until CAT_NetOnnxClose()
+ * \return 0 on success, 1 with a message on stderr
  */
-CAT_NetOnnx *
+int
 CAT_NetOnnxOpen(const char *library, const char *model_dir, int n_threads, CAT_Net *net)
 {
-    CAT_NetOnnx *o = (CAT_NetOnnx *)calloc(1, sizeof(*o));
+    OnnxRuntime *o = (OnnxRuntime *)calloc(1, sizeof(*o));
     const size_t room = strlen(model_dir) + 1;
     const OrtApi *api;
 
-    if (o)
-        o->model_dir = (char *)malloc(room);
-    if (!o || !o->model_dir)
+    net->run = run;
+    net->ctx = o;
+    if (!o || !(o->model_dir = (char *)malloc(room)))
     {
         fprintf(stderr, "Error: out of memory.\n");
-        free(o);
-        return NULL;
+        CAT_NetOnnxClose(net);
+        return 1;
     }
     memcpy(o->model_dir, model_dir, room);
     o->api = api = open_api(library);
@@ -313,22 +309,22 @@ CAT_NetOnnxOpen(const char *library, const char *model_dir, int n_threads, CAT_N
         failed(api, api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &o->memory),
                "memory"))
     {
-        CAT_NetOnnxClose(o);
-        return NULL;
+        CAT_NetOnnxClose(net);
+        return 1;
     }
-    net->run = run;
-    net->ctx = o;
-    return o;
+    return 0;
 }
 
 /**
- * \brief Release what CAT_NetOnnxOpen() returned.
+ * \brief Release what CAT_NetOnnxOpen() opened.
  *
- * \param o (in) the return value of CAT_NetOnnxOpen(), or NULL
+ * \param net (in/out) from CAT_NetOnnxOpen(); with ctx NULL nothing happens
  */
 void
-CAT_NetOnnxClose(CAT_NetOnnx *o)
+CAT_NetOnnxClose(CAT_Net *net)
 {
+    OnnxRuntime *o = (OnnxRuntime *)net->ctx;
+
     if (!o)
         return;
     if (o->memory)
@@ -339,4 +335,5 @@ CAT_NetOnnxClose(CAT_NetOnnx *o)
         o->api->ReleaseEnv(o->env);
     free(o->model_dir);
     free(o);
+    net->ctx = NULL;
 }

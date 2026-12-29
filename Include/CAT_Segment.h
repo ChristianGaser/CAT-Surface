@@ -97,14 +97,12 @@ extern "C"
                                         strip the skull and segment the brain
                                         in place of the unified segmentation;
                                         its affine registration is kept
-                                        (CAT_BrainNetAffine()).  They need
+                                        (CAT_BrainNetFitSize()), and the bias
+                                        field comes from their own label map
+                                        (CAT_UnifiedSegBias()).  They need
                                         CAT's templates and a grid of 0.5, and
                                         take no mask.  NULL (default): the
                                         unified segmentation */
-        double net_biasfwhm;       /**< with net: smoothness of the bias field
-                                        as a FWHM in mm, estimated from the
-                                        segmentation of the networks
-                                        (CAT_USEG_LABEL_FWHM); 0: none */
         int denoise;               /**< 1 (default): the SANLM filter at the
                                         resolution of the image; the affine
                                         registration sees the image without
@@ -118,7 +116,18 @@ extern "C"
                                         (CAT_DuraRemove()).  It needs the
                                         atlas, which tells the cerebrum from
                                         the cerebellum, and does nothing
-                                        without; 0: they stay */
+                                        without.  With net also the rim of
+                                        dura their skull-strip left outside
+                                        the CSF leaves the brain
+                                        (CAT_DuraRim()); 0: both stay */
+        int noncortical_gm;        /**< 1 (default): with net, but not amap,
+                                        the fractions of grey matter that is a
+                                        partial volume of white matter and CSF
+                                        go to these two (CAT_NoncorticalGm()).
+                                        The label map stays as it is.  It
+                                        needs the atlas and the guard atlas,
+                                        and does nothing without; 0: they
+                                        stay */
         CAT_LasOptions las;        /**< the local normalisation; strength 0 is
                                         the global mapping through the tissue
                                         peaks alone */
@@ -192,12 +201,16 @@ extern "C"
         CAT_UnifiedSegResult uniseg; /**< parameters and summary of the unified
                                         segmentation */
         int net_done;              /**< the networks segmented the image: of
-                                        uniseg only affine, the volumes, the
-                                        times and deform_shoot are set */
+                                        uniseg only the registration, the
+                                        volumes and deform_shoot are set */
         double net_brain_ml;       /**< volume of their brain mask in ml */
         double net_scale;          /**< factor along every axis that brought
                                         the brain to the size the networks
-                                        know (CAT_BrainNetAffine()) */
+                                        know (CAT_BrainNetFitSize()) */
+        CAT_DuraRimResult rim;     /**< rim of dura removed from the brain of
+                                        the networks */
+        double noncortical_gm_ml;  /**< volume of the voxels whose grey matter
+                                        went to white matter and CSF */
         int dura_done;             /**< the strips of dura were looked for */
         CAT_DuraResult dura;       /**< what was removed */
         int las_done;              /**< the local normalisation ran */
@@ -321,12 +334,17 @@ extern "C"
      *    With opts->net T1Prep's networks take its place: they strip the
      *    skull of the filtered image (CAT_BrainNetStrip()) and segment the
      *    brain on the working grid (CAT_BrainNetSegment()), whose bias field
-     *    comes from their own label map.  The affine registration is the same
-     *    but for a zoom to the size of brain they know, and the deformation is
-     *    that of the grey and white matter of the label map.
+     *    comes from their own label map; a rim of dura left at the edge of
+     *    the brain goes (CAT_DuraRim(), opts->dura).  The affine
+     *    registration is the same but for a zoom to the size of brain they
+     *    know, and the deformation is that of the grey and white matter of
+     *    the label map.
      *    With an atlas, strips of dura and veins at the skull that its label
      *    map calls white matter then become CSF, in the label map and the
-     *    fractions (CAT_DuraRemove(), opts->dura).
+     *    fractions (CAT_DuraRemove(), opts->dura).  With the networks and
+     *    the guard atlas, grey matter around the ventricles and in the
+     *    brainstem that is a partial volume of white matter and CSF goes to
+     *    these in the fractions (CAT_NoncorticalGm(), opts->noncortical_gm).
      * 2. CAT_Las() on the bias-corrected image and that label map: tissue
      *    levels that vary over the image (opts->las; strength 0 is the
      *    global mapping).  It runs only if AMAP runs or the las output is
@@ -397,7 +415,8 @@ extern "C"
      *         ran out (for the buffers of this function, of the unified
      *         segmentation, of CAT_SegmentAmap() and of the resampling;
      *         CAT_Las(), CAT_Partition() and Amap() end the process
-     *         instead), 3 if the unified segmentation failed, 4 if the
+     *         instead), 3 if the registration or the unified
+     *         segmentation failed, 4 if the
      *         local normalisation failed (a tissue has no samples), 5 if
      *         AMAP failed, 6 if the partition found no two hemispheres
      *         (the atlas names no left or no right side in aseg numbering,

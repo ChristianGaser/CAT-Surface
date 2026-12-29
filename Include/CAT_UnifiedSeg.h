@@ -531,8 +531,36 @@ int CAT_UnifiedSegAffine(const float *src, const int dims[3], const double mat[1
                          const unsigned char *mask, const double affine[16],
                          const CAT_UnifiedSegOpts *opts, CAT_UnifiedSegResult *res);
 
+/**
+ * \brief The deformation CAT computes from a segmentation.
+ *
+ * CAT_VolShoot() of the grey and white matter of a label map, onto the first
+ * two volumes of the templates.
+ *
+ * \param label     (in)  label map with partial volumes: 0 background, 1 CSF,
+ *                        2 GM, 3 WM
+ * \param dims      (in)  its dimensions
+ * \param mat       (in)  its voxel-to-world matrix
+ * \param affine    (in)  registration from its world to that of the templates
+ * \param templates (in)  templates whose first two volumes are GM and WM
+ * \param tdims     (in)  their dimensions
+ * \param tmat      (in)  their voxel-to-world matrix
+ * \param opts      (in)  settings of the shooting
+ * \param y         (out) optional (NULL), tdims x 3: as CAT_VolShoot()
+ * \param iy        (out) optional (NULL), dims x 3: its inverse
+ * \param jac       (out) optional (NULL), tdims: Jacobian determinants
+ * \param info      (out) optional (NULL): what the shooting did
+ * \return as CAT_VolShoot(); 2 if memory ran out
+ */
+int CAT_UnifiedSegDeform(const float *label, const int dims[3], const double mat[16],
+                         const double affine[16],
+                         const float *const templates[CAT_SHOOT_NTEMPLATES], const int tdims[3],
+                         const double tmat[16], const CAT_VolShootOpts *opts, float *y, float *iy,
+                         float *jac, CAT_VolShootInfo *info);
+
 /** Settings of CAT_UnifiedSegBias(): the default smoothness of the field, and
-    the distance in mm of the voxels it is estimated from. */
+    the distance in mm of the voxels it is estimated from, below which a field
+    cannot be smooth. */
 #define CAT_USEG_LABEL_FWHM 30.0
 #define CAT_USEG_LABEL_SAMP 1.5
 

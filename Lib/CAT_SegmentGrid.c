@@ -19,9 +19,15 @@
 /* Most threads the resampling asks for; cat_parallel_nthreads() caps it. */
 #define GRID_MAX_THREADS 16
 
-/* C = A B for row-major 4x4 matrices */
-static void
-mat_mul(const double A[16], const double B[16], double C[16])
+/**
+ * \brief Product of two affine matrices, C = A B.
+ *
+ * \param A (in)  row-major 4x4 matrix
+ * \param B (in)  row-major 4x4 matrix
+ * \param C (out) their product; may be A or B
+ */
+void
+CAT_AffineMul(const double A[16], const double B[16], double C[16])
 {
     double T[16];
     int r, c;
@@ -33,14 +39,26 @@ mat_mul(const double A[16], const double B[16], double C[16])
     memcpy(C, T, sizeof(T));
 }
 
+/**
+ * \brief Determinant of the linear part of an affine matrix.
+ *
+ * \param m (in) row-major 4x4 matrix
+ * \return the determinant: the change of volume, negative for a mirror image
+ */
+double
+CAT_AffineDet(const double m[16])
+{
+    return m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) +
+           m[2] * (m[4] * m[9] - m[5] * m[8]);
+}
+
 /* Inverse of an affine row-major 4x4 matrix (last row 0 0 0 1); 1 if it is
    singular or not finite. */
 static int
 mat_inv(const double m[16], double inv[16])
 {
     double T[16];
-    const double d = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) +
-                     m[2] * (m[4] * m[9] - m[5] * m[8]);
+    const double d = CAT_AffineDet(m);
     int r;
 
     if (!isfinite(d) || fabs(d) < 1e-12)
@@ -119,7 +137,7 @@ int CAT_SegmentGridRas(const double mat[16], const int dims[3], int perm[3], int
         R[4 * perm[k] + k] = flip[k] ? -1.0 : 1.0;
         R[4 * perm[k] + 3] = flip[k] ? (double)(dims[perm[k]] - 1) : 0.0;
     }
-    mat_mul(mat, R, rmat);
+    CAT_AffineMul(mat, R, rmat);
     return 0;
 }
 
@@ -231,10 +249,10 @@ int CAT_SegmentGridMap(const double mat_a[16], const double affine[16], const do
 {
     double t[16], inv[16];
 
-    mat_mul(affine, mat_a, t);
+    CAT_AffineMul(affine, mat_a, t);
     if (mat_inv(t, inv))
         return 1;
-    mat_mul(inv, mat_b, b2a);
+    CAT_AffineMul(inv, mat_b, b2a);
     return mat_inv(b2a, a2b);
 }
 

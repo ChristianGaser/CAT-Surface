@@ -20,6 +20,7 @@
 #include <string.h>
 #include <float.h>
 
+#include "CAT_Math.h"
 #include "CAT_VolumeReg.h"
 #include "CAT_BBReg.h"
 
@@ -220,45 +221,6 @@ static int coarser_level(const VLevel *fine, VLevel *lv)
 /* =========================================================================
  * Robust statistics
  * ========================================================================= */
-
-/* k-th smallest of a[0..n-1] by Hoare-partition selection.  On return
-   a[0..k-1] <= a[k] <= a[k+1..n-1].  An order statistic is a value, not a
-   position, so this yields what sorting would; the two qsort() calls per
-   IRLS iteration (median and MAD of the residuals over the whole volume) were
-   two thirds of the registration time.  No NaN. */
-static float select_kth_float(float *a, int n, int k)
-{
-    int lo = 0, hi = n - 1;
-
-    while (lo < hi)
-    {
-        const float pivot = a[lo + (hi - lo) / 2];
-        int i = lo, j = hi;
-
-        while (i <= j)
-        {
-            while (a[i] < pivot)
-                i++;
-            while (a[j] > pivot)
-                j--;
-            if (i <= j)
-            {
-                const float t = a[i];
-                a[i] = a[j];
-                a[j] = t;
-                i++;
-                j--;
-            }
-        }
-        if (k <= j)
-            hi = j;
-        else if (k >= i)
-            lo = i;
-        else
-            break; /* a[k] equals the pivot and is in place */
-    }
-    return a[k];
-}
 
 /* Median of a[0..n-1], n >= 1, as the sorted middle element(s) would give.
    Reorders a. */

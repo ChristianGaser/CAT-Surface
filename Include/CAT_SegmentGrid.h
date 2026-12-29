@@ -134,6 +134,24 @@ extern "C"
     int CAT_SegmentGridImage(const float *img, const float *valid, const int dims[3],
                              const double g2i[16], const int gdims[3], float *out);
 
+    /**
+     * \brief Product of two affine matrices, C = A B.
+     *
+     * \param A (in)  row-major 4x4 matrix
+     * \param B (in)  row-major 4x4 matrix
+     * \param C (out) their product; may be A or B
+     */
+    void CAT_AffineMul(const double A[16], const double B[16], double C[16]);
+
+    /**
+     * \brief Determinant of the linear part of an affine matrix.
+     *
+     * \param m (in) row-major 4x4 matrix
+     * \return the determinant: the change of volume, negative for a mirror
+     *         image
+     */
+    double CAT_AffineDet(const double m[16]);
+
 #ifdef __cplusplus
 }
 #endif

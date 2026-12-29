@@ -433,6 +433,49 @@ static double select_kth_double(double *a, int lo, int hi, int k)
 }
 
 /**
+ * \brief The k-th smallest of n values, without sorting them.
+ *
+ * Hoare selection, as select_kth_double().
+ *
+ * \param a (in/out) values, reordered: on return a[0..k-1] are not larger and
+ *                  a[k+1..n-1] not smaller than a[k]; no NaN
+ * \param n (in)     their number, at least 1
+ * \param k (in)     rank, counted from 0
+ * \return a[k]
+ */
+float select_kth_float(float *a, ptrdiff_t n, ptrdiff_t k)
+{
+    ptrdiff_t lo = 0, hi = n - 1;
+
+    while (lo < hi)
+    {
+        const float pivot = a[lo + (hi - lo) / 2];
+        ptrdiff_t i = lo, j = hi;
+
+        while (i <= j)
+        {
+            while (a[i] < pivot)
+                i++;
+            while (a[j] > pivot)
+                j--;
+            if (i <= j)
+            {
+                const float t = a[i];
+                a[i++] = a[j];
+                a[j--] = t;
+            }
+        }
+        if (k <= j)
+            hi = j;
+        else if (k >= i)
+            lo = i;
+        else
+            break; /* a[k] equals the pivot and is in place */
+    }
+    return a[k];
+}
+
+/**
  * \brief Get median value from double array with optional zero exclusion.
  *
  * Computes the median value from an array of doubles by selecting the middle

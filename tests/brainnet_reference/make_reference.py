@@ -6,7 +6,8 @@ trained ones, on the test's synthetic heads.  BOXES: its box of the head for
 blocks whose centre or size ends in .5.  NEAREST: voxels torch's mode
 "nearest-exact" takes where double precision would take another one.  LABEL:
 voxels of the label map of BrainSegmentation (stages/segmentation.py), again
-with stand-in networks.  INTENSITY: its scaling of the image.  Needs an environment in which T1Prep runs:
+with stand-in networks.  INTENSITY: its scaling of the image.  Needs T1Prep 0.9.10,
+the last release with this code in Python (pip install T1Prep==0.9.10):
 
     python tests/brainnet_reference/make_reference.py
 """
