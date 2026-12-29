@@ -45,7 +45,7 @@ static char *guard_file = NULL;
 static char *deform_tpl_file = NULL;
 static char *mask_file = NULL;
 static char *model_dir = NULL;
-static char *library = NULL;
+static char *onnxruntime_file = NULL;
 static int no_las = 0;
 
 static ArgvInfo argTable[] = {
@@ -91,7 +91,13 @@ static ArgvInfo argTable[] = {
 
     {NULL, ARGV_HELP, NULL, NULL, "Stages:"},
     {"-no-dura", ARGV_CONSTANT, (char *)0, (char *)&opts.dura,
-     "Keep strips of dura and veins at the skull that are labelled white matter;\n\t\t\twithout -atlas they always stay."},
+     "Keep strips of dura and veins at the skull that are labelled white matter "
+     "(without -atlas they always stay), and with -models the rim of dura at the edge "
+     "of the brain."},
+    {"-keep-noncortical-gm", ARGV_CONSTANT, (char *)0, (char *)&opts.noncortical_gm,
+     "With -models: keep grey matter around the ventricles and in the brainstem that is "
+     "a partial volume of white matter and CSF. It goes to these in -prob, the warped "
+     "tissue maps and the volumes, if -atlas and -guard are given and -amap is not."},
     {"-no-las", ARGV_CONSTANT, (char *)1, (char *)&no_las,
      "Global instead of local intensity normalisation for -amap and -las, one of\n\t\t\twhich it needs: nothing else reads the normalised image."},
     {"-amap", ARGV_CONSTANT, (char *)1, (char *)&opts.amap,
@@ -102,14 +108,15 @@ static ArgvInfo argTable[] = {
      "Folder of T1Prep's networks (.onnx). With it they strip the skull and segment the "
      "brain in place of the unified segmentation, and the bias field comes from their "
      "label map. They need CAT's templates and -grid 0.5."},
-    {"-onnxruntime", ARGV_STRING, (char *)1, (char *)&library,
+    {"-onnxruntime", ARGV_STRING, (char *)1, (char *)&onnxruntime_file,
      "Shared library of ONNX Runtime, version 1.17 or newer, for -models. Without it: "
      "the one the environment variable CAT_ONNXRUNTIME names, else the one in the "
      "folder of this program, else one the system finds."},
 
     {NULL, ARGV_HELP, NULL, NULL, "Image:"},
     {"-skullstripped", ARGV_INT, (char *)1, (char *)&opts.uniseg.skullstripped,
-     "Skull-stripped image: -1 decided from the image, 0 never, 1 always."},
+     "Skull-stripped image: -1 decided from the image, 0 never, 1 always. The networks "
+     "(-models) strip every image but with 1."},
     {"-no-sanlm", ARGV_CONSTANT, (char *)0, (char *)&opts.denoise,
      "Do not denoise the image with the SANLM filter first."},
     {"-mask", ARGV_STRING, (char *)1, (char *)&mask_file,
@@ -126,7 +133,7 @@ static ArgvInfo argTable[] = {
 
     {NULL, ARGV_HELP, NULL, NULL, "Other:"},
     {"-threads", ARGV_INT, (char *)1, (char *)&opts.uniseg.n_threads,
-     "Number of threads of the unified segmentation, which takes nearly all of\n\t\t\tthe time; 0 or less: the library's default."},
+     "Number of threads of the unified segmentation or the networks, which take\n\t\t\tmost of the time; 0 or less: the library's default."},
     {"-verbose", ARGV_CONSTANT, (char *)1, (char *)&opts.verbose,
      "Print the stages and what they estimated."},
     {NULL, ARGV_END, NULL, NULL, NULL}};
@@ -198,8 +205,7 @@ int main(int argc, char *argv[])
     unsigned short *atlas = NULL, *guard = NULL;
     double mat[16], vox[3], ovox[3], tvox[3];
     int dims[3], d2[3], k, ret, need_deform, need_warp, need_tissue, nvol = 1;
-    CAT_NetOnnx *onnx = NULL;
-    CAT_Net net;
+    CAT_Net net = {NULL, NULL};
     size_t n, nt, i;
 
     CAT_SegmentOptionsInit(&opts);
@@ -231,7 +237,7 @@ int main(int argc, char *argv[])
         cat_usage_error(argv[0], &usage, "-grid must be 0 or at least 0.1");
     if (opts.uniseg.skullstripped < -1 || opts.uniseg.skullstripped > 1)
         cat_usage_error(argv[0], &usage, "-skullstripped must be -1, 0 or 1");
-    if (library && !model_dir)
+    if (onnxruntime_file && !model_dir)
         cat_usage_error(argv[0], &usage, "-onnxruntime needs -models");
     if (model_dir && mask_file)
         cat_usage_error(argv[0], &usage, "-mask is not for the networks (-models)");
@@ -260,8 +266,7 @@ int main(int argc, char *argv[])
 
     if (model_dir)
     {
-        onnx = CAT_NetOnnxOpen(library, model_dir, opts.uniseg.n_threads, &net);
-        if (!onnx)
+        if (CAT_NetOnnxOpen(onnxruntime_file, model_dir, opts.uniseg.n_threads, &net))
             exit(EXIT_FAILURE);
         opts.net = &net;
     }
@@ -377,7 +382,7 @@ int main(int argc, char *argv[])
             "",
             "invalid input (an option or a voxel size out of range, or hemisphere maps that are "
             "too large at -vox)",
-            "out of memory", "the unified segmentation failed",
+            "out of memory", "the registration or the unified segmentation failed",
             "the local normalisation found no samples of a tissue", "AMAP failed",
             "no two hemispheres: the atlas names no left or no right side on the image (aseg "
             "numbering is required), a side holds no tissue or less than the atlas has deep "
@@ -473,7 +478,7 @@ int main(int argc, char *argv[])
         exit(EXIT_FAILURE);
     }
 
-    CAT_NetOnnxClose(onnx);
+    CAT_NetOnnxClose(&net);
     CAT_SegmentResultFree(&res);
     free(src);
     for (k = 0; k < CAT_SHOOT_NTEMPLATES; k++)

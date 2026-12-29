@@ -107,6 +107,18 @@ mv "$tmp/release" "$tmp/gone"
 mv "$tmp/netrelease" "$tmp/netgone"
 mv "$tmp/rtrelease" "$tmp/rtgone"
 run --all || fail "complete sets need the network"
+
+# a complete folder may be read-only; root could write to it all the same
+chmod -R a-w "$data"
+if [ "$(id -u)" -ne 0 ]; then
+    run --all || fail "a complete folder has to be writable"
+elif command -v setpriv >/dev/null 2>&1; then
+    chmod a+rx "$tmp"
+    setpriv --reuid=65534 --regid=65534 --clear-groups bash "$script" --all > "$tmp/log" 2>&1 ||
+        fail "a complete folder has to be writable"
+fi
+chmod -R u+w "$data"
+
 rm "$data/two/c.txt"
 run two && fail "no release, but exit status 0"
 mv "$tmp/gone" "$tmp/release"
@@ -131,9 +143,9 @@ run $rt && cmp -s "$tmp/src/ort-1/lib/libort.1" "$lib" || fail "damaged library 
 mkdir "$tmp/other_system"
 printf '#!/bin/sh\necho Other\n' > "$tmp/other_system/uname"
 chmod +x "$tmp/other_system/uname"
-PATH=$tmp/other_system:$PATH run --data-dir "$tmp/o" && [ -f "$tmp/o/$net/model.onnx" ] ||
+(PATH=$tmp/other_system:$PATH; run --data-dir "$tmp/o") && [ -f "$tmp/o/$net/model.onnx" ] ||
     fail "nothing for a system without ONNX Runtime"
-PATH=$tmp/other_system:$PATH run --data-dir "$tmp/o" $rt && fail "no library, but exit status 0"
+(PATH=$tmp/other_system:$PATH; run --data-dir "$tmp/o" $rt) && fail "no library, but exit status 0"
 
 echo more >> "$tmp/rtrelease/ort-1.tgz"
 rm "$lib"
@@ -163,6 +175,12 @@ run nonsense && fail "unknown set accepted"
 used=$(sed -n 's/^data_sets=(\(.*\))$/\1/p' "$SCRIPTS_DIR/CAT_Preprocess")
 default=$(sed -n 's/^default_sets="\(.*\) $networks_set $runtime_set"$/\1/p' "$SCRIPTS_DIR/CAT_DownloadTemplates")
 [ -n "$used" ] && [ "$used" = "$default" ] || fail "CAT_Preprocess asks for other sets"
+
+# ... and looks for ONNX Runtime where the script puts it
+# shellcheck disable=SC2034,SC2154 # read and set by the functions of CAT_Preprocess
+place=$(eval "$(sed -n '/^get_system()/,/^}/p; /^find_runtime()/,/^}/p' "$SCRIPTS_DIR/CAT_Preprocess")"
+    unset CAT_ONNXRUNTIME; bin_dir=/none data_dir=$data; get_system; find_runtime; echo "$runtime")
+[ "$place" = "$lib" ] || fail "CAT_Preprocess looks for ONNX Runtime in '$place', not '$lib'"
 
 [ $n_fail -eq 0 ] && echo "CAT_DownloadTemplates: all checks passed"
 [ $n_fail -eq 0 ]

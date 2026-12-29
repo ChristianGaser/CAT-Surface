@@ -2109,7 +2109,7 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
                     n_threads=None, int verbose=0, bint prob=True,
                     bint label=True, bint fractions=False, bint corrected=True,
                     bint bias=False, bint deformation=False,
-                    bint inverse=False):
+                    bint inverse=False, bint affine_only=False):
     """
     Unified segmentation of one image with geodesic shooting.
 
@@ -2320,6 +2320,11 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         1 prints the stages and parameters, 2 every iteration.
     prob, label, fractions, corrected, bias, deformation, inverse : bool
         Which results to compute and return.
+    affine_only : bool
+        End after the affine registration (``CAT_UnifiedSegAffine``): of the
+        results there is only ``params``, and of that only ``affine``,
+        ``affine_mutual_information``, ``skullstripped``, ``head_coverage`` and
+        the time are set.
 
     Keywords left at None keep the library default of
     ``CAT_UnifiedSegOptionsInit()`` (see :func:`vol_unified_seg_defaults`).
@@ -2521,6 +2526,8 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
 
     shape = tuple(img.shape)
     tshape = tuple(tarrs[0].shape[:3])
+    if affine_only:
+        prob = label = fractions = corrected = bias = deformation = inverse = False
     out = {}
     if prob:
         out["prob"] = np.empty(shape + (6,), dtype=np.uint8, order="F")
@@ -2546,10 +2553,15 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
         out["iy"] = np.empty(shape + (3,), dtype=np.float32, order="F")
         iy_ptr = <float *>cnp.PyArray_DATA(out["iy"])
 
-    ret = C.CAT_UnifiedSegEx(<const float *>cnp.PyArray_DATA(img), dims, M, tpl,
-                             tdims, TM, dtpl_ptr, mask_ptr, aff_ptr, &opts,
-                             prob_ptr, label_ptr, pve_ptr, corr_ptr, bias_ptr,
-                             y_ptr, iy_ptr, jac_ptr, &res)
+    if affine_only:
+        ret = C.CAT_UnifiedSegAffine(<const float *>cnp.PyArray_DATA(img), dims,
+                                     M, tpl, tdims, TM, mask_ptr, aff_ptr,
+                                     &opts, &res)
+    else:
+        ret = C.CAT_UnifiedSegEx(<const float *>cnp.PyArray_DATA(img), dims, M, tpl,
+                                 tdims, TM, dtpl_ptr, mask_ptr, aff_ptr, &opts,
+                                 prob_ptr, label_ptr, pve_ptr, corr_ptr, bias_ptr,
+                                 y_ptr, iy_ptr, jac_ptr, &res)
     if ret == 1:
         raise ValueError("vol_unified_seg: invalid input (grids, matrices or options)")
     if ret == 2:
@@ -2773,6 +2785,7 @@ cdef dict _las_struct_read(const C.CAT_LasOptions *o):
         "subcortical": o.subcortical,
         "sub_max": o.sub_max,
         "grad_hom": o.grad_hom,
+        "hold_peaks": bool(o.hold_peaks),
     }
 
 
@@ -2795,6 +2808,7 @@ cdef void _las_struct_fill(C.CAT_LasOptions *opt, dict o):
     opt.subcortical = o["subcortical"]
     opt.sub_max = o["sub_max"]
     opt.grad_hom = o["grad_hom"]
+    opt.hold_peaks = o["hold_peaks"]
 
 
 def vol_las_defaults():
@@ -2818,7 +2832,7 @@ def vol_las_defaults():
 def _las_options(peaks=None, strength=None, fwhm_wm=None, fwhm_gm=None,
                  fwhm_csf=None, res=None, pure=None, grad_wm=None,
                  grad_gm=None, div_pct=None, support=None, subcortical=None,
-                 sub_max=None, grad_hom=None, lasstr=None):
+                 sub_max=None, grad_hom=None, hold_peaks=None, lasstr=None):
     """
     The options of the LAS with the library defaults for those left at None,
     checked as ``CAT_VolLas`` checks its arguments (and for finite values,
@@ -2832,6 +2846,8 @@ def _las_options(peaks=None, strength=None, fwhm_wm=None, fwhm_gm=None,
     for name, value in given.items():
         if value is not None:
             o[name] = _finite(name, value)
+    if hold_peaks is not None:
+        o["hold_peaks"] = bool(hold_peaks)
     if peaks is not None:
         if isinstance(peaks, (str, bytes, bytearray)):
             raise ValueError("peaks must hold three numbers: CSF, GM, WM")
@@ -2876,7 +2892,8 @@ def _las_struct(**keywords):
 def vol_las(src, label, voxelsize, atlas=None, peaks=None, strength=None,
             fwhm_wm=None, fwhm_gm=None, fwhm_csf=None, res=None, pure=None,
             grad_wm=None, grad_gm=None, div_pct=None, support=None,
-            subcortical=None, sub_max=None, grad_hom=None, bint las=True,
+            subcortical=None, sub_max=None, grad_hom=None, hold_peaks=None,
+            bint las=True,
             bint global_=False, bint fields=False, bint samples=False,
             bint verbose=False):
     """
@@ -2948,6 +2965,9 @@ def vol_las(src, label, voxelsize, atlas=None, peaks=None, strength=None,
     grad_hom : float, optional
         With ``subcortical=2``: largest relative gradient per mm of
         homogeneous tissue.
+    hold_peaks : bool, optional
+        Scale the local levels of a tissue so that the median of its samples
+        is the peak given with ``peaks``.
     las, global_, fields, samples : bool
         The outputs to compute and return: the locally normalised image
         (default), the image divided by the relative white matter level and
@@ -3002,7 +3022,7 @@ def vol_las(src, label, voxelsize, atlas=None, peaks=None, strength=None,
                      fwhm_gm=fwhm_gm, fwhm_csf=fwhm_csf, res=res, pure=pure,
                      grad_wm=grad_wm, grad_gm=grad_gm, div_pct=div_pct,
                      support=support, subcortical=subcortical,
-                     sub_max=sub_max, grad_hom=grad_hom)
+                     sub_max=sub_max, grad_hom=grad_hom, hold_peaks=hold_peaks)
     img = _real_volume(src, "src")
     lab = _real_volume(label, "label")
     if lab.shape != img.shape:

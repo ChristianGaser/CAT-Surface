@@ -43,12 +43,19 @@ extern "C"
         double peaks[3];   /**< global intensity of CSF, GM and WM in the
                                 image: the level where a tissue has no samples
                                 nearby, and the one strength blends with.  The
-                                local levels are not scaled to it.  A value
+                                local levels are not scaled to it, unless
+                                hold_peaks says so.  A value
                                 that is not > 0 or not finite is estimated as
                                 the median of the samples of that tissue.
                                 Given peaks do not steer which voxels become
                                 samples: the gradient limits act on a scale
                                 set by the medians of the label windows */
+        int hold_peaks;    /**< 1: the local levels of a tissue are scaled so
+                                that the median of its samples is the peak
+                                given, for a caller that knows the intensity
+                                of the pure tissue better than its samples
+                                say; 0 (default): given peaks leave them
+                                alone */
         double strength;   /**< 0: the global mapping through the peaks alone,
                                 1: the local levels, in between: their
                                 geometric blend */

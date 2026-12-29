@@ -2840,7 +2840,8 @@ reproduces CAT's simple LAS to float rounding (max |diff| 8.3e-7 on a scale of 0
 with a weight that falls to 0 at the edge of that window, that lie neither on an edge
 (relative gradient above `grad_wm` 0.10 / `grad_gm` 0.20 per mm) nor on a thin structure
 (|divergence| of the gradient direction above its 85th percentile, `div_pct`). T1Prep's
-`apply_LAS` selects the same way. The levels are a normalised convolution of the samples on a
+`apply_LAS` is this function, with `hold_peaks`: a peak that is given is where the pure tissue
+ends up, where the default keeps the local levels as the samples have them. The levels are a normalised convolution of the samples on a
 2 mm grid; where a kernel holds less than `support` the level of a kernel twice as wide takes
 over, and finally the global one. That limits how far a level is carried, it does not make
 it local: the widest white matter kernel of the defaults has 64 mm FWHM, and on IXI199 the
@@ -3925,6 +3926,11 @@ three layers, and the split is what makes both possible:
 | interface | `CAT_Net.h` | "run the network called name on this tensor", one function pointer |
 | runtime | `CAT_NetOnnx.[ch]` | ONNX Runtime, opened with `dlopen()` / `LoadLibrary()` |
 
+**T1Prep runs the same stages** through the bindings (`cat_surface_cython/cat_surf/_segment.pyx`):
+its `CAT_Net` is a Python function that evaluates the network with torch, tinygrad or ONNX
+Runtime. T1Prep 0.9.10 was the last release with a Python implementation of its own, so a change
+here changes T1Prep's results too.
+
 - **Nothing links ONNX Runtime.** The Linux binaries run from glibc 2.14 on (see
   `binaries.yml`), the library needs a far newer one, and only the tools that run networks need
   it at all. The one symbol looked up is `OrtGetApiBase`. A browser build leaves
@@ -3942,7 +3948,7 @@ three layers, and the split is what makes both possible:
 
 ### The skull-strip (`CAT_BrainNetStrip()`)
 
-A port of T1Prep's `stages/skullstrip.py`, which is deepbet's. **With the trained networks the
+A port of `stages/skullstrip.py` of T1Prep 0.9.10, which is deepbet's. **With the trained networks the
 mask is T1Prep's voxel by voxel**, with its torch and its ONNX backend, on five images: HR075
 (0.75 mm, PIL), the same with 3 mm slices and with an oblique header at 1.5 mm, and two real
 scans of 1 mm (LIA) and 2 mm (RAS). `tests/test_brainnet.c` holds it to T1Prep's own code with
@@ -3961,11 +3967,11 @@ T1Prep filters the image with SANLM before, which the tool leaves to `CAT_VolSan
 it in RAS storage order, `CAT_VolSanlm` in that of the file, and the filter depends on the order:
 a chain that has to give T1Prep's result reorders the image first.
 
-### The registration for the networks (`CAT_BrainNetAffine()`)
+### The registration for the networks (`CAT_BrainNetFitSize()`)
 
-T1Prep's registration (torchreg, the stripped brain onto `Template_05mm_bet`) is **not** ported.
-`CAT_BrainNetAffine()` takes that of the unified segmentation, on the whole head, and zooms it
-about the centre of the brain until the brain mask of `CAT_BrainNetStrip()` has the size T1Prep
+The registration of T1Prep up to 0.9.10 (torchreg, the stripped brain onto `Template_05mm_bet`) is
+**not** ported; "T1Prep's" below is that one. The networks take that of the unified segmentation,
+on the whole head, and `CAT_BrainNetFitSize()` zooms it about the centre of the brain until the brain mask of `CAT_BrainNetStrip()` has the size T1Prep
 gives it on the templates (`CAT_BRAINNET_BRAIN_ML`, from `tests/brainnet_reference/fit_size.py`).
 
 **The networks depend on the size of the brain, hardly on its position.** The two registrations
@@ -3999,7 +4005,7 @@ once), against those with T1Prep's own registration:
 
 ### The segmentation (`CAT_BrainNetSegment()`)
 
-A port of T1Prep's `stages/segmentation.py`, which is deepmriprep's: the coarse network, then 18
+A port of `stages/segmentation.py` of T1Prep 0.9.10, which is deepmriprep's: the coarse network, then 18
 patch networks on 27 patches, on T1Prep's working grid (339 x 411 x 339 voxels,
 `CAT_SegmentGridTemplate()`) and nothing else.
 
@@ -4021,13 +4027,13 @@ and 3.0 GB, nearly all of it for the coarse network.
 
 ### The bias field of the networks (`CAT_UnifiedSegBias()`)
 
-T1Prep corrects the bias twice with an N3-like histogram method, before and after the networks.
-None of that is ported. The basis is the segmentation of the networks: the label map of the coarse
+T1Prep up to 0.9.10 corrected the bias twice with an N3-like histogram method, before and after the
+networks ("T1Prep's" below). None of that is ported. The basis is the segmentation of the networks: the label map of the coarse
 network says where white matter is, `CAT_UnifiedSegBias()` makes it uniform, all networks then run
 on the corrected image, and the final label map gives the field that is returned.
 
 `CAT_UnifiedSegBias()` is the bias model of the unified segmentation -- its splines, its prior, its
-steps from coarse to fine, and its solver (`bias_solve()`, split off from `bias_step()` for this) --
+steps from coarse to fine, and its solver (`bias_gauss_newton()`) --
 with known tissue instead of the mixture. It fits the logarithm of the intensity where the label is
 within 0.1 of 3, with Tukey weights that take vessels and wrong labels out. Grey matter is left out:
 its intensity differs between regions. Error of the field (SD of estimated / true field in GM and
@@ -4080,23 +4086,35 @@ A full T1Prep run gives 2.33 mm. Do not mix the results of the two routes in one
 
 With `net` set `CAT_Segment()` runs the networks in place of the unified segmentation, and every
 stage after it (dura, LAS, AMAP, partition, deformation) is the same code: SANLM filter in RAS
-order, `CAT_BrainNetStrip()`, `CAT_BrainNetAffine()` on the unfiltered head, the brain on the
-working grid, `CAT_BrainNetSegment()`. No Python is
-needed. The label map of a 1 mm scan takes 79 s and 3.6 GB on four cores, the filter 18 s of it.
+order, `CAT_BrainNetStrip()`, the registration of the unfiltered head with
+`CAT_BrainNetFitSize()`, the brain on the working grid, `CAT_BrainNetSegment()`. No Python is needed. The label map of a 1 mm scan takes 79 s and 3.6 GB on four cores, the filter 18 s of it.
 
 - The registration has two versions. The working grid lies under the one with the zoom; the
-  shooting, the atlases and the affine maps (`-rp1`) take the one without (`unzoomed`), which fits
-  the templates. Without that the shooting would have to deform the brain by the 5% of the zoom.
+  shooting, the atlases and the affine maps (`-rp1`) take the one without, which fits the
+  templates. Without that the shooting would have to deform the brain by the 5% of the zoom.
 - The deformation is `CAT_VolShoot()` of the grey and white matter of the label map with the
   settings of `deform_shoot`, as the unified segmentation computes its own.
 - The fractions (`-prob`) follow from the label map, which holds two tissues per voxel at most.
 - `-mask` (lesions) and other grids are refused. `-skullstripped 1` takes what holds data for the
   brain.
-- **Against T1Prep's code with the same steps, in grey and white matter** (one scan): 0.09% of the
+- **Against the code of T1Prep 0.9.10 with the same steps, in grey and white matter** (one scan): 0.09% of the
   voxels differ by more than 0.1, Dice 0.998 / 0.999. T1Prep closes the brain mask before the
   networks, which takes away the lowest 3.5 mm of brainstem at the border of the grid; the chain
   keeps them.
 - `test_brainnet.c` (`test_chain`) runs the chain on a phantom with stand-in networks.
+
+**Two rules of T1Prep follow the networks** and not the unified segmentation, whose priors keep
+dura and ventricle walls out:
+
+- `CAT_DuraRim()` (`dura`, `-no-dura`): the skull-strip leaves one or two voxels of dura outside the
+  CSF, which count for CSF and TIV. Found by the order of the layers on a grid of about 1 mm. Not the
+  same as `CAT_DuraRemove()`, which looks for strips labelled *white matter* and needs an atlas. The
+  rule is that of the Python original.
+- `CAT_NoncorticalGm()` (`noncortical_gm`, `-keep-noncortical-gm`): grey matter that is a partial
+  volume of white matter and CSF goes to both by halves, in the fractions only. Label map, surfaces
+  and thickness do not change by construction. It needs `-guard`, which names the ventricles, and is
+  off with `-amap`, as in T1Prep. Voxel by voxel the mask of the Python original on a real brain at
+  0.5 mm.
 
 ## Architecture rules
 

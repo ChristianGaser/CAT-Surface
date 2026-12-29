@@ -699,44 +699,6 @@ int CAT_VolSheetness(const float *src, float *sheetness, float *normal,
     return 0;
 }
 
-/* k-th smallest of a[0..n-1] by Hoare-partition selection.  On return
-   a[0..k-1] <= a[k] <= a[k+1..n-1].  An order statistic is a value, not a
-   position, so this yields what sorting would; qsort() with a comparator call
-   per comparison cost several times the rest of the filter.  No NaN. */
-static float select_kth_float(float *a, int n, int k)
-{
-    int lo = 0, hi = n - 1;
-
-    while (lo < hi)
-    {
-        const float pivot = a[lo + (hi - lo) / 2];
-        int i = lo, j = hi;
-
-        while (i <= j)
-        {
-            while (a[i] < pivot)
-                i++;
-            while (a[j] > pivot)
-                j--;
-            if (i <= j)
-            {
-                const float t = a[i];
-                a[i] = a[j];
-                a[j] = t;
-                i++;
-                j--;
-            }
-        }
-        if (k <= j)
-            hi = j;
-        else if (k >= i)
-            lo = i;
-        else
-            break; /* a[k] equals the pivot and is in place */
-    }
-    return a[k];
-}
-
 /* Median of a[0..n-1], n >= 1, as the sorted middle element(s) would give.
    The oriented median always passes an odd n -- its admission test depends on
    the squared cosine, so neighbours come in antipodal pairs around the centre --

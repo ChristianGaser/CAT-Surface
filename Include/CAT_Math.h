@@ -15,6 +15,7 @@
 #include <memory.h>
 #include <float.h>
 #include <limits.h>
+#include <stddef.h>
 #include "CAT_NiftiLib.h"
 
 #define SQRT2PI 2.506628
@@ -178,6 +179,18 @@ double get_mean_double(double *arr, int n, int exclude_zeros);
  *                       NaN if no finite value is left
  */
 double get_median_double(double *arr, int n, int exclude_zeros);
+
+/**
+ * \brief The k-th smallest of n values, without sorting them.
+ *
+ * \param a (in/out) values, reordered: on return a[0..k-1] are not larger and
+ *                  a[k+1..n-1] not smaller than a[k]; no NaN
+ * \param n (in)     their number, at least 1
+ * \param k (in)     rank, counted from 0
+ * \return a[k]
+ */
+float select_kth_float(float *a, ptrdiff_t n, ptrdiff_t k);
+
 /**
  * \brief Get standard deviation from double array with optional zero exclusion.
  *

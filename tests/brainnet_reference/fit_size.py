@@ -4,7 +4,8 @@ templates under T1Prep's own registration.
 Runs T1Prep up to its affine registration (SANLM, skull-strip, first bias
 correction, registration of the stripped brain) and prints the volume of the mask
 on the templates for each scan and the mean.  Repeat scans of one brain should be
-left out.  Needs an environment in which T1Prep runs, with its networks:
+left out.  Needs T1Prep 0.9.10, the last release with that registration (pip install
+T1Prep==0.9.10), and its networks:
 
     python tests/brainnet_reference/fit_size.py T1.nii.gz [T1.nii.gz ...]
 

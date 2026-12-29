@@ -12,7 +12,6 @@
 
 #include <stdio.h>
 #include <stdlib.h>
-#include <math.h>
 
 #include "ParseArgv.h"
 #include "CAT_ArgvCheck.h"
@@ -24,7 +23,7 @@
 static char *mask_file = NULL;
 static char *prob_file = NULL;
 static char *model_dir = NULL;
-static char *library = NULL;
+static char *onnxruntime_file = NULL;
 static double threshold = 0.5;
 static int n_threads = 0;
 
@@ -39,7 +38,7 @@ static ArgvInfo argTable[] = {
     {"-models", ARGV_STRING, (char *)1, (char *)&model_dir,
      "Folder of the networks (.onnx). Without it the folder is taken from the "
      "environment variable CAT_MODEL_DIR."},
-    {"-onnxruntime", ARGV_STRING, (char *)1, (char *)&library,
+    {"-onnxruntime", ARGV_STRING, (char *)1, (char *)&onnxruntime_file,
      "Shared library of ONNX Runtime, version 1.17 or newer. Without it: the one the "
      "environment variable CAT_ONNXRUNTIME names, else the one in the folder of this "
      "program, else one the system finds."},
@@ -84,7 +83,6 @@ int main(int argc, char *argv[])
     const char *brain_file, *outputs[3];
     nifti_image *hdr = NULL;
     unsigned char *mask;
-    CAT_NetOnnx *onnx;
     CAT_Net net;
     float *img, *out, *prob = NULL;
     double mat[16], vox[3];
@@ -126,11 +124,10 @@ int main(int argc, char *argv[])
         exit(EXIT_FAILURE);
     }
 
-    onnx = CAT_NetOnnxOpen(library, model_dir, n_threads, &net);
-    if (!onnx)
+    if (CAT_NetOnnxOpen(onnxruntime_file, model_dir, n_threads, &net))
         exit(EXIT_FAILURE);
     ret = CAT_BrainNetStrip(img, dims, mat, threshold, &net, mask, prob);
-    CAT_NetOnnxClose(onnx);
+    CAT_NetOnnxClose(&net);
     if (ret)
     {
         fprintf(stderr, "%s: The skull-strip failed: %s.\n", argv[0], why[ret]);

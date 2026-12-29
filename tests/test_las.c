@@ -275,6 +275,22 @@ test_global_mapping(void)
             maxerr = e;
     }
     MU_ASSERT("strength 0 maps through the peaks alone", maxerr < 1e-4);
+
+    /* a grey matter peak 5% too high: with local levels grey matter stays at 2,
+       unless the peak is held */
+    opt.strength = 1.0;
+    opt.peaks[1] = 1.05 * T_GM;
+    for (opt.hold_peaks = 0; opt.hold_peaks < 2; opt.hold_peaks++)
+    {
+        const double want = opt.hold_peaks
+                                ? 1.0 + (T_GM - T_CSF) / (1.05 * T_GM - T_CSF) : 2.0;
+
+        MU_ASSERT("runs", CAT_Las(img, label, NULL, dims, vx, &opt, out, NULL, NULL, NULL, &res) == 0);
+        for (i = 0, maxerr = 0.0; i < NVOX; i++)
+            if (label[i] == 2.0f)
+                maxerr = fmax(maxerr, fabs(3.0 * out[i] - want));
+        MU_ASSERT("where a given peak puts its tissue", maxerr < 0.02);
+    }
     free(img);
     free(label);
     free(out);

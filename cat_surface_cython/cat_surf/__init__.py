@@ -125,6 +125,17 @@ from cat_surf._vol import (
     PARTITION_PARTS,
 )
 
+# --- Stages of CAT_VolSegment, with and without neural networks ---
+from cat_surf._segment import (
+    vol_bias_from_label,
+    vol_brainnet_fit_size,
+    vol_brainnet_segment,
+    vol_brainnet_strip,
+    vol_dura_rim,
+    vol_noncortical_gm,
+    vol_segment_amap,
+)
+
 # --- Registration ---
 from cat_surf._bbreg import (
     bbreg,

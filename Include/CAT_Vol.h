@@ -633,6 +633,19 @@ void keep_largest_cluster(void *data, double thresh, int *dims, int datatype, in
 void fill_holes(void *data, int *dims, double thresh, double fill_value,
                 int datatype);
 /**
+ * \brief Fill the holes of a mask.
+ *
+ * A hole is background that no path over voxel faces connects with the border
+ * of the volume, as in the Python package fill_voids.  fill_holes() keeps the
+ * largest background component over faces and edges instead, and leaves a hole
+ * open that leaks through an edge.
+ *
+ * \param mask (in/out) 0 and 1
+ * \param dims (in)     {nx, ny, nz}, at most INT_MAX voxels
+ * \return 0 on success, 2 if memory ran out
+ */
+int fill_voids(unsigned char *mask, const int dims[3]);
+/**
  * \brief Compute local gradient magnitude and components for a 3D volume.
  *
  * \param src       (in)  input volume float[dims[0]*dims[1]*dims[2]]

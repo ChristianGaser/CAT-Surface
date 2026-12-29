@@ -69,6 +69,9 @@ static ArgvInfo argTable[] = {
     {"-peaks", ARGV_FLOAT, (char *)3, (char *)opt.peaks,
      "Intensity of pure CSF, GM and WM in the image, e.g. pve.mean of the -params file of CAT_VolUnifiedSeg (0: the median of the samples)."},
 
+    {"-hold-peaks", ARGV_CONSTANT, (char *)1, (char *)&opt.hold_peaks,
+     "Scale the local levels of a tissue so that the median of its samples is the peak given with -peaks."},
+
     {"-pure", ARGV_FLOAT, (char *)1, (char *)&opt.pure,
      "Half width of the label window of a pure tissue around 1, 2 and 3."},
 

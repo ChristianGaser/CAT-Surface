@@ -47,10 +47,10 @@ networks_url="${CAT_NETWORKS_URL:-https://github.com/ChristianGaser/T1Prep/relea
 runtime_release=1.23.2
 runtime_url="${CAT_ONNXRUNTIME_URL:-https://github.com/microsoft/onnxruntime/releases/download/v${runtime_release}}"
 runtime_table="\
-Linux onnxruntime-linux-x64-1.23.2.tgz 8309231 1fa4dcaef22f6f7d5cd81b28c2800414350c10116f5fdd46a2160082551c5f9b onnxruntime-linux-x64-1.23.2/lib/libonnxruntime.so.1.23.2 13ab8084954fa4a47c777880180b90810d6020f021441395712b48a75b74c68b
-LinuxARM64 onnxruntime-linux-aarch64-1.23.2.tgz 7254068 7c63c73560ed76b1fac6cff8204ffe34fe180e70d6582b5332ec094810241e5c onnxruntime-linux-aarch64-1.23.2/lib/libonnxruntime.so.1.23.2 648ffa64fbe027ae27139109410900cf776a030dec2dbbac51053318cc44c286
-MacOS onnxruntime-osx-universal2-1.23.2.tgz 42818339 49ae8e3a66ccb18d98ad3fe7f5906b6d7887df8a5edd40f49eb2b14e20885809 ./onnxruntime-osx-universal2-1.23.2/lib/libonnxruntime.1.23.2.dylib 6fee21a0dbcaa98fe082cb4f7ed07ec5def439df36198f47b61dc205e7d2a1fa
-Windows onnxruntime-win-x64-1.23.2.zip 78127794 0b38df9af21834e41e73d602d90db5cb06dbd1ca618948b8f1d66d607ac9f3cd onnxruntime-win-x64-1.23.2/lib/onnxruntime.dll dec964ab1ee36cc9b0ae247d13b376627992fc57dec0454354017ab8fd84f1ea"
+Linux onnxruntime-linux-x64-${runtime_release}.tgz 8309231 1fa4dcaef22f6f7d5cd81b28c2800414350c10116f5fdd46a2160082551c5f9b onnxruntime-linux-x64-${runtime_release}/lib/libonnxruntime.so.${runtime_release} 13ab8084954fa4a47c777880180b90810d6020f021441395712b48a75b74c68b
+LinuxARM64 onnxruntime-linux-aarch64-${runtime_release}.tgz 7254068 7c63c73560ed76b1fac6cff8204ffe34fe180e70d6582b5332ec094810241e5c onnxruntime-linux-aarch64-${runtime_release}/lib/libonnxruntime.so.${runtime_release} 648ffa64fbe027ae27139109410900cf776a030dec2dbbac51053318cc44c286
+MacOS onnxruntime-osx-universal2-${runtime_release}.tgz 42818339 49ae8e3a66ccb18d98ad3fe7f5906b6d7887df8a5edd40f49eb2b14e20885809 ./onnxruntime-osx-universal2-${runtime_release}/lib/libonnxruntime.${runtime_release}.dylib 6fee21a0dbcaa98fe082cb4f7ed07ec5def439df36198f47b61dc205e7d2a1fa
+Windows onnxruntime-win-x64-${runtime_release}.zip 78127794 0b38df9af21834e41e73d602d90db5cb06dbd1ca618948b8f1d66d607ac9f3cd onnxruntime-win-x64-${runtime_release}/lib/onnxruntime.dll dec964ab1ee36cc9b0ae247d13b376627992fc57dec0454354017ab8fd84f1ea"
 
 # The sets that are not of CAT-Templates
 networks_set=networks_onnx
@@ -61,8 +61,7 @@ runtime_set=onnxruntime
 default_sets="shooting_templates atlases_volumes templates_surfaces_32k atlases_surfaces_32k $networks_set $runtime_set"
 
 data_dir=""             # target; empty: data/ beside scripts/
-sets=""                 # sets to download; empty: default_sets
-tmp=""                  # downloads until they are checked, inside data_dir
+tmp=""                  # downloads until they are checked; see need_tmp
 
 die()
 {
@@ -138,15 +137,52 @@ sha256_of()
     sha256 < "$1" | cut -d ' ' -f 1
 }
 
-fetch() # name, file
+# The folder of the downloads. It is made for the first one: a complete data
+# folder may be read-only. It lies in the data folder, so that a file gets to its
+# place in one step.
+need_tmp()
+{
+    [ -z "$tmp" ] || return 0
+    mkdir -p "$data_dir" 2>/dev/null && data_dir="$(cd "$data_dir" && pwd)" &&
+        tmp="$(mktemp -d "${data_dir}/.download.XXXXXX" 2>/dev/null)" ||
+        die "cannot write to ${data_dir}; choose another folder with --data-dir"
+}
+
+fetch() # address, file
 {
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --retry 3 --connect-timeout 30 -o "$2" "${url}/$1"
+        curl -fsSL --retry 3 --connect-timeout 30 -o "$2" "$1"
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -O "$2" "${url}/$1"
+        wget -q -O "$2" "$1"
     else
         die "neither curl nor wget found"
-    fi || die "could not download ${url}/$1"
+    fi || die "could not download $1"
+}
+
+# the archive of a set into ${tmp}/archive, and an empty ${tmp}/unpacked for it
+fetch_archive() # set, address, bytes, SHA-256, release
+{
+    local mb=$((($3 + 500000) / 1000000))
+    if [ "$mb" -eq 0 ]; then mb="<1"; fi
+    need_tmp
+    echo "Downloading $1 (${mb} MB) ..."
+    fetch "$2" "${tmp}/archive"
+    [ "$(sha256_of "${tmp}/archive")" = "$4" ] ||
+        die "${2##*/} is damaged or not that of $5"
+    rm -rf "${tmp}/unpacked"
+    mkdir "${tmp}/unpacked" || die "cannot write to ${tmp}"
+}
+
+# file by file, each in one step: another run may read the folder
+move_unpacked()
+{
+    local path
+    (cd "${tmp}/unpacked" && find . -type f) > "${tmp}/unpacked.txt"
+    while IFS= read -r path; do
+        mkdir -p "${data_dir}/$(dirname "$path")" &&
+            mv -f "${tmp}/unpacked/${path}" "${data_dir}/${path}" ||
+            die "could not write ${data_dir}/${path#./}"
+    done < "${tmp}/unpacked.txt"
 }
 
 # ----------------------------------------------------------------------
@@ -166,10 +202,11 @@ use_release() # templates or networks
         templates) release=$templates_release url=$templates_url sum=$templates_sha256 ;;
         networks) release=$networks_release url=$networks_url sum=$networks_sha256 ;;
     esac
-    for manifest in "${data_dir}/$1.tsv" "${tmp}/$1.tsv"; do
-        [ -f "$manifest" ] && [ "$(sha256_of "$manifest")" = "$sum" ] && return
-    done
-    fetch "$1.tsv" "$manifest"
+    manifest="${data_dir}/$1.tsv"
+    if [ -f "$manifest" ] && [ "$(sha256_of "$manifest")" = "$sum" ]; then return; fi
+    need_tmp
+    manifest="${tmp}/$1.tsv"
+    [ -f "$manifest" ] || fetch "${url}/$1.tsv" "$manifest"
     [ "$(sha256_of "$manifest")" = "$sum" ] ||
         die "$1.tsv from ${url} is not that of release ${release}"
 }
@@ -188,41 +225,21 @@ archive_field() # set, column
 # whether every file of the set is in the folder with its checksum
 is_complete() # set, folder
 {
-    awk -F '\t' -v name="$1.tar.gz" \
-        '$1 == "file" && $4 == name { print $2 " *" $5 }' "$manifest" > "${tmp}/files"
-    [ -s "${tmp}/files" ] && (cd "$2" && sha256 -c "${tmp}/files") >/dev/null 2>&1
+    local sums
+    sums=$(awk -F '\t' -v name="$1.tar.gz" \
+        '$1 == "file" && $4 == name { print $2 " *" $5 }' "$manifest")
+    [ -n "$sums" ] && [ -d "$2" ] &&
+        (cd "$2" && printf '%s\n' "$sums" | sha256 -c) >/dev/null 2>&1
 }
 
 get_set() # set
 {
-    local archive="${tmp}/$1.tar.gz" mb
-    mb=$((($(archive_field "$1" 3) + 500000) / 1000000))
-    if [ "$mb" -eq 0 ]; then mb="<1"; fi
-    echo "Downloading $1 (${mb} MB) ..."
-    fetch "$1.tar.gz" "$archive"
-    [ "$(sha256_of "$archive")" = "$(archive_field "$1" 2)" ] ||
-        die "$1.tar.gz is damaged or not that of release ${release}"
-
-    rm -rf "${tmp}/unpacked"
-    mkdir "${tmp}/unpacked" &&
-        tar -xzf "$archive" -C "${tmp}/unpacked" ||
-        die "could not unpack $1.tar.gz"
+    if is_complete "$1" "$data_dir"; then return; fi
+    fetch_archive "$1" "${url}/$1.tar.gz" "$(archive_field "$1" 3)" "$(archive_field "$1" 2)" \
+        "release ${release}"
+    tar -xzf "${tmp}/archive" -C "${tmp}/unpacked" || die "could not unpack $1.tar.gz"
     is_complete "$1" "${tmp}/unpacked" || die "$1.tar.gz does not hold the files of its set"
-
     move_unpacked
-    rm -f "$archive"
-}
-
-# file by file, each in one step: another run may read the folder
-move_unpacked()
-{
-    local path
-    (cd "${tmp}/unpacked" && find . -type f) > "${tmp}/unpacked.txt"
-    while IFS= read -r path; do
-        mkdir -p "${data_dir}/$(dirname "$path")" &&
-            mv -f "${tmp}/unpacked/${path}" "${data_dir}/${path}" ||
-            die "could not write ${data_dir}/${path#./}"
-    done < "${tmp}/unpacked.txt"
 }
 
 # ----------------------------------------------------------------------
@@ -248,9 +265,9 @@ use_runtime()
         *) return 1 ;;
     esac
     library="${runtime_set}/${runtime_system}/${library}"
-    # shellcheck disable=SC2046 # the fields have no spaces
-    set -- $(printf '%s\n' "$runtime_table" | awk -v s="$runtime_system" '$1 == s')
-    runtime_archive=$2 runtime_bytes=$3 runtime_sha256=$4 runtime_member=$5 library_sha256=$6
+    read -r _ runtime_archive runtime_bytes runtime_sha256 runtime_member library_sha256 <<END
+$(printf '%s\n' "$runtime_table" | grep "^${runtime_system} ")
+END
 }
 
 is_library() # file
@@ -258,46 +275,40 @@ is_library() # file
     [ -f "$1" ] && [ "$(sha256_of "$1")" = "$library_sha256" ]
 }
 
-# archive, folder, files: the archives hold far more than the library, that for
-# Windows 380 MB of debugging symbols
-unpack_some()
+# some files of ${tmp}/archive into a folder: the archives hold far more than the
+# library, that for Windows 380 MB of debugging symbols
+unpack_runtime() # folder, files
 {
-    local archive="$1" dir="$2"
-    shift 2
-    case "$archive" in
+    local dir="$1"
+    shift
+    case "$runtime_archive" in
         *.zip)
             if command -v unzip >/dev/null 2>&1; then
-                unzip -q "$archive" "$@" -d "$dir"
+                unzip -q "${tmp}/archive" "$@" -d "$dir"
             else
-                bsdtar -xf "$archive" -C "$dir" "$@" # MSYS2 has it for its packages
+                bsdtar -xf "${tmp}/archive" -C "$dir" "$@" # MSYS2 has it for its packages
             fi ;;
-        *) tar -xzf "$archive" -C "$dir" "$@" ;;
+        *) tar -xzf "${tmp}/archive" -C "$dir" "$@" ;;
     esac
 }
 
 get_runtime()
 {
-    local archive top new="${tmp}/unpacked/${library%/*}"
+    local new raw top="${runtime_member%/lib/*}"
     if is_library "${data_dir}/${library}"; then return; fi
 
-    archive="${tmp}/${runtime_archive}"
-    top="${runtime_member%/lib/*}"
-    echo "Downloading ${runtime_set} ($(((runtime_bytes + 500000) / 1000000)) MB) ..."
-    url=$runtime_url
-    fetch "$runtime_archive" "$archive"
-    [ "$(sha256_of "$archive")" = "$runtime_sha256" ] ||
-        die "${runtime_archive} is damaged or not that of ONNX Runtime ${runtime_release}"
-    rm -rf "${tmp}/unpacked" "${tmp}/runtime"
-    mkdir -p "$new" "${tmp}/runtime" &&
-        unpack_some "$archive" "${tmp}/runtime" "$runtime_member" "${top}/LICENSE" \
-            "${top}/ThirdPartyNotices.txt" &&
-        mv "${tmp}/runtime/${runtime_member}" "${tmp}/unpacked/${library}" &&
-        mv "${tmp}/runtime/${top}/LICENSE" "${tmp}/runtime/${top}/ThirdPartyNotices.txt" "$new" ||
+    fetch_archive "$runtime_set" "${runtime_url}/${runtime_archive}" "$runtime_bytes" \
+        "$runtime_sha256" "ONNX Runtime ${runtime_release}"
+    raw="${tmp}/runtime"
+    new="${tmp}/unpacked/${library%/*}"
+    mkdir -p "$raw" "$new" &&
+        unpack_runtime "$raw" "$runtime_member" "${top}/LICENSE" "${top}/ThirdPartyNotices.txt" &&
+        mv "${raw}/${runtime_member}" "${tmp}/unpacked/${library}" &&
+        mv "${raw}/${top}/LICENSE" "${raw}/${top}/ThirdPartyNotices.txt" "$new" ||
         die "could not unpack ${runtime_archive}"
     is_library "${tmp}/unpacked/${library}" ||
         die "${runtime_archive} does not hold the library of ONNX Runtime ${runtime_release}"
     move_unpacked
-    rm -f "$archive"
 }
 
 # ----------------------------------------------------------------------
@@ -355,7 +366,7 @@ get_sets() # templates or networks, sets
         esac
     done
     for name in "$@"; do
-        is_complete "$name" "$data_dir" || get_set "$name"
+        get_set "$name"
     done
     if [ "$manifest" != "${data_dir}/${kind}.tsv" ]; then
         mv -f "$manifest" "${data_dir}/${kind}.tsv" ||
@@ -363,9 +374,24 @@ get_sets() # templates or networks, sets
     fi
 }
 
+list_all()
+{
+    tmp="$(mktemp -d)" || die "could not make a temporary folder"
+    use_release templates
+    echo "CAT-Templates ${release}; * = downloaded by default"
+    list_sets
+    use_release networks
+    echo "Networks ${release}"
+    list_sets
+    if use_runtime; then
+        echo "ONNX Runtime ${runtime_release} for ${runtime_system}"
+        list_set "$runtime_set" "$runtime_bytes"
+    fi
+}
+
 main()
 {
-    local all=0 list=0 networks=0 runtime=0 name templates=""
+    local all=0 list=0 networks=0 runtime=0 name sets="" templates=""
 
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -393,17 +419,7 @@ main()
     trap 'exit 143' TERM
 
     if [ $list -eq 1 ]; then
-        tmp="$(mktemp -d)" || die "could not make a temporary folder"
-        use_release templates
-        echo "CAT-Templates ${release}; * = downloaded by default"
-        list_sets
-        use_release networks
-        echo "Networks ${release}"
-        list_sets
-        if use_runtime; then
-            echo "ONNX Runtime ${runtime_release} for ${runtime_system}"
-            list_set "$runtime_set" "$runtime_bytes"
-        fi
+        list_all
         exit 0
     fi
 
@@ -414,10 +430,7 @@ main()
                 die "ONNX Runtime ${runtime_release} has no library for $(uname -s) on $(uname -m)" ;;
     esac
 
-    mkdir -p "$data_dir" 2>/dev/null && data_dir="$(cd "$data_dir" && pwd)" &&
-        tmp="$(mktemp -d "${data_dir}/.download.XXXXXX" 2>/dev/null)" ||
-        die "cannot write to ${data_dir}; choose another folder with --data-dir"
-
+    [ ! -d "$data_dir" ] || data_dir="$(cd "$data_dir" && pwd)"
     if [ $all -eq 1 ]; then
         use_release templates
         sets="$(all_sets | tr '\n' ' ') $networks_set $runtime_set"

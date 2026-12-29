@@ -13,7 +13,6 @@
 #define _CAT_BRAINNET_H_
 
 #include "CAT_Net.h"
-#include "CAT_UnifiedSeg.h"
 
 #ifdef __cplusplus
 extern "C"
@@ -51,7 +50,7 @@ extern "C"
                           double threshold, const CAT_Net *net, unsigned char *mask,
                           float *prob);
 
-/** Volume in ml of a brain mask on the templates under CAT_BrainNetAffine():
+/** Volume in ml of a brain mask on the templates after CAT_BrainNetFitSize():
     the mean of T1Prep's registration over 12 brains
     (tests/brainnet_reference/fit_size.py).  The segmentation networks know
     brains of this size: with those 5% larger along every axis they find 4%
@@ -64,38 +63,29 @@ extern "C"
 #define CAT_BRAINNET_SCALE_MAX 1.05
 
     /**
-     * \brief Register an image for the segmentation networks.
+     * \brief Give a brain the size the segmentation networks know.
      *
-     * The affine registration of the unified segmentation, on the whole head
-     * and with the settings of CAT_Segment(), followed by one zoom about the
-     * centre of the brain that gives the brain mask the size T1Prep's own
+     * Scales an affine registration about the centre of the brain, by one
+     * factor for all axes, until the brain mask has the volume T1Prep's own
      * registration gives it (CAT_BRAINNET_BRAIN_ML).  T1Prep registers the
-     * stripped brain to a tighter template and leaves brains about 5% smaller
-     * along every axis, which the networks were made for.
+     * stripped brain to a tighter template than the unified segmentation and
+     * leaves brains about 5% smaller along every axis, which the networks were
+     * made for.
      *
-     * \param img       (in)  image as it came, with the head, x fastest;
-     *                        voxels that are not finite count as 0
-     * \param dims      (in)  its dimensions
-     * \param mat       (in)  its voxel-to-world matrix (row-major, 0-based)
-     * \param mask      (in)  brain mask on its grid, from CAT_BrainNetStrip()
-     * \param templates (in)  the six-class templates of CAT_UnifiedSeg()
-     * \param tdims     (in)  their dimensions
-     * \param tmat      (in)  their voxel-to-world matrix
-     * \param n_threads (in)  worker threads; <= 0: the library default
-     * \param affine    (out) from image to template millimetres, row-major
-     * \param unzoomed  (out) optional (NULL): the same without the zoom, for
-     *                        what is matched to the templates themselves, such
-     *                        as the shooting
-     * \param scale     (out) optional (NULL): the factor of the zoom; one of
-     *                        its bounds if the mask asks for more
-     * \return 0 on success, 1 for invalid arguments, 2 if memory ran out, 3
-     *         if the registration failed, 4 if the mask is empty
+     * \param mask   (in)  brain mask, x fastest, from CAT_BrainNetStrip()
+     * \param dims   (in)  its dimensions
+     * \param mat    (in)  its voxel-to-world matrix (row-major, 0-based)
+     * \param affine (in)  registration from its world to template millimetres,
+     *                     from CAT_UnifiedSegAffine(); what is matched to the
+     *                     templates themselves, such as the shooting, still
+     *                     needs this one
+     * \param scaled (out) affine with the scale; may be affine
+     * \param scale  (out) the factor along every axis; one of its bounds if
+     *                     the mask asks for more
+     * \return 0 on success, 4 if the mask is empty
      */
-    int CAT_BrainNetAffine(const float *img, const int dims[3], const double mat[16],
-                           const unsigned char *mask,
-                           const float *const templates[CAT_SHOOT_NTEMPLATES],
-                           const int tdims[3], const double tmat[16], int n_threads,
-                           double affine[16], double unzoomed[16], double *scale);
+    int CAT_BrainNetFitSize(const unsigned char *mask, const int dims[3], const double mat[16],
+                            const double affine[16], double scaled[16], double *scale);
 
 /** Dimensions of T1Prep's working grid, the only one CAT_BrainNetSegment()
     takes: what CAT_SegmentGridTemplate() makes of CAT's 1.5 mm templates at
@@ -123,27 +113,26 @@ extern "C"
      * A port of T1Prep's stages/segmentation.py, whose result it gives up to
      * the last digits for the same image; T1Prep corrects the bias otherwise.
      *
-     * \param brain     (in)  skull-stripped image on the working grid, x
-     *                        fastest and with its axes towards right, anterior
-     *                        and superior; 0 outside the brain
-     * \param mask      (in)  optional (NULL): the label is 0 where it is 0
-     * \param dims      (in)  its dimensions, those of the working grid
-     * \param vx        (in)  its voxel size in mm
-     * \param biasfwhm  (in)  smoothness of the bias field as a FWHM in mm
-     *                        (CAT_USEG_LABEL_FWHM); 0: brain is corrected
-     *                        already
-     * \param n_threads (in)  worker threads of the bias correction; <= 0: the
-     *                        library default
-     * \param net       (in)  runs the networks
-     * \param label     (out) label map with partial volumes: 0 background, 1
-     *                        CSF, 2 GM, 3 WM
-     * \param bias      (out) optional (NULL): the bias field, which brain is to
-     *                        be multiplied by; 1 with biasfwhm 0
+     * \param brain        (in)  skull-stripped image on the working grid, x
+     *                           fastest and with its axes towards right,
+     *                           anterior and superior; 0 outside the brain
+     * \param mask         (in)  optional (NULL): the label is 0 where it is 0
+     * \param dims         (in)  its dimensions, those of the working grid
+     * \param vx           (in)  its voxel size in mm
+     * \param correct_bias (in)  1: estimate the bias field and correct it; 0:
+     *                           brain is corrected already
+     * \param n_threads    (in)  worker threads of the bias correction; <= 0:
+     *                           the library default
+     * \param net          (in)  runs the networks
+     * \param label        (out) label map with partial volumes: 0 background,
+     *                           1 CSF, 2 GM, 3 WM
+     * \param bias         (out) optional (NULL): the bias field, which brain is
+     *                           to be multiplied by; 1 without correct_bias
      * \return 0 on success, 1 for invalid arguments, 2 if memory ran out, 3
      *         if a network failed, 4 if there is no brain in the image
      */
     int CAT_BrainNetSegment(const float *brain, const unsigned char *mask, const int dims[3],
-                            const double vx[3], double biasfwhm, int n_threads,
+                            const double vx[3], int correct_bias, int n_threads,
                             const CAT_Net *net, float *label, float *bias);
 
 #ifdef __cplusplus

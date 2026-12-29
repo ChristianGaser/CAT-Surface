@@ -19,9 +19,6 @@ extern "C"
 {
 #endif
 
-    /** An open ONNX Runtime and the folder of its models. */
-    typedef struct CAT_NetOnnx CAT_NetOnnx;
-
     /**
      * \brief Open ONNX Runtime, version 1.17 or newer.
      *
@@ -34,20 +31,19 @@ extern "C"
      *                        "python -m t1prep.nn.onnx_graph" writes them
      * \param n_threads (in)  threads per network; <= 0: the default of libCAT.
      *                        The result does not depend on it.
-     * \param net       (out) runs the networks; net->ctx is the return value
-     * \return the open library, or NULL with a message on stderr
+     * \param net       (out) runs the networks, until CAT_NetOnnxClose()
+     * \return 0 on success, 1 with a message on stderr
      */
-    CAT_NetOnnx *CAT_NetOnnxOpen(const char *library, const char *model_dir, int n_threads,
-                                 CAT_Net *net);
+    int CAT_NetOnnxOpen(const char *library, const char *model_dir, int n_threads, CAT_Net *net);
 
     /**
-     * \brief Release what CAT_NetOnnxOpen() returned.
+     * \brief Release what CAT_NetOnnxOpen() opened.
      *
      * The library stays loaded until the process ends.
      *
-     * \param o (in) the return value of CAT_NetOnnxOpen(), or NULL
+     * \param net (in/out) from CAT_NetOnnxOpen(); with ctx NULL nothing happens
      */
-    void CAT_NetOnnxClose(CAT_NetOnnx *o);
+    void CAT_NetOnnxClose(CAT_Net *net);
 
 #ifdef __cplusplus
 }
