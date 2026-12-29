@@ -134,6 +134,7 @@ from cat_surf._segment import (
     vol_dura_rim,
     vol_noncortical_gm,
     vol_segment_amap,
+    vol_vessels,
 )
 
 # --- Registration ---

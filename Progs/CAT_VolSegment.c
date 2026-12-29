@@ -42,6 +42,7 @@ static char *report_file = NULL;
 static char *params_file = NULL;
 static char *atlas_file = NULL;
 static char *guard_file = NULL;
+static char *vessel_file = NULL;
 static char *deform_tpl_file = NULL;
 static char *mask_file = NULL;
 static char *model_dir = NULL;
@@ -86,6 +87,9 @@ static ArgvInfo argTable[] = {
      "Atlas with the numbering of FreeSurfer's aseg (T1Prep's IBSR.nii.gz): it names\n\t\t\tthe structures for -lh and -rh.  Without them the partition still runs\n\t\t\tand -report holds its summary."},
     {"-guard", ARGV_STRING, (char *)1, (char *)&guard_file,
      "Neuromorphometrics atlas: it locates the grey matter no fill of -lh and -rh\n\t\t\tmay enter."},
+    {"-vessels", ARGV_STRING, (char *)1, (char *)&vessel_file,
+     "Vessel atlas (cat_angiogram.nii.gz of CAT-Templates): blood vessels labelled grey "
+     "or white matter become CSF. It needs -atlas."},
     {"-deform-template", ARGV_STRING, (char *)1, (char *)&deform_tpl_file,
      "Template_0 of the deformation (a series by _0_, or all five,\n\t\t\tcomma-separated), GM and WM first.  Without it: the Template_*_GS\n\t\t\tseries next to a Template_*_GS_6class series, else the GM and WM of\n\t\t\tthe six-class templates."},
 
@@ -159,6 +163,9 @@ runs its stages:\n\
   4. with -atlas: the partition into the two hemisphere maps the surface tools\n\
      start from (CAT_VolPartition), on voxels of -vox mm.\n\
 \n\
+With -atlas and -vessels, blood vessels labelled grey or white matter become\n\
+CSF after stage 2, which runs then.\n\
+\n\
 With -models the networks of T1Prep (deepmriprep) take the place of stage 1:\n\
 \n\
     %s -models data/networks_onnx -label p0.nii \\\n\
@@ -203,6 +210,7 @@ int main(int argc, char *argv[])
     float *jac = NULL;
     unsigned char *prob = NULL, *mask = NULL;
     unsigned short *atlas = NULL, *guard = NULL;
+    float *vessels = NULL;
     double mat[16], vox[3], ovox[3], tvox[3];
     int dims[3], d2[3], k, ret, need_deform, need_warp, need_tissue, nvol = 1;
     CAT_Net net = {NULL, NULL};
@@ -226,6 +234,8 @@ int main(int argc, char *argv[])
         cat_usage_error(argv[0], &usage, "-lh and -rh need -atlas");
     if (guard_file && !atlas_file)
         cat_usage_error(argv[0], &usage, "-guard needs -atlas");
+    if (vessel_file && !atlas_file)
+        cat_usage_error(argv[0], &usage, "-vessels needs -atlas");
     if (no_las && !opts.amap && !las_file)
         cat_usage_error(argv[0], &usage,
                         "-no-las needs -amap or -las: without them no local normalisation runs");
@@ -329,6 +339,13 @@ int main(int argc, char *argv[])
             if (!guard)
                 exit(EXIT_FAILURE);
             priors.guard = guard;
+        }
+        if (vessel_file)
+        {
+            vessels = CAT_SegmentIOReadMap(vessel_file, priors.vdims, priors.v_world2vox);
+            if (!vessels)
+                exit(EXIT_FAILURE);
+            priors.vessels = vessels;
         }
     }
     if (mask_file)
@@ -488,6 +505,7 @@ int main(int argc, char *argv[])
     }
     free(atlas);
     free(guard);
+    free(vessels);
     free(mask);
     free(label);
     free(prob);

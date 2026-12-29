@@ -4116,6 +4116,55 @@ dura and ventricle walls out:
   off with `-amap`, as in T1Prep. Voxel by voxel the mask of the Python original on a real brain at
   0.5 mm.
 
+**Blood vessels** (`CAT_Vessels()`, `-vessels cat_angiogram.nii.gz`, with either stage 1, needs
+`-atlas`): vessels labelled grey or white matter become CSF after LAS and before AMAP and the
+partition. Four terms on a grid of about 1 mm (header): the vessel atlas, the way to the white
+matter through the tissue times how bright the voxel is, whether it is brighter than white matter,
+and the label. It replaces nothing: `blood_vessel_correction_pve_float()` before PBT sees the label
+map alone and lowers white matter that is cut off.
+
+- **Data.** Ten people with a T1 and angiograms of arteries and veins at 3 T (Midnight Scan Club,
+  OpenNeuro ds000224, CC0), and nine at 7 T with vessels labelled by hand (Zenodo 3401388, "the
+  Schneider data"). Weights fitted on the ten and three of the nine (`sub-02`, `-03`, `-05`), the
+  threshold chosen on two of each.
+- **Tissue in vessels that is removed / grey matter more than 1 mm from a vessel that is lost**:
+
+| | T1Prep 0.9.10 (`vessels.py`) | CAT26 (`cat_vol_partvol`) | here |
+| --- | --- | --- | --- |
+| 7 T, `sub-02` | 15% / 0.1 ml | 56% / 4.6 ml | 65% / 1.4 ml |
+| 7 T, `sub-03` | 14% / 0.1 ml | 46% / 7.5 ml | 68% / 1.5 ml |
+| 7 T, not fitted (`sub-06`, `-07`) | 8%, 20% / 0.1, 0.3 ml | | 59%, 71% / 1.2, 2.2 ml |
+| 7 T MP2RAGE, not fitted (`sub-001`, `-013`) | 12%, 8% / 0 ml | | 29%, 34% / 0.5, 0.3 ml |
+| 3 T, `MSC01` | 0.3% / 0.1 ml | 2% / 0.9 ml, `NBVC` 11% / 3.7 ml | 22% / 1.3 ml |
+
+  CAT26 is its own code run in Octave on our label map and LAS image. At 3 T it does not apply what
+  it finds (median intensity below 0.75).
+- **The atlas decides at 3 T**, where vessels are as bright as grey matter and most of the volume is
+  sinuses: average precision 0.20 without an atlas, 0.33 with `cat_bloodvessels` (arteries), 0.47
+  with the angiograms (gradient boosting on 26 features, each person left out). Mirrored to be
+  symmetric it is worse (0.39 against 0.44 alone): the right transverse sinus is the larger one.
+- **Tried and left out**: Frangi's vesselness at five scales, CAT12's divergence, texture, distance
+  to white matter by itself, the largest distance nearby, hysteresis. None adds more than 0.01 to
+  the average precision on both kinds of data.
+- **Where the atlas is wrong** a rim of occipital cortex or cerebellum goes: a person whose sinus is
+  small on one side. 0.3 to 3.8 ml of 560 to 750 ml of cortex on six scans.
+- **Thickness.** 7 T `sub-02`, `-03`, `-06`, `-07` through the whole chain (networks, no AMAP),
+  against the same label maps without the hand-labelled vessels, means of the four:
+
+| | bias (mm) | MAE | more than 0.5 mm too thick / too thin |
+| --- | --- | --- | --- |
+| within 3 mm of a labelled vessel (6 to 10% of the vertices), vessels kept | +0.044 | 0.172 | 3.8% / 3.9% |
+| ... removed | -0.011 | 0.130 | 1.6% / 1.4% |
+| elsewhere, vessels kept | 0.000 | 0.036 | 0.06% / 0.46% |
+| ... removed | -0.011 | 0.037 | 0.21% / 0.30% |
+
+  The spots elsewhere that got too thick are sulci which the barrier of PBT opened before and does
+  not now, several mm from any voxel that changed: its gate follows the mean thickness of the brain
+  and tips over with small changes anywhere (0.47% on `sub-03`, 0.01% on `sub-02`).
+- The atlas needs the deformation. Placed by the affine registration it finds 50% instead of 65% on
+  `sub-02`, and takes more cortex.
+- `test_vessels.c`.
+
 ## Architecture rules
 
 1. **Library-first:** All non-trivial logic belongs in `Lib/`, not `Progs/`.

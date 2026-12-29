@@ -556,7 +556,7 @@ float *CAT_SegmentIOReadInverseDeformation(const char *file, const nifti_image *
 }
 
 /**
- * \brief Read a label atlas as unsigned 16-bit labels.
+ * \brief Read an atlas with values such as probabilities.
  *
  * \param file      (in)  NIfTI file
  * \param adims     (out) its dimensions
@@ -564,30 +564,16 @@ float *CAT_SegmentIOReadInverseDeformation(const char *file, const nifti_image *
  *                        A warning is printed if the header has neither
  *                        sform nor qform, since the atlas cannot be placed
  *                        then
- * \return the labels (free() them), or NULL with a message on stderr
+ * \return the values (free() them), or NULL with a message on stderr
  */
-unsigned short *CAT_SegmentIOReadAtlas(const char *file, int adims[3], double world2vox[16])
+float *CAT_SegmentIOReadMap(const char *file, int adims[3], double world2vox[16])
 {
     nifti_image *ahdr = NULL;
     float *a = CAT_SegmentIORead(file, adims, NULL, &ahdr);
-    unsigned short *a16;
-    size_t an, i;
     int r, c;
 
     if (!a)
         return NULL;
-    an = (size_t)adims[0] * adims[1] * adims[2];
-    a16 = (unsigned short *)malloc(sizeof(unsigned short) * an);
-    if (!a16)
-    {
-        fprintf(stderr, "Memory allocation error reading %s.\n", file);
-        free(a);
-        nifti_image_free(ahdr);
-        return NULL;
-    }
-    for (i = 0; i < an; i++)
-        a16[i] = (a[i] > 0.0f && a[i] < 65535.5f) ? (unsigned short)floor(a[i] + 0.5f) : 0;
-    free(a);
     if (world2vox)
     {
         if (ahdr->sform_code <= 0 && ahdr->qform_code <= 0)
@@ -598,6 +584,32 @@ unsigned short *CAT_SegmentIOReadAtlas(const char *file, int adims[3], double wo
                 world2vox[4 * r + c] = (double)ahdr->sto_ijk.m[r][c];
     }
     nifti_image_free(ahdr);
+    return a;
+}
+
+/**
+ * \brief Read a label atlas as unsigned 16-bit labels.
+ *
+ * \param file      (in)  NIfTI file
+ * \param adims     (out) its dimensions
+ * \param world2vox (out) as CAT_SegmentIOReadMap()
+ * \return the labels (free() them), or NULL with a message on stderr
+ */
+unsigned short *CAT_SegmentIOReadAtlas(const char *file, int adims[3], double world2vox[16])
+{
+    float *a = CAT_SegmentIOReadMap(file, adims, world2vox);
+    unsigned short *a16;
+    size_t an, i;
+
+    if (!a)
+        return NULL;
+    an = (size_t)adims[0] * adims[1] * adims[2];
+    a16 = (unsigned short *)malloc(sizeof(unsigned short) * an);
+    if (!a16)
+        fprintf(stderr, "Memory allocation error reading %s.\n", file);
+    for (i = 0; a16 && i < an; i++)
+        a16[i] = (a[i] > 0.0f && a[i] < 65535.5f) ? (unsigned short)floor(a[i] + 0.5f) : 0;
+    free(a);
     return a16;
 }
 

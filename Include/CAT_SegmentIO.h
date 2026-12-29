@@ -216,7 +216,7 @@ extern "C"
                                                const char *name);
 
     /**
-     * \brief Read a label atlas as unsigned 16-bit labels.
+     * \brief Read an atlas with values such as probabilities.
      *
      * \param file      (in)  NIfTI file
      * \param adims     (out) its dimensions
@@ -225,6 +225,17 @@ extern "C"
      *                        warning is printed if the header has neither
      *                        sform nor qform, since the atlas cannot be
      *                        placed then
+     * \return the values (free() them), or NULL, with a message on stderr,
+     *         if the file cannot be read
+     */
+    float *CAT_SegmentIOReadMap(const char *file, int adims[3], double world2vox[16]);
+
+    /**
+     * \brief Read a label atlas as unsigned 16-bit labels.
+     *
+     * \param file      (in)  NIfTI file
+     * \param adims     (out) its dimensions
+     * \param world2vox (out) as CAT_SegmentIOReadMap()
      * \return the labels, rounded, 0 for values outside 1..65535 (free()
      *         them), or NULL, with a message on stderr, if the file cannot
      *         be read or memory ran out

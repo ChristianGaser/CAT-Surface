@@ -55,7 +55,7 @@ save_hemi=0             # keep the hemisphere maps after the surfaces
 networks=0              # neural networks instead of the unified segmentation
 use_amap=""             # AMAP after LAS; empty: 1, with the networks 0
 correct_folding=1       # folding correction of the thickness
-vessel=1                # blood-vessel correction before PBT
+vessel=1                # blood vessels: out of the label map, and correction before PBT
 pre_fwhm=2              # smoothing before marching cubes, mm
 median_filter=1         # median-filter passes of PBT and marching cubes
 nii_ext=nii             # extension of the volumes written: nii or nii.gz
@@ -240,7 +240,8 @@ Options:
                         atlases_surfaces_32k. [default: ${atlas_surf}]
   --no-atlas-surf       No surface atlases.
   --no-correct-folding  Thickness without the folding correction.
-  --no-vessel           No blood-vessel correction before PBT.
+  --no-vessel           Keep blood vessels labelled as brain tissue, and no
+                        blood-vessel correction before PBT.
   --pre-fwhm <mm>       Smoothing before marching cubes. [default: ${pre_fwhm}]
   --median-filter <n>   Median-filter passes against topology artefacts.
                         [default: ${median_filter}]
@@ -263,6 +264,8 @@ The data folder needs:
   templates_MNI152NLin2009cAsym/Template_[0-4]_GS.nii.gz   (six classes; or
       CAT12's Template_[0-4]_GS_6class.nii beside its Template_[0-4]_GS.nii)
   templates_MNI152NLin2009cAsym/IBSR.nii.gz, Neuromorphometrics.nii.gz
+  templates_MNI152NLin2009cAsym/cat_angiogram.nii.gz   (optional: without it
+      blood vessels labelled as brain tissue stay)
   templates_surfaces_32k/{lh,rh}.{central,sphere}.freesurfer.gii
   atlases_surfaces_32k/{lh,rh}.<atlas>.annot
 
@@ -516,6 +519,9 @@ look_for_data()
         atlas_ibsr=$(find_nifti "${tpl_dir}/IBSR") || missing+=("${tpl_dir}/IBSR.nii.gz")
         atlas_guard=$(find_nifti "${tpl_dir}/Neuromorphometrics") ||
             missing+=("${tpl_dir}/Neuromorphometrics.nii.gz")
+        # newer than the other atlases: a folder without it does as before
+        atlas_vessels=""
+        [ $vessel -eq 0 ] || atlas_vessels=$(find_nifti "${tpl_dir}/cat_angiogram") || :
     fi
 
     atlases=()
@@ -893,6 +899,7 @@ process_image()
             cmd+=(-lh "${mri}/lh.seg.${name}.${nii_ext}"
                   -rh "${mri}/rh.seg.${name}.${nii_ext}"
                   -atlas "$atlas_ibsr" -guard "$atlas_guard")
+            [ -z "$atlas_vessels" ] || cmd+=(-vessels "$atlas_vessels")
         fi
         if [ $save_mwp -eq 1 ]; then
             cmd+=(-mwp1 "${mri}/mwp1${name}.${nii_ext}"

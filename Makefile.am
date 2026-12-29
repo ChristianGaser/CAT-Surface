@@ -374,6 +374,7 @@ noinst_HEADERS = \
     Include/CAT_NetOnnx.h \
     Include/CAT_NiftiLib.h \
     Include/CAT_NoncorticalGm.h \
+    Include/CAT_Vessels.h \
     Include/CAT_MarchingCubes.h \
     Include/CAT_SafeAlloc.h \
     Include/CAT_ArgvCheck.h \
@@ -494,6 +495,7 @@ libCAT_la_SOURCES = \
     Lib/CAT_NetOnnx.c \
     Lib/CAT_NiftiLib.c \
     Lib/CAT_NoncorticalGm.c \
+    Lib/CAT_Vessels.c \
     Lib/CAT_Sanlm.c \
     Lib/CAT_Ornlm.c \
     Lib/CAT_OrnlmAdaptive.c \

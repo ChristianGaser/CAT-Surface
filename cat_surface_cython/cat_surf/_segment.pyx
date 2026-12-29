@@ -456,3 +456,57 @@ def vol_noncortical_gm(label, atlas, voxelsize):
     if rc:
         raise MemoryError("vol_noncortical_gm")
     return mask
+
+
+def vol_vessels(volume, label, atlas, voxelsize):
+    """
+    Find blood vessels a label map calls grey or white matter
+    (``CAT_Vessels``).
+
+    Arteries can be brighter than white matter, veins and sinuses are often as
+    bright as grey matter.  The cortex beside them comes out too thick.
+
+    Parameters
+    ----------
+    volume : array_like, (X, Y, Z)
+        The locally normalised image: CSF 1/3, GM 2/3, WM 1, as from
+        :func:`vol_las`.
+    label : array_like, (X, Y, Z)
+        Its label map: 0 background, 1 CSF, 2 GM, 3 WM.
+    atlas : array_like, (X, Y, Z)
+        How often there is a vessel at a place, 0 to 1: the atlas
+        ``cat_angiogram`` of CAT-Templates on this grid.
+    voxelsize : sequence of 3 floats
+        Voxel size in mm.
+
+    Returns
+    -------
+    mask : ndarray, (X, Y, Z), uint8
+        1 in the vessels labelled as tissue.
+    info : dict
+        ``ml``, their volume, and ``wm_ml``, the part labelled white matter.
+    """
+    cdef int dims[3]
+    cdef double vx[3]
+    cdef int k, rc
+    cdef C.CAT_VesselResult res
+
+    vol, lab = _real_volume(volume, "volume"), _real_volume(label, "label")
+    prior = _real_volume(atlas, "atlas")
+    if vol.shape != lab.shape or vol.shape != prior.shape:
+        raise ValueError("volume, label and atlas must be on one grid: "
+                         f"{vol.shape}, {lab.shape} and {prior.shape}")
+    vs = _voxel_size(voxelsize)
+    for k in range(3):
+        dims[k] = vol.shape[k]
+        vx[k] = vs[k]
+    mask = np.empty(vol.shape, dtype=np.uint8, order="F")
+    rc = C.CAT_Vessels(<const float *>cnp.PyArray_DATA(vol),
+                       <const float *>cnp.PyArray_DATA(lab),
+                       <const float *>cnp.PyArray_DATA(prior), dims, vx,
+                       <unsigned char *>cnp.PyArray_DATA(mask), &res)
+    if rc == 1:
+        raise ValueError("vol_vessels: libCAT refused its arguments")
+    if rc:
+        raise MemoryError("vol_vessels")
+    return mask, {"ml": res.ml, "wm_ml": res.wm_ml}

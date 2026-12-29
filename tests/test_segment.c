@@ -764,6 +764,54 @@ test_chain(void)
         out = NULL;
     }
 
+    /* --- the same with an atlas that says there are vessels everywhere on one
+           side: label map, normalised image and volumes follow CAT_Vessels() --- */
+    {
+        float *everywhere = (float *)malloc(sizeof(float) * NT);
+        float *here = (float *)malloc(sizeof(float) * NI);
+        unsigned char *gone = (unsigned char *)malloc(NI);
+        CAT_SegmentResult vres;
+        CAT_VesselResult found;
+        size_t n_gone = 0, wrong = 0;
+
+        for (i = 0; i < NT; i++)
+            everywhere[i] = (atlas[i] == 3) ? 1.0f : 0.0f;
+        pr.vessels = everywhere;
+        memcpy(pr.vdims, pr.adims, sizeof(pr.vdims));
+        memcpy(pr.v_world2vox, pr.a_world2vox, sizeof(pr.v_world2vox));
+        rc = CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, label, prob, NULL, las, NULL, NULL,
+                         NULL, &vres);
+        MU_ASSERT("the chain with a vessel atlas runs", rc == 0);
+        CAT_VesselAtlasToImage(everywhere, pr.vdims, pr.v_world2vox, mm, NI, here);
+        MU_ASSERT("so does the step by itself",
+                  CAT_Vessels(rlas, rlabel, here, idims, ivox, gone, &found) == 0);
+        for (i = 0; i < NI; i++)
+        {
+            n_gone += gone[i];
+            wrong += gone[i] ? (label[i] != 1.0f || las[i] > 1.0f / 3.0f || prob[i] || prob[NI + i])
+                             : (label[i] != rlabel[i] || las[i] != rlas[i] ||
+                                prob[i] != rpve[i] || prob[2 * NI + i] != rpve[2 * NI + i]);
+        }
+        MU_ASSERT("vessels became CSF, and nothing else changed", n_gone > 100 && wrong == 0);
+        MU_ASSERT("the result says how much",
+                  !rc && vres.vessels_done && vres.vessels.ml == found.ml && !res.vessels_done);
+        MU_ASSERT("grey and white matter went to the CSF",
+                  !rc && vres.volume[0] > res.volume[0] &&
+                      fabs(vres.volume[0] + vres.volume[1] + vres.volume[2] - res.volume[0] -
+                           res.volume[1] - res.volume[2]) < 1e-6);
+        CAT_SegmentResultFree(&vres);
+        o.vessels = 0;
+        rc = CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, label, NULL, NULL, NULL, NULL, NULL,
+                         NULL, &vres);
+        MU_ASSERT("switched off the label map stays",
+                  rc == 0 && !vres.vessels_done && memcmp(label, rlabel, sizeof(float) * NI) == 0);
+        CAT_SegmentResultFree(&vres);
+        pr.vessels = NULL;
+        free(everywhere);
+        free(here);
+        free(gone);
+    }
+
     /* --- with AMAP, hemisphere maps on the grid of the image, no outputs
            but the label map and the fractions --- */
     chain_options(&o);

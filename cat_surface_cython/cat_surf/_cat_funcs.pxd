@@ -1286,8 +1286,8 @@ cdef extern from "CAT_BrainNet.h":
 
 
 # ---------------------------------------------------------------------------
-# CAT_Dura.h, CAT_NoncorticalGm.h, CAT_UnifiedSeg.h, CAT_Segment.h — stages of
-# CAT_VolSegment
+# CAT_Dura.h, CAT_NoncorticalGm.h, CAT_Vessels.h, CAT_UnifiedSeg.h,
+# CAT_Segment.h — stages of CAT_VolSegment
 # ---------------------------------------------------------------------------
 cdef extern from "CAT_Dura.h":
     ctypedef struct CAT_DuraRimResult:
@@ -1304,6 +1304,14 @@ cdef extern from "CAT_NoncorticalGm.h":
     int CAT_NoncorticalGm(const float *label, const unsigned char *region,
                           const int *dims, const double *voxelsize,
                           unsigned char *mask, double *ml)
+
+cdef extern from "CAT_Vessels.h":
+    ctypedef struct CAT_VesselResult:
+        double ml
+        double wm_ml
+    int CAT_Vessels(const float *src, const float *label, const float *atlas,
+                    const int *dims, const double *voxelsize,
+                    unsigned char *mask, CAT_VesselResult *res)
 
 cdef extern from "CAT_UnifiedSeg.h":
     double CAT_USEG_LABEL_FWHM

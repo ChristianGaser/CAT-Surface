@@ -76,6 +76,7 @@ void CAT_SegmentOptionsInit(CAT_SegmentOpts *opt)
     opt->denoise = 1;
     opt->dura = 1;
     opt->noncortical_gm = 1;
+    opt->vessels = 1;
     CAT_LasOptionsInit(&opt->las);
     opt->amap = 0;
     CAT_SegmentAmapOptionsInit(&opt->amap_opts);
@@ -392,6 +393,30 @@ add_roles(const unsigned short *atlas, const int adims[3], const double world2vo
     return 0;
 }
 
+/* The grey and white matter of the fractions pve6 goes to the CSF where gone is
+   set; moved: how much of the two, in voxels. */
+static void
+fractions_to_csf(const unsigned char *gone, size_t n, unsigned char *pve6, double moved[2])
+{
+    size_t i;
+    int k;
+
+    for (i = 0; i < n; i++)
+    {
+        int csf = pve6[2 * n + i];
+
+        if (!gone[i])
+            continue;
+        for (k = 0; k < 2; k++)
+        {
+            moved[k] += pve6[k * n + i] / 255.0;
+            csf += pve6[k * n + i];
+            pve6[k * n + i] = 0;
+        }
+        pve6[2 * n + i] = (unsigned char)(csf < 255 ? csf : 255);
+    }
+}
+
 /* Strips of dura and veins at the skull that the label map calls white matter
    become CSF, in the cerebrum as the roles say it.  mm: the positions in
    template space; pve6: optional (NULL), the fractions, which follow.  moved:
@@ -407,7 +432,7 @@ remove_dura(float *lab, const float *cor, const float *mm, const unsigned char *
     unsigned char *region = (unsigned char *)malloc(n), *gone = (unsigned char *)malloc(n);
     double w2v[16];
     size_t i;
-    int k, rc;
+    int rc;
 
     if (!region || !gone)
         rc = 2;
@@ -423,21 +448,38 @@ remove_dura(float *lab, const float *cor, const float *mm, const unsigned char *
                             priors->templates[CAT_SHOOT_NTEMPLATES - 1], priors->tdims, w2v, gone,
                             res);
     }
-    for (i = 0; !rc && pve6 && i < n; i++)
-    {
-        int csf = pve6[2 * n + i];
-
-        if (!gone[i])
-            continue;
-        for (k = 0; k < 2; k++)
-        {
-            moved[k] += pve6[k * n + i] / 255.0;
-            csf += pve6[k * n + i];
-            pve6[k * n + i] = 0;
-        }
-        pve6[2 * n + i] = (unsigned char)(csf < 255 ? csf : 255);
-    }
+    if (!rc && pve6)
+        fractions_to_csf(gone, n, pve6, moved);
     free(region);
+    free(gone);
+    return rc;
+}
+
+/* Blood vessels that the label map calls grey or white matter become CSF: in
+   the label map, the locally normalised image las and the fractions pve6.
+   atlas: the vessel atlas on this grid; mask: optional (NULL), voxels where it
+   is zero stay; moved as in remove_dura(). */
+static int
+remove_vessels(float *lab, float *las, const float *atlas, const unsigned char *mask,
+               const int dims[3], const double vox[3], unsigned char *pve6, double moved[2],
+               CAT_VesselResult *res)
+{
+    const size_t n = (size_t)dims[0] * dims[1] * dims[2];
+    unsigned char *gone = (unsigned char *)malloc(n);
+    size_t i;
+    int rc = gone ? CAT_Vessels(las, lab, atlas, dims, vox, gone, res) : 2;
+
+    for (i = 0; !rc && i < n; i++)
+    {
+        gone[i] = gone[i] && (!mask || mask[i]);
+        if (gone[i])
+        {
+            lab[i] = 1.0f;
+            las[i] = fminf(las[i], 1.0f / 3.0f);
+        }
+    }
+    if (!rc && pve6)
+        fractions_to_csf(gone, n, pve6, moved);
     free(gone);
     return rc;
 }
@@ -637,29 +679,31 @@ segment_image(const float *src, const int dims[3], const double mat[16], const d
     float *lab = NULL, *cor = NULL, *lasb = NULL, *iyb = NULL, *lh = NULL, *rh = NULL;
     unsigned char *pve = NULL; /* GM, WM, CSF, and three classes of the unified segmentation */
     unsigned char *region = NULL; /* where grey matter is no cortex */
+    float *vessels = NULL;        /* the vessel atlas on this grid */
     unsigned short *roles = NULL;
-    double voxvol, t0, t1, dura[2] = {0.0, 0.0};
-    int k, rc, ret = 0, need_las, need_part, need_cor, need_dura, need_region, have_d;
+    double voxvol, t0, t1, moved[2] = {0.0, 0.0}; /* GM and WM that became CSF */
+    int k, rc, ret = 0, need_las, need_part, need_cor, need_dura, need_region, need_vessels;
+    int need_pve, have_d;
     size_t n, i;
 
     n = (size_t)dims[0] * dims[1] * dims[2];
     voxvol = vox[0] * vox[1] * vox[2] / 1000.0;
-    need_las = o->amap || las != NULL;
     need_part = priors->atlas != NULL;
+    need_vessels = o->vessels && need_part && priors->vessels;
+    need_las = o->amap || las != NULL || need_vessels;
     need_dura = o->dura && need_part;
     need_region = o->net && o->noncortical_gm && !o->amap && need_part && priors->guard;
+    need_pve = (prob || need_dura || need_region || need_vessels) && !o->amap;
     need_cor = need_las || need_dura || (o->net && o->dura);
     have_d = priors->deform_templates[0] != NULL;
     t0 = wall_time();
 
     lab = label ? label : (float *)malloc(sizeof(float) * n);
     cor = corrected ? corrected : (need_cor ? (float *)malloc(sizeof(float) * n) : NULL);
-    if ((prob || need_dura || need_region) && !o->amap)
+    if (need_pve)
         pve = (unsigned char *)malloc((size_t)(o->net ? 3 : CAT_USEG_NCLASSES) * n);
     iyb = iy ? iy : (need_part ? (float *)malloc(sizeof(float) * 3 * n) : NULL);
-    if (!lab || (need_cor && !cor) ||
-        ((prob || need_dura || need_region) && !o->amap && !pve) ||
-        (need_part && !iyb))
+    if (!lab || (need_cor && !cor) || (need_pve && !pve) || (need_part && !iyb))
     {
         ret = 2;
         goto done;
@@ -718,13 +762,22 @@ segment_image(const float *src, const int dims[3], const double mat[16], const d
         if (!rc && o->dura)
         {
             t1 = wall_time();
-            rc = remove_dura(lab, cor, mm, mask, roles, dims, vox, priors, pve, dura, &res->dura);
+            rc = remove_dura(lab, cor, mm, mask, roles, dims, vox, priors, pve, moved, &res->dura);
             res->dura_done = !rc;
             res->time_dura = wall_time() - t1;
             if (!rc && o->verbose)
                 printf("Dura: %d strips at the skull, %.2f ml of white matter and %.2f ml of "
                        "tissue became CSF\n",
                        res->dura.n_strips, res->dura.wm_ml, res->dura.tissue_ml);
+        }
+        if (!rc && need_vessels)
+        {
+            vessels = (float *)malloc(sizeof(float) * n);
+            if (vessels)
+                CAT_VesselAtlasToImage(priors->vessels, priors->vdims, priors->v_world2vox, mm, n,
+                                       vessels);
+            else
+                rc = 2;
         }
         free(mm);
         if (!rc && region)
@@ -771,12 +824,31 @@ segment_image(const float *src, const int dims[3], const double mat[16], const d
         else
             rc = CAT_Las(cor, lab, NULL, dims, vox, &o->las, lasb, NULL, NULL, NULL, &res->las);
         res->time_las = wall_time() - t1;
-        if (rc)
+        if (rc && (rc != 2 || o->amap || las))
         {
             ret = (rc == 2) ? 4 : 1;
             goto done;
         }
-        res->las_done = 1;
+        res->las_done = !rc;
+        if (rc)
+            fprintf(stderr, "Warning: no T1 contrast between CSF, GM and WM: blood vessels are "
+                            "not removed.\n");
+        else if (need_vessels)
+        {
+            rc = remove_vessels(lab, lasb, vessels, mask, dims, vox, pve, moved, &res->vessels);
+            if (rc)
+            {
+                ret = rc;
+                goto done;
+            }
+            res->vessels_done = 1;
+            if (o->verbose)
+                printf("Blood vessels: %.2f ml of tissue became CSF, %.2f ml of it labelled "
+                       "white matter\n",
+                       res->vessels.ml, res->vessels.wm_ml);
+        }
+        free(vessels);
+        vessels = NULL;
     }
     if (cor != corrected)
     {
@@ -826,9 +898,9 @@ segment_image(const float *src, const int dims[3], const double mat[16], const d
     else
     {
         /* a posterior mean does not: a voxel that is CSF or WM reads as GM */
-        res->volume[0] = res->uniseg.pve_volume[2] + (dura[0] + dura[1]) * voxvol;
-        res->volume[1] = res->uniseg.pve_volume[0] - dura[0] * voxvol;
-        res->volume[2] = res->uniseg.pve_volume[1] - dura[1] * voxvol;
+        res->volume[0] = res->uniseg.pve_volume[2] + (moved[0] + moved[1]) * voxvol;
+        res->volume[1] = res->uniseg.pve_volume[0] - moved[0] * voxvol;
+        res->volume[2] = res->uniseg.pve_volume[1] - moved[1] * voxvol;
     }
 
     /* 4. the hemisphere maps */
@@ -874,6 +946,8 @@ done:
         free(iyb);
     free(pve);
     free(roles);
+    free(region);
+    free(vessels);
     free(lh);
     free(rh);
     res->time_total = wall_time() - t0;
@@ -921,6 +995,8 @@ scale_volumes(CAT_SegmentResult *res, double f)
     res->noncortical_gm_ml *= f;
     res->dura.wm_ml *= f;
     res->dura.tissue_ml *= f;
+    res->vessels.ml *= f;
+    res->vessels.wm_ml *= f;
     res->amap_changed_ml *= f;
     res->amap_limited_ml *= f;
     res->part.fill_ml *= f;
@@ -1403,6 +1479,8 @@ int CAT_Segment(const float *src, const int dims[3], const double mat[16],
         if (!atlas_names_sides(priors->atlas, priors->adims))
             return 6;
     }
+    if (priors->vessels && (priors->vdims[0] < 2 || priors->vdims[1] < 2 || priors->vdims[2] < 2))
+        return 1;
     /* the networks know one grid, and no mask but their own */
     if (o.net)
     {
@@ -1715,6 +1793,10 @@ int CAT_SegmentWriteJson(const char *file, const CAT_SegmentResult *res,
     if (res->dura_done)
         fprintf(fp, ", \"strips\": %d, \"wm_ml\": %.3f, \"tissue_ml\": %.3f", res->dura.n_strips,
                 res->dura.wm_ml, res->dura.tissue_ml);
+    fprintf(fp, "},\n  \"vessels\": {\"done\": %d", res->vessels_done);
+    if (res->vessels_done)
+        fprintf(fp, ", \"tissue_ml\": %.3f, \"wm_ml\": %.3f", res->vessels.ml,
+                res->vessels.wm_ml);
     fprintf(fp, "},\n  \"las\": {\"done\": %d", res->las_done);
     if (res->las_done)
     {

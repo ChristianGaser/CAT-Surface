@@ -122,6 +122,11 @@ run || fail "default: exit status $?"
 has "-amap" && ! has "-models" || fail "default is not the unified segmentation with AMAP"
 has "surface .*-amap" || fail "surfaces do not know of AMAP"
 
+has "-vessels" && fail "a vessel atlas that is not there is given"
+: > "$tmp/data/templates_MNI152NLin2009cAsym/cat_angiogram.nii.gz"
+run && has "-vessels $tmp/data/.*cat_angiogram.nii.gz" || fail "the vessel atlas is not given"
+run --no-vessel && ! has "-vessels" && has "surface .*-no-vessel" || fail "--no-vessel"
+
 run --networks || fail "--networks: exit status $?"
 [ "$(cat "$SETS")" = "networks_onnx onnxruntime" ] || fail "--networks: other sets downloaded"
 has "-models $tmp/data/networks_onnx -onnxruntime $tmp/data/onnxruntime/" ||

@@ -3358,7 +3358,7 @@ def test_cli_surf_estimate():
 
 
 def test_segment_stages():
-    section("stages of CAT_VolSegment: networks, bias, AMAP, dura, non-cortical GM")
+    section("stages of CAT_VolSegment: networks, bias, AMAP, dura, non-cortical GM, vessels")
     n = 60
     grid = np.indices((n, n, n), dtype=np.float32) - (n - 1) / 2
     r = np.sqrt((grid ** 2).sum(0))
@@ -3421,9 +3421,17 @@ def test_segment_stages():
     check("vol_dura_rim finds dura outside the CSF and spares tissue",
           rim[(r >= 24) & (r < 25.5)].mean() > 0.8 and not rim[label >= 2].any() and
           not info["skipped"] and np.isclose(info["ml"], rim.sum() / 1000), str(info))
+    tube = (np.hypot(grid[0] - 25, grid[1]) < 2) & (np.abs(grid[2]) < 10)
+    called_wm = np.where(tube, 3, label)
+    las = np.where(tube, 1.3, label / 3)
+    vessels, info = cat_surf.vol_vessels(las, called_wm, 0.5 * tube, vx)
+    check("vol_vessels finds a bright tube labelled white matter and nothing else",
+          vessels[tube].mean() > 0.9 and not vessels[~tube].any() and
+          np.isclose(info["ml"], vessels.sum() / 1000) and info["wm_ml"] == info["ml"], str(info))
     check("arrays on different grids are refused",
           _raises(lambda: cat_surf.vol_dura_rim(head, label[1:], vx), ValueError) and
-          _raises(lambda: cat_surf.vol_noncortical_gm(label, nmm[1:], vx), ValueError))
+          _raises(lambda: cat_surf.vol_noncortical_gm(label, nmm[1:], vx), ValueError) and
+          _raises(lambda: cat_surf.vol_vessels(las, label, tube[1:], vx), ValueError))
 
 
 def main():

@@ -16,6 +16,7 @@
 #include <stddef.h>
 
 #include "CAT_UnifiedSeg.h"
+#include "CAT_Vessels.h"
 #include "CAT_Dura.h"
 #include "CAT_Las.h"
 #include "CAT_Net.h"
@@ -128,6 +129,12 @@ extern "C"
                                         needs the atlas and the guard atlas,
                                         and does nothing without; 0: they
                                         stay */
+        int vessels;               /**< 1 (default): blood vessels labelled grey
+                                        or white matter become CSF before AMAP
+                                        and the partition (CAT_Vessels()).  It
+                                        needs the vessel atlas and the atlas,
+                                        and does nothing without; 0: they
+                                        stay */
         CAT_LasOptions las;        /**< the local normalisation; strength 0 is
                                         the global mapping through the tissue
                                         peaks alone */
@@ -179,6 +186,11 @@ extern "C"
                                         NULL: none */
         int gdims[3];              /**< its dimensions */
         double g_world2vox[16];    /**< from mm to its voxels */
+        const float *vessels;      /**< how often there is a blood vessel at a
+                                        place, 0..1 (cat_angiogram of
+                                        CAT-Templates); NULL: none */
+        int vdims[3];              /**< its dimensions, at least 2 */
+        double v_world2vox[16];    /**< from mm to its voxels */
     } CAT_SegmentPriors;
 
     /**
@@ -213,6 +225,8 @@ extern "C"
                                         went to white matter and CSF */
         int dura_done;             /**< the strips of dura were looked for */
         CAT_DuraResult dura;       /**< what was removed */
+        int vessels_done;          /**< the blood vessels were looked for */
+        CAT_VesselResult vessels;  /**< what was removed */
         int las_done;              /**< the local normalisation ran */
         CAT_LasResult las;         /**< its summary */
         int amap_done;             /**< AMAP ran */
@@ -347,8 +361,12 @@ extern "C"
      *    these in the fractions (CAT_NoncorticalGm(), opts->noncortical_gm).
      * 2. CAT_Las() on the bias-corrected image and that label map: tissue
      *    levels that vary over the image (opts->las; strength 0 is the
-     *    global mapping).  It runs only if AMAP runs or the las output is
-     *    asked for.
+     *    global mapping).  It runs only if AMAP runs, the las output is
+     *    asked for or blood vessels are looked for: with the atlas and the
+     *    vessel atlas, those the label map calls grey or white matter then
+     *    become CSF, in the label map, the fractions and the normalised
+     *    image (CAT_Vessels(), opts->vessels).  An image LAS cannot
+     *    normalise keeps its vessels, with a warning.
      * 3. CAT_SegmentAmap() on the locally normalised image (opts->amap): the
      *    final label map.  Without it the label map of stage 1 is final.
      * 4. With an atlas: the atlases are brought onto the working grid through
@@ -362,7 +380,7 @@ extern "C"
      * come back by trilinear sampling; the hemisphere maps are resampled from
      * the working grid directly and lose nothing by it.
      *
-     * With opts->grid, opts->denoise and opts->dura 0 every stage runs once
+     * With opts->grid, opts->denoise, opts->dura and opts->vessels 0 every stage runs once
      * on the grid of the image, and the result is that of the chain
      * CAT_VolUnifiedSeg, CAT_VolLas, CAT_VolPartition with the same options,
      * given the files these tools write; AMAP differs from CAT_VolAmap as CAT_SegmentAmap()
