@@ -340,15 +340,17 @@ CAT_VolSkullstrip -models data/networks_onnx -mask mask.nii nsub.nii brain.nii
 # the whole segmentation with T1Prep's networks (deepmriprep), from the head to
 # the hemisphere maps of CAT_SurfEstimate
 CAT_VolSegment -models data/networks_onnx -label p0.nii -corrected m.nii \
-    -atlas IBSR.nii.gz -guard Neuromorphometrics.nii.gz -lh lh.nii -rh rh.nii \
+    -atlas IBSR.nii.gz -guard Neuromorphometrics.nii.gz -vessels cat_angiogram.nii.gz \
+    -lh lh.nii -rh rh.nii \
     sub.nii Template_0_GS_6class.nii
 ```
 
 With `-models` the networks take the place of the unified segmentation in
-`CAT_VolSegment`; the bias field is estimated from their own label map, and all
-other options and outputs stay. The networks run on the CPU. On four cores a
-skull-strip takes about 3 s and 0.7 GB, the label map of a 1 mm scan about 80 s
-and 3.6 GB.
+`CAT_VolSegment`; the bias field is estimated from their own label map, and all other
+options and outputs stay. With `-vessels`, blood vessels labelled grey or white matter
+become CSF, with and without the networks. The networks run on the CPU. On four cores a
+skull-strip takes about 3 s and 0.7 GB, the label map of a 1 mm scan about 80 s and 3.6
+GB.
 
 ### Downloads: `scripts/CAT_DownloadTemplates`
 

@@ -30,8 +30,8 @@ prog=CAT_DownloadTemplates
 
 # The release of CAT-Templates and the SHA-256 of its templates.tsv, as its
 # tools/make_release.py prints it.  Change both together.
-templates_release=2026.12
-templates_sha256=c9ca8755b417b5eb328c89720b02e2450187f9b2c871fd9e30d333042ca820ed
+templates_release=2027.01
+templates_sha256=5bf8b49c99191b499fb4213984e65536bdd7d9cc91100bca9df8c50e783280d4
 templates_url="${CAT_TEMPLATE_URL:-https://github.com/ChristianGaser/CAT-Templates/releases/download/${templates_release}}"
 
 # The release of T1Prep with the networks as ONNX files and the SHA-256 of its
