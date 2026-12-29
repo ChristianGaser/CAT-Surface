@@ -1,6 +1,6 @@
 /*
  * Unit tests for CAT_Dura.c: strips of dura at the skull that a label map
- * calls white matter.
+ * calls white matter, and the rim of dura outside the CSF (at the end).
  *
  * The brain is a ball: white matter up to 22 mm, grey matter to 25 mm, CSF to
  * 27 mm.  On top of the grey matter lie caps of 2 mm that are as bright as
@@ -299,11 +299,129 @@ test_field_of_view(void)
     free_phantom(&p);
 }
 
+/* A ball on voxels of vox mm: white matter to 20 mm, grey matter to 23 mm, CSF
+   to 25.5 mm and, up to 27 mm, dura as bright as grey matter with the label of
+   CSF.  touching: at x > 10 mm the CSF is cortex, so that this touches the
+   dura. */
+enum { OUTSIDE, CSF, GM, WM, DURA };
+
+static size_t
+rim_phantom(double vox, float csf, int with_dura, int touching, int d[3], float **src, float **label,
+            unsigned char **kind)
+{
+    size_t n, i;
+
+    d[0] = d[1] = d[2] = (int)(60.0 / vox);
+    n = (size_t)d[0] * d[1] * d[2];
+    *src = (float *)malloc(sizeof(float) * n);
+    *label = (float *)malloc(sizeof(float) * n);
+    *kind = (unsigned char *)malloc(n);
+    for (i = 0; i < n; i++)
+    {
+        const double x = ((double)(i % d[0]) - d[0] / 2) * vox;
+        const double y = ((double)(i / d[0] % d[1]) - d[1] / 2) * vox;
+        const double z = ((double)(i / d[0] / d[1]) - d[2] / 2) * vox;
+        const double r = sqrt(x * x + y * y + z * z);
+        const int k = (r < 20.0)                                     ? WM
+                      : (r < 23.0 || (touching && r < 25.5 && x > 10.0)) ? GM
+                      : (r < 25.5)                                   ? CSF
+                      : (r < 27.0 && with_dura)                      ? DURA
+                                                                     : OUTSIDE;
+        const float value[5] = {0.0f, csf, 0.67f, 1.0f, 0.65f};
+        const float name[5] = {0.0f, 1.0f, 2.0f, 3.0f, 1.0f};
+
+        (*kind)[i] = (unsigned char)k;
+        (*src)[i] = value[k];
+        (*label)[i] = name[k];
+    }
+    return n;
+}
+
+/** \brief The rim goes, tissue and the CSF below it stay, on the grid it is
+ *         looked for on and on a finer one. */
+static void
+test_rim(void)
+{
+    const double sizes[2] = {1.0, 0.5};
+    int s;
+
+    for (s = 0; s < 2; s++)
+    {
+        const double vox[3] = {sizes[s], sizes[s], sizes[s]};
+        double all[5] = {0}, removed[5] = {0};
+        CAT_DuraRimResult res;
+        float *src, *label;
+        unsigned char *kind, *rim;
+        int d[3];
+        const size_t n = rim_phantom(sizes[s], 0.33f, 1, 1, d, &src, &label, &kind);
+        size_t i;
+
+        rim = (unsigned char *)malloc(n);
+        MU_ASSERT("runs", CAT_DuraRim(src, label, d, vox, rim, &res) == 0);
+        for (i = 0; i < n; i++)
+        {
+            all[kind[i]]++;
+            removed[kind[i]] += rim[i];
+        }
+        MU_ASSERT("not skipped", !res.skipped);
+        MU_ASSERT("the levels are those of the tissues",
+                  fabs(res.levels[0] - 0.33) < 0.1 && fabs(res.levels[1] - 0.67) < 1e-5 &&
+                      fabs(res.levels[2] - 1.0) < 1e-5);
+        MU_ASSERT("no tissue is removed", removed[GM] + removed[WM] == 0.0);
+        MU_ASSERT("nothing outside the brain is", removed[OUTSIDE] == 0.0);
+        MU_ASSERT("the CSF below stays", removed[CSF] < 0.1 * all[CSF]);
+        MU_ASSERT("the dura goes", removed[DURA] > 0.8 * all[DURA]);
+        MU_ASSERT("the volume is what was removed",
+                  fabs(res.ml - (removed[CSF] + removed[DURA]) * pow(sizes[s], 3.0) / 1000.0) <
+                      1e-9);
+        free(src);
+        free(label);
+        free(kind);
+        free(rim);
+    }
+}
+
+/** \brief Without dura, or without contrast between CSF and grey matter,
+ *         nothing is removed. */
+static void
+test_no_rim(void)
+{
+    const float csf[3] = {0.33f, 0.62f, 0.33f};
+    int c;
+
+    for (c = 0; c < 3; c++)
+    {
+        CAT_DuraRimResult res;
+        float *src, *label;
+        unsigned char *kind, *rim;
+        int d[3], found = 0;
+        const size_t n = rim_phantom(1.0, csf[c], c == 1, 0, d, &src, &label, &kind);
+        size_t i;
+
+        if (c == 2)
+            memset(src, 0, sizeof(float) * n); /* no brain at all */
+        rim = (unsigned char *)malloc(n);
+        MU_ASSERT("runs", CAT_DuraRim(src, label, d, vox1, rim, &res) == 0);
+        for (i = 0; i < n; i++)
+            found |= rim[i];
+        MU_ASSERT("nothing found", !found && res.ml == 0.0);
+        MU_ASSERT("skipped without contrast", res.skipped == (c == 1));
+        MU_ASSERT("arguments", CAT_DuraRim(NULL, label, d, vox1, rim, NULL) == 1 &&
+                                   CAT_DuraRim(src, label, d, vox1, NULL, NULL) == 1);
+        free(src);
+        free(label);
+        free(kind);
+        free(rim);
+    }
+}
+
 int main(void)
 {
     MU_RUN_TEST(test_arguments);
     MU_RUN_TEST(test_strip);
     MU_RUN_TEST(test_field_of_view);
+    MU_RUN_TEST(test_rim);
+    MU_RUN_TEST(test_no_rim);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
 }

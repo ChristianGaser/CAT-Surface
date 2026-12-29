@@ -2,8 +2,8 @@
  * Department of Psychiatry
  * University of Jena
  *
- * Bright dura and veins at the skull that a segmentation labelled as white
- * matter; see CAT_Dura.h.
+ * Dura and veins at the skull: strips a segmentation labelled as white matter,
+ * and the rim a skull-strip left outside the CSF; see CAT_Dura.h.
  *
  * Copyright Christian Gaser, University of Jena.
  */
@@ -13,6 +13,8 @@
 #include <string.h>
 
 #include "CAT_Dura.h"
+#include "CAT_Math.h"
+#include "CAT_NiftiLib.h"
 #include "CAT_Vol.h"
 
 /* The limits were set on ten T1 images (3 T and 7 T) by the position of what
@@ -451,5 +453,352 @@ done:
     free(rim);
     free(weight);
     free(queue);
+    return ret;
+}
+
+/* -------------------------------------------------------------------------
+ * The rim a skull-strip leaves outside the CSF
+ * ------------------------------------------------------------------------- */
+
+#define RIM_GRID 1.0         /* mm: the grid the rim is looked for on */
+#define RIM_GAP 1.0          /* mm of CSF between it and the tissue */
+#define RIM_BAND 4.0         /* mm it lies from the edge of the brain at most */
+#define RIM_PEEL 2.0         /* mm around it that go with it on the outer side */
+#define RIM_MIN_CONTRAST 0.35 /* (GM - CSF) / (WM - CSF) */
+#define RIM_MIN_VOXELS 1000  /* of a tissue, for its level */
+#define RIM_TISSUE 1.5f      /* label of the brain tissue: at least this */
+
+/* Mean over blocks of f voxels of a volume in a box of it, which starts at lo;
+   what a block covers beyond the volume counts as 0. */
+static void
+block_mean(const float *v, const int dims[3], const int lo[3], const int f[3], const int cd[3],
+           float *out)
+{
+    const float norm = 1.0f / (float)(f[0] * f[1] * f[2]);
+    int p[3], q[3];
+
+    for (p[2] = 0; p[2] < cd[2]; p[2]++)
+        for (p[1] = 0; p[1] < cd[1]; p[1]++)
+            for (p[0] = 0; p[0] < cd[0]; p[0]++)
+            {
+                float sum = 0.0f;
+
+                for (q[2] = 0; q[2] < f[2]; q[2]++)
+                    for (q[1] = 0; q[1] < f[1]; q[1]++)
+                        for (q[0] = 0; q[0] < f[0]; q[0]++)
+                        {
+                            const int x = lo[0] + p[0] * f[0] + q[0];
+                            const int y = lo[1] + p[1] * f[1] + q[1];
+                            const int z = lo[2] + p[2] * f[2] + q[2];
+
+                            if (x < dims[0] && y < dims[1] && z < dims[2])
+                                sum += v[x + (size_t)dims[0] * (y + (size_t)dims[1] * z)];
+                        }
+                *out++ = sum * norm;
+            }
+}
+
+/* Trilinear value of a mask of blocks at a voxel of the grid the blocks were
+   made from, q voxels from the start of the box. */
+static double
+mask_at(const unsigned char *mask, const int cd[3], const int f[3], const int q[3])
+{
+    double w[3], sum = 0.0;
+    int c[3], k, corner;
+
+    for (k = 0; k < 3; k++)
+    {
+        const double p = fmin(fmax((q[k] + 0.5) / f[k] - 0.5, 0.0), cd[k] - 1.0);
+
+        c[k] = (int)p;
+        w[k] = p - c[k];
+    }
+    for (corner = 0; corner < 8; corner++)
+    {
+        const int dx = corner & 1, dy = (corner >> 1) & 1, dz = corner >> 2;
+        const double weight =
+            (dx ? w[0] : 1.0 - w[0]) * (dy ? w[1] : 1.0 - w[1]) * (dz ? w[2] : 1.0 - w[2]);
+
+        if (weight > 0.0)
+            sum += weight *
+                   mask[c[0] + dx + (size_t)cd[0] * (c[1] + dy + (size_t)cd[1] * (c[2] + dz))];
+    }
+    return sum;
+}
+
+/* Opening over faces: what a cross of seven voxels fits into. */
+static int
+open_faces(unsigned char *mask, int dims[3])
+{
+    const size_t nx = (size_t)dims[0], nxy = nx * dims[1], n = nxy * dims[2];
+    unsigned char *in = (unsigned char *)malloc(n);
+    size_t i;
+
+    if (!in)
+        return 2;
+    memcpy(in, mask, n);
+    for (i = 0; i < n; i++)
+    {
+        const size_t x = i % nx, y = i % nxy / nx, z = i / nxy;
+
+        mask[i] = in[i] && x > 0 && x < nx - 1 && y > 0 && y < (size_t)dims[1] - 1 && z > 0 &&
+                  z < (size_t)dims[2] - 1 && in[i - 1] && in[i + 1] && in[i - nx] && in[i + nx] &&
+                  in[i - nxy] && in[i + nxy];
+    }
+    free(in);
+    morph_dilate_geodesic(mask, NULL, dims, 1, 1);
+    return 0;
+}
+
+/* The median of the voxels of src inside whose label lies between low and
+   high; 0 if they are too few.  buf holds n values. */
+static double
+level_of(const float *src, const float *label, const unsigned char *inside, size_t n, float low,
+         float high, float *buf)
+{
+    size_t i;
+    ptrdiff_t m = 0;
+
+    for (i = 0; i < n; i++)
+        if (inside[i] && label[i] > low && label[i] < high)
+            buf[m++] = src[i];
+    if (m < RIM_MIN_VOXELS)
+        return 0.0;
+    return 0.5 * ((double)select_kth_float(buf, m, (m - 1) / 2) +
+                  (double)select_kth_float(buf, m, m / 2));
+}
+
+/* Distance in mm of every voxel to the nearest one where mask is value. */
+static void
+distance_to(const unsigned char *mask, int value, int dims[3], double vox[3], float *dist)
+{
+    const size_t n = (size_t)dims[0] * dims[1] * dims[2];
+    size_t i;
+
+    for (i = 0; i < n; i++)
+        dist[i] = mask[i] == value;
+    euclidean_distance(dist, NULL, dims, vox, 0);
+}
+
+/* The rim on the grid it is looked for on: found becomes 1 there.  The return
+   value is 0 or 2, and res gets the levels. */
+static int
+find_rim(const float *src, const float *label, const unsigned char *inside, int dims[3],
+         double vox[3], unsigned char *found, CAT_DuraRimResult *res)
+{
+    const size_t n = (size_t)dims[0] * dims[1] * dims[2];
+    unsigned char *tissue = (unsigned char *)malloc(n), *kept = (unsigned char *)malloc(n);
+    unsigned char *dura = (unsigned char *)malloc(n);
+    float *d_tissue = (float *)malloc(sizeof(float) * n);
+    float *d_edge = (float *)malloc(sizeof(float) * n);
+    float *d_dura = (float *)malloc(sizeof(float) * n);
+    float *depth = (float *)malloc(sizeof(float) * n);
+    const double *lev = res->levels;
+    size_t i, m = 0;
+    int ret = (tissue && kept && dura && d_tissue && d_edge && d_dura && depth) ? 0 : 2;
+
+    memset(found, 0, n);
+    if (ret)
+        goto done;
+    res->levels[0] = level_of(src, label, inside, n, 0.9f, 1.1f, depth);
+    res->levels[1] = level_of(src, label, inside, n, 1.9f, 2.1f, depth);
+    res->levels[2] = level_of(src, label, inside, n, 2.9f, INFINITY, depth);
+    if (!(lev[0] > 0.0 && lev[1] > 0.0 && lev[2] > lev[0]) ||
+        (lev[1] - lev[0]) < RIM_MIN_CONTRAST * (lev[2] - lev[0]))
+    {
+        res->skipped = 1;
+        goto done;
+    }
+
+    /* opened, so that a sheet of dura labelled grey matter is no tissue */
+    for (i = 0; i < n; i++)
+        tissue[i] = label[i] >= RIM_TISSUE;
+    ret = open_faces(tissue, dims);
+    if (ret)
+        goto done;
+    keep_largest_cluster(tissue, 0.5, dims, DT_UINT8, 0, 1, 26);
+    for (i = 0; i < n; i++)
+        m += (tissue[i] = tissue[i] != 0);
+    if (!m)
+        goto done;
+    distance_to(tissue, 1, dims, vox, d_tissue);
+    distance_to(inside, 0, dims, vox, d_edge);
+    for (i = 0, m = 0; i < n; i++)
+    {
+        dura[i] = inside[i] && src[i] > 0.5 * (lev[0] + lev[1]) && d_tissue[i] > RIM_GAP &&
+                  d_edge[i] < d_tissue[i] && d_edge[i] < RIM_BAND;
+        m += dura[i];
+    }
+    if (!m)
+        goto done;
+
+    /* what lies outside of a dura voxel: close to it, and no deeper */
+    for (i = 0; i < n; i++)
+        d_dura[i] = dura[i];
+    euclidean_distance_src(d_dura, NULL, dims, vox, 0, d_edge, depth);
+    for (i = 0; i < n; i++)
+        kept[i] = inside[i] && (tissue[i] || d_dura[i] > RIM_PEEL || d_edge[i] > depth[i]);
+
+    /* the slivers this leaves, and pieces it cut off, near the dura */
+    ret = open_faces(kept, dims);
+    if (ret)
+        goto done;
+    keep_largest_cluster(kept, 0.5, dims, DT_UINT8, 0, 1, 26);
+    for (i = 0; i < n; i++)
+        kept[i] = kept[i] != 0;
+    ret = fill_voids(kept, dims);
+    for (i = 0; !ret && i < n; i++)
+        found[i] = inside[i] && !kept[i] && !tissue[i] && d_dura[i] <= 2.0 * RIM_PEEL;
+
+done:
+    free(tissue);
+    free(kept);
+    free(dura);
+    free(d_tissue);
+    free(d_edge);
+    free(d_dura);
+    free(depth);
+    return ret;
+}
+
+/**
+ * \brief Find the rim of dura that a skull-strip leaves outside the CSF.
+ *
+ * See the header.
+ *
+ * \param src       (in)  bias-corrected image, not above 0 outside of the brain
+ * \param label     (in)  label map: 0 background, 1 CSF, 2 GM, 3 WM
+ * \param dims      (in)  {nx, ny, nz}
+ * \param voxelsize (in)  voxel size in mm
+ * \param rim       (out) 1 in the voxels of the rim, 0 elsewhere
+ * \param res       (out) optional (NULL): summary
+ * \return 0 on success, 1 for invalid arguments, 2 if memory ran out
+ */
+int CAT_DuraRim(const float *src, const float *label, const int dims[3],
+                const double voxelsize[3], unsigned char *rim, CAT_DuraRimResult *res)
+{
+    CAT_DuraRimResult r = {{0.0, 0.0, 0.0}, 0.0, 0};
+    unsigned char *inside = NULL, *found = NULL, *near_rim = NULL, *bright = NULL;
+    float *csrc = NULL, *clabel = NULL, *share = NULL;
+    double cvox[3], threshold;
+    int lo[3], hi[3], f[3], cd[3], bd[3], q[3], k, ret = 0, steps = 1;
+    size_t n, cn, bn, i;
+
+    if (!src || !label || !dims || !voxelsize || !rim)
+        return 1;
+    for (k = 0; k < 3; k++)
+        if (dims[k] < 1 || !isfinite(voxelsize[k]) || !(voxelsize[k] > 0.0))
+            return 1;
+    n = (size_t)dims[0] * dims[1] * dims[2];
+    memset(rim, 0, n);
+    if (res)
+        *res = r;
+
+    /* the box of the brain, with a margin, in whole blocks of voxels */
+    for (k = 0; k < 3; k++)
+    {
+        lo[k] = dims[k];
+        hi[k] = -1;
+        f[k] = (int)fmin(dims[k], fmax(1.0, rint(RIM_GRID / voxelsize[k])));
+        steps = (f[k] > steps) ? f[k] : steps;
+    }
+    for (i = 0; i < n; i++)
+    {
+        const int p[3] = {(int)(i % dims[0]), (int)(i / dims[0] % dims[1]),
+                          (int)(i / dims[0] / dims[1])};
+
+        for (k = 0; src[i] > 0.0f && k < 3; k++)
+        {
+            lo[k] = (p[k] < lo[k]) ? p[k] : lo[k];
+            hi[k] = (p[k] > hi[k]) ? p[k] : hi[k];
+        }
+    }
+    if (hi[0] < 0)
+        return 0;
+    for (k = 0; k < 3; k++)
+    {
+        lo[k] = (lo[k] > 2 * steps) ? lo[k] - 2 * steps : 0;
+        hi[k] = (hi[k] + 2 * steps < dims[k]) ? hi[k] + 2 * steps : dims[k] - 1;
+        bd[k] = hi[k] - lo[k] + 1;
+        cd[k] = (bd[k] + f[k] - 1) / f[k];
+        cvox[k] = voxelsize[k] * f[k];
+    }
+    cn = (size_t)cd[0] * cd[1] * cd[2];
+    bn = (size_t)bd[0] * bd[1] * bd[2];
+    csrc = (float *)malloc(sizeof(float) * cn);
+    clabel = (float *)malloc(sizeof(float) * cn);
+    share = (float *)malloc(sizeof(float) * n);
+    inside = (unsigned char *)malloc(cn);
+    found = (unsigned char *)malloc(cn);
+    if (!csrc || !clabel || !share || !inside || !found)
+    {
+        ret = 2;
+        goto done;
+    }
+    for (i = 0; i < n; i++)
+        share[i] = src[i] > 0.0f;
+    block_mean(share, dims, lo, f, cd, clabel);
+    for (i = 0; i < cn; i++)
+        inside[i] = clabel[i] > 0.5f;
+    free(share);
+    share = NULL;
+    block_mean(src, dims, lo, f, cd, csrc);
+    block_mean(label, dims, lo, f, cd, clabel);
+    ret = find_rim(csrc, clabel, inside, cd, cvox, found, &r);
+    if (ret)
+        goto done;
+    threshold = 0.5 * (r.levels[0] + r.levels[1]);
+    for (i = 0, k = 0; i < cn; i++)
+        k |= found[i];
+    if (!k)
+        goto done;
+
+    /* the edge on the grid of the image, within a block of the rim: what the
+       blocks do not keep, which also takes the fringe outside of them */
+    for (i = 0; i < cn; i++)
+        inside[i] = inside[i] && !found[i]; /* now what is kept */
+    morph_box(found, found, cd, 1, MORPH_BOX_DILATE);
+    near_rim = (unsigned char *)malloc(bn);
+    bright = (unsigned char *)malloc(bn);
+    if (!near_rim || !bright)
+    {
+        ret = 2;
+        goto done;
+    }
+    for (q[2] = 0, i = 0; q[2] < bd[2]; q[2]++)
+        for (q[1] = 0; q[1] < bd[1]; q[1]++)
+            for (q[0] = 0; q[0] < bd[0]; q[0]++, i++)
+            {
+                const size_t j = lo[0] + q[0] + (size_t)dims[0] * (lo[1] + q[1] +
+                                                                  (size_t)dims[1] * (lo[2] + q[2]));
+                const int zone = src[j] > 0.0f && mask_at(found, cd, f, q) > 0.5;
+
+                near_rim[i] = zone && !(mask_at(inside, cd, f, q) > 0.5);
+                /* a block mixes the inner fringe of the dura with the CSF
+                   below it, so the rim grows back into what is bright */
+                bright[i] = near_rim[i] || (zone && src[j] > threshold && label[j] < RIM_TISSUE);
+            }
+    for (k = 0; steps > 1 && k < steps; k++)
+        morph_dilate_geodesic(near_rim, bright, bd, 1, 1); /* over faces */
+    for (q[2] = 0, i = 0; q[2] < bd[2]; q[2]++)
+        for (q[1] = 0; q[1] < bd[1]; q[1]++)
+            for (q[0] = 0; q[0] < bd[0]; q[0]++, i++)
+                if (near_rim[i])
+                {
+                    rim[lo[0] + q[0] +
+                        (size_t)dims[0] * (lo[1] + q[1] + (size_t)dims[1] * (lo[2] + q[2]))] = 1;
+                    r.ml += voxelsize[0] * voxelsize[1] * voxelsize[2] / 1000.0;
+                }
+
+done:
+    if (!ret && res)
+        *res = r;
+    free(csrc);
+    free(clabel);
+    free(share);
+    free(inside);
+    free(found);
+    free(near_rim);
+    free(bright);
     return ret;
 }

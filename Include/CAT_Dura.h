@@ -2,8 +2,8 @@
  * Department of Psychiatry
  * University of Jena
  *
- * Bright dura and veins at the skull that a segmentation labelled as white
- * matter.
+ * Dura and veins at the skull: strips a segmentation labelled as white matter,
+ * and the rim a skull-strip left outside the CSF.
  *
  * Copyright Christian Gaser, University of Jena.
  */
@@ -89,6 +89,51 @@ extern "C"
                        const int dims[3], const double voxelsize[3], const float *tpl,
                        const int tdims[3], const double t_world2vox[16],
                        unsigned char *removed, CAT_DuraResult *res);
+
+    /**
+     * \brief What CAT_DuraRim() found.
+     */
+    typedef struct
+    {
+        double levels[3]; /**< median intensity of CSF, GM and WM; 0 if one of
+                               them has too few voxels */
+        double ml;        /**< volume of the rim */
+        int skipped;      /**< 1: too few voxels of a tissue, or the contrast
+                               between CSF and GM is too low for the rule */
+    } CAT_DuraRimResult;
+
+    /**
+     * \brief Find the rim of dura that a skull-strip leaves outside the CSF.
+     *
+     * One or two voxels as bright as grey matter on the outer side of the
+     * CSF, most of it over the vertex and along the falx.  The label map calls
+     * them CSF, so they do not reach the surfaces, but they count for the CSF
+     * and the intracranial volume.  This is the rule of T1Prep (dura.py).
+     *
+     * On a grid of about 1 mm a voxel is dura if it is brighter than the
+     * middle between CSF and grey matter, more than 1 mm away from the brain
+     * tissue, and at most 4 mm from the edge of the brain and closer to that
+     * than to the tissue: there is CSF between the two, and it lies on the
+     * outer side of it.  What lies outside of a dura voxel within 2 mm goes
+     * with it, the CSF below stays, and so does all tissue.  The edge is then
+     * placed on the grid of the image.
+     *
+     * The threshold needs a contrast between CSF and grey matter.  If it is
+     * less than 0.35 of that between CSF and white matter nothing is removed.
+     *
+     * \param src       (in)  bias-corrected image, not above 0 outside of the
+     *                        brain; x fastest
+     * \param label     (in)  label map: 0 background, 1 CSF, 2 GM, 3 WM
+     * \param dims      (in)  {nx, ny, nz}
+     * \param voxelsize (in)  voxel size in mm
+     * \param rim       (out) 1 in the voxels of the rim, 0 elsewhere
+     * \param res       (out) optional (NULL): summary
+     * \return 0 on success, also if there is no rim; 1 for invalid arguments;
+     *         2 if memory ran out (euclidean_distance() ends the process
+     *         instead)
+     */
+    int CAT_DuraRim(const float *src, const float *label, const int dims[3],
+                    const double voxelsize[3], unsigned char *rim, CAT_DuraRimResult *res);
 
 #ifdef __cplusplus
 }

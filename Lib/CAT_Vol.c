@@ -4910,3 +4910,63 @@ void bspline_sample(const float *vol, int dims[3], const float *grid, size_t npo
     free(args);
     free(coef);
 }
+
+/* Mark voxel m of the background as connected with the border and append it to
+   the queue.  Returns the number of voxels appended. */
+static int
+reach(unsigned char *mask, int m, int *queue)
+{
+    if (mask[m])
+        return 0;
+    mask[m] = 2;
+    *queue = m;
+    return 1;
+}
+
+/**
+ * \brief Fill the holes of a mask.
+ *
+ * A hole is background that no path over voxel faces connects with the border
+ * of the volume, as in the Python package fill_voids.  fill_holes() keeps the
+ * largest background component over faces and edges instead, and leaves a hole
+ * open that leaks through an edge.
+ *
+ * \param mask (in/out) 0 and 1
+ * \param dims (in)     {nx, ny, nz}, at most INT_MAX voxels
+ * \return 0 on success, 2 if memory ran out
+ */
+int fill_voids(unsigned char *mask, const int dims[3])
+{
+    const int nx = dims[0], ny = dims[1], nz = dims[2], nxy = nx * ny, n = nxy * nz;
+    int *queue, count = 0, cur, end = 0, i;
+
+    for (i = 0; i < n; i++)
+        count += !mask[i];
+    if (!count)
+        return 0;
+    queue = (int *)malloc(sizeof(int) * (size_t)count);
+    if (!queue)
+        return 2;
+    for (i = 0; i < n; i++)
+    {
+        const int x = i % nx, y = (i / nx) % ny, z = i / nxy;
+
+        if (x == 0 || x == nx - 1 || y == 0 || y == ny - 1 || z == 0 || z == nz - 1)
+            end += reach(mask, i, queue + end);
+    }
+    for (cur = 0; cur < end; cur++)
+    {
+        const int m = queue[cur], x = m % nx, y = (m / nx) % ny, z = m / nxy;
+
+        if (x > 0) end += reach(mask, m - 1, queue + end);
+        if (x < nx - 1) end += reach(mask, m + 1, queue + end);
+        if (y > 0) end += reach(mask, m - nx, queue + end);
+        if (y < ny - 1) end += reach(mask, m + nx, queue + end);
+        if (z > 0) end += reach(mask, m - nxy, queue + end);
+        if (z < nz - 1) end += reach(mask, m + nxy, queue + end);
+    }
+    free(queue);
+    for (i = 0; i < n; i++)
+        mask[i] = (mask[i] != 2);
+    return 0;
+}
