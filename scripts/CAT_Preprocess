@@ -624,6 +624,10 @@ find_data()
     look_for_data
     [ ${#missing[@]} -eq 0 ] ||
         die "missing in the data folder:$(printf '\n  %s' "${missing[@]}")"
+    if [ $estimate_seg -eq 1 ] && [ $vessel -eq 1 ] && [ -z "$atlas_vessels" ]; then
+        echo "${prog}: ${data_dir} has no cat_angiogram.nii.gz (CAT-Templates 2027.01):" \
+             "blood vessels labelled as brain tissue stay" >&2
+    fi
     [ -z "$runtime" ] || [ -f "$runtime" ] || missing_networks+=("$runtime")
     [ ${#missing_networks[@]} -eq 0 ] ||
         die "missing for --networks:$(printf '\n  %s' "${missing_networks[@]}")
