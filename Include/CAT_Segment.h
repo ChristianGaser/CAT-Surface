@@ -253,7 +253,7 @@ extern "C"
                                   (opts->denoise) */
         float *corrected;    /**< dims: bias-corrected image: the filtered
                                   image times the bias field, on the voxels of
-                                  the image */
+                                  the image; with opts->net the brain alone */
         float *las;          /**< dims: locally normalised image (background 0,
                                   CSF 1/3, GM 2/3, WM 1); 0 where the mask is
                                   zero, and with opts->dura outside the brain */

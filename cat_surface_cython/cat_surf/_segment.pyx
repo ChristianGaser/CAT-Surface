@@ -707,10 +707,11 @@ def vol_segment(volume, affine, templates, template_affine, *, atlas=None, guard
     -------
     dict
         On the grid of the image: ``label`` (float32: 0 background, 1 CSF, 2 GM,
-        3 WM with partial volumes; in lesions plus their probability), ``prob`` ((X, Y, Z, 3)
-        uint8, fractions of GM, WM and CSF times 255), ``las`` (locally
+        3 WM with partial volumes; in lesions plus their probability), ``prob``
+        ((X, Y, Z, 3) uint8, fractions of GM, WM and CSF times 255), ``las`` (locally
         normalised image, WM 1), ``wmh`` (probability of a lesion),
-        ``denoised`` and ``corrected`` (denoised and bias-corrected).
+        ``denoised`` and ``corrected`` (denoised and bias-corrected; with the
+        networks the brain alone).
         On the grid of the templates: ``y`` ((X', Y', Z', 3), the voxel of the
         image a voxel pulls from) and ``jac``, its Jacobian determinant.
         ``lh``, ``rh``: the hemisphere maps as ``(array, affine)``; missing if
@@ -718,8 +719,8 @@ def vol_segment(volume, affine, templates, template_affine, *, atlas=None, guard
         ``grid``: the maps on the 0.5 mm grid in template space the image was
         segmented on: ``label``, ``prob`` and ``iy`` (the voxel of the templates
         a voxel maps to, NaN where there is none), ``affine`` (voxel to mm in
-        template space, through the affine registration alone) and ``from_image`` (voxel of the image to voxel of the
-        grid).
+        template space, through the affine registration alone) and ``from_image``
+        (voxel of the image to voxel of the grid).
         ``info``: the report of the tool.
 
     Raises
