@@ -67,7 +67,7 @@ for set in "$@"; do
         shooting_templates)
             t=$dir/templates_MNI152NLin2009cAsym
             mkdir -p "$t" && : > "$t/Template_0_GS.nii.gz" && : > "$t/IBSR.nii.gz" &&
-                : > "$t/Neuromorphometrics.nii.gz" ;;
+                : > "$t/Neuromorphometrics.nii.gz" && : > "$t/cat_angiogram.nii.gz" ;;
         templates_volumes)
             t=$dir/templates_MNI152NLin2009cAsym
             mkdir -p "$t" && : > "$t/cat_wmh.nii.gz" ;;
@@ -125,12 +125,22 @@ run || fail "default: exit status $?"
 has "-amap" && ! has "-models" || fail "default is not the unified segmentation with AMAP"
 has "surface .*-amap" || fail "surfaces do not know of AMAP"
 
-has "-vessels" && fail "a vessel atlas that is not there is given"
-grep -q "no cat_angiogram.nii.gz" "$tmp/log" || fail "no word on the missing vessel atlas"
-: > "$tmp/data/templates_MNI152NLin2009cAsym/cat_angiogram.nii.gz"
-run && has "-vessels $tmp/data/.*cat_angiogram.nii.gz" || fail "the vessel atlas is not given"
+has "-vessels $tmp/data/.*cat_angiogram.nii.gz" || fail "the vessel atlas is not given"
+
+# a folder from before the vessel atlas gets it, and nothing else in it changes
+mni=templates_MNI152NLin2009cAsym
+rm "$tmp/data/$mni/cat_angiogram.nii.gz"
+echo mine > "$tmp/data/$mni/Template_0_GS.nii.gz"
 run --no-vessel && ! has "-vessels" && has "surface .*-no-vessel" || fail "--no-vessel"
-grep -q "cat_angiogram" "$tmp/log" && fail "the vessel atlas is missed without need"
+[ ! -e "$SETS" ] && ! grep -q "cat_angiogram" "$tmp/log" || fail "the vessel atlas is missed without need"
+(FILL=$tmp/none; export FILL; run) && ! has "-vessels" || fail "stopped by a failed download of the vessel atlas"
+grep -q "CAT_DownloadTemplates --data-dir $tmp/data shooting_templates gets it" "$tmp/log" ||
+    fail "no word on how to get the vessel atlas"
+run && has "-vessels $tmp/data/.*cat_angiogram.nii.gz" || fail "the vessel atlas is not fetched"
+[ "$(cat "$SETS")" = shooting_templates ] || fail "other sets downloaded for the vessel atlas"
+[ "$(cat "$tmp/data/$mni/Template_0_GS.nii.gz")" = mine ] || fail "a template was replaced"
+[ "$(find "$tmp/data/$mni" -name "cat_angiogram*" | wc -l)" -eq 1 ] || fail "a copy of the vessel atlas is left"
+run && [ ! -e "$SETS" ] || fail "the vessel atlas is fetched again"
 
 has "-wmh" && fail "lesions are looked for without --lesions"
 run --lesions || fail "--lesions: exit status $?"
@@ -162,6 +172,11 @@ rm "$tmp/bin/libonnxruntime.so" "$tmp/bin/libonnxruntime.dylib" "$tmp/bin/onnxru
 run --networks --no-seg && fail "--networks without segmentation accepted"
 sh "$FILL" "$tmp/given" shooting_templates
 run --data-dir "$tmp/given" || fail "--data-dir without networks: exit status $?"
+rm "$tmp/given/$mni/cat_angiogram.nii.gz"
+run --data-dir "$tmp/given" && ! has "-vessels" && [ ! -e "$SETS" ] ||
+    fail "download of the vessel atlas into a given folder"
+grep -q "CAT_DownloadTemplates --data-dir $tmp/given shooting_templates gets it" "$tmp/log" ||
+    fail "no word on how to get the vessel atlas into a given folder"
 run --networks --data-dir "$tmp/given" && fail "missing networks accepted"
 grep -q "segmentation_patch_17_model.onnx" "$tmp/log" || fail "a missing network is not named"
 grep -q "CAT_DownloadTemplates --data-dir $tmp/given networks_onnx onnxruntime" "$tmp/log" ||

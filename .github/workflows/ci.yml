@@ -61,7 +61,10 @@ jobs:
       - name: Tools
         run: sw_vers && /bin/bash --version | head -1 && { command -v sha256sum shasum || true; }
       - name: Test
-        run: cd tests && SCRIPTS_DIR=../scripts sh test_download_templates.sh
+        run: |
+          cd tests && export SCRIPTS_DIR=../scripts
+          sh test_download_templates.sh
+          sh test_preprocess.sh
       - name: Download the templates
         run: scripts/CAT_DownloadTemplates --data-dir data atlases_volumes atlases_surfaces_32k
 

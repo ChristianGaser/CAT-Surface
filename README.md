@@ -364,7 +364,8 @@ atlases that `CAT_Preprocess` reads (58 MB), the networks (109 MB) and Microsoft
 against their SHA-256. `CAT_Preprocess` calls it by itself for its four sets, and with
 `--networks` for the other two. Call the script directly to use the networks with
 the tools themselves, to prepare a machine without internet, to fill another folder,
-or to get further sets:
+or to get further sets: A `data/` folder
+from before the vessel atlas (CAT-Templates 2027.01) gets that file alone.
 
 ```bash
 scripts/CAT_DownloadTemplates                          # all of these

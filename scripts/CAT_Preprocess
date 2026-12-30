@@ -270,8 +270,8 @@ The data folder needs:
   templates_MNI152NLin2009cAsym/Template_[0-4]_GS.nii.gz   (six classes; or
       CAT12's Template_[0-4]_GS_6class.nii beside its Template_[0-4]_GS.nii)
   templates_MNI152NLin2009cAsym/IBSR.nii.gz, Neuromorphometrics.nii.gz
-  templates_MNI152NLin2009cAsym/cat_angiogram.nii.gz   (optional: without it
-      blood vessels labelled as brain tissue stay)
+  templates_MNI152NLin2009cAsym/cat_angiogram.nii.gz   (without it blood
+      vessels labelled as brain tissue stay; the default folder gets it)
   templates_surfaces_32k/{lh,rh}.{central,sphere}.freesurfer.gii
   atlases_surfaces_32k/{lh,rh}.<atlas>.annot
 
@@ -526,7 +526,7 @@ look_for_data()
         atlas_ibsr=$(find_nifti "${tpl_dir}/IBSR") || missing+=("${tpl_dir}/IBSR.nii.gz")
         atlas_guard=$(find_nifti "${tpl_dir}/Neuromorphometrics") ||
             missing+=("${tpl_dir}/Neuromorphometrics.nii.gz")
-        # newer than the other atlases: a folder without it does as before
+        # newer than the other atlases: a folder without it will do, see find_data
         atlas_vessels=""
         [ $vessel -eq 0 ] || atlas_vessels=$(find_nifti "${tpl_dir}/cat_angiogram") || :
         [ $save_lesions -eq 0 ] || atlas_lesions=$(find_nifti "${tpl_dir}/cat_wmh") ||
@@ -598,14 +598,31 @@ check_runtime()
 # and ONNX Runtime are asked for with --networks only
 data_sets=(shooting_templates atlases_volumes templates_surfaces_32k atlases_surfaces_32k)
 
+# The vessel atlas into a data folder that has everything else.  The atlas alone,
+# not its set: a folder without a manifest may hold templates of one's own.
+get_vessel_atlas()
+{
+    local tmp status atlas=templates_MNI152NLin2009cAsym/cat_angiogram.nii.gz
+
+    [ -w "${data_dir}/${atlas%/*}" ] && tmp=$(mktemp -d) || return 1
+    echo "${prog}: getting the vessel atlas ${data_dir}/${atlas} (43 MB with its set)" >&2
+    "${script_dir}/CAT_DownloadTemplates" --data-dir "$tmp" shooting_templates > /dev/null &&
+        cp "${tmp}/${atlas}" "${data_dir}/${atlas}.$$" &&
+        mv -f "${data_dir}/${atlas}.$$" "${data_dir}/${atlas}"
+    status=$?
+    rm -rf "$tmp"
+    return $status
+}
+
 find_data()
 {
-    local missing missing_networks sets
+    local missing missing_networks sets default=0
     local loader="${script_dir}/CAT_DownloadTemplates"
 
     [ $save_lesions -eq 0 ] || data_sets+=(templates_volumes)
 
     if [ -z "$data_dir" ]; then
+        default=1
         data_dir="${root_dir}/data"
         look_for_data
         # What CAT_DownloadTemplates filled has its manifest: it is held
@@ -636,8 +653,13 @@ find_data()
     [ ${#missing[@]} -eq 0 ] ||
         die "missing in the data folder:$(printf '\n  %s' "${missing[@]}")"
     if [ $estimate_seg -eq 1 ] && [ $vessel -eq 1 ] && [ -z "$atlas_vessels" ]; then
-        echo "${prog}: ${data_dir} has no cat_angiogram.nii.gz (CAT-Templates 2027.01):" \
-             "blood vessels labelled as brain tissue stay" >&2
+        if [ $default -eq 1 ] && get_vessel_atlas; then
+            look_for_data
+        else
+            echo "${prog}: ${data_dir} has no cat_angiogram.nii.gz: blood vessels labelled as" \
+                 "brain tissue stay. CAT_DownloadTemplates --data-dir ${data_dir}" \
+                 "shooting_templates gets it, with the templates of the same release" >&2
+        fi
     fi
     [ -z "$runtime" ] || [ -f "$runtime" ] || missing_networks+=("$runtime")
     [ ${#missing_networks[@]} -eq 0 ] ||
