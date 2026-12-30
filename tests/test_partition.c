@@ -1193,6 +1193,25 @@ test_resample_anisotropic(void)
     free(map);
 }
 
+/** \brief A map is sampled where the deformation points to. */
+static void
+test_map(void)
+{
+    const int ad[3] = {3, 4, 5};
+    const double w2v[16] = {0.5, 0, 0, 1, 0, 0.5, 0, 1, 0, 0, -0.5, 2, 0, 0, 0, 1};
+    const float mm[3 * 4] = {0.0f, 1.0f, 2.0f, NAN, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 40.0f, 0.0f};
+    float map[60], out[4];
+    int i;
+
+    for (i = 0; i < 60; i++) /* linear, so that the interpolation is exact */
+        map[i] = (float)(i % 3 + 10 * (i / 3 % 4) + 100 * (i / 12));
+    CAT_PartitionMapToImage(map, ad, w2v, mm, 4, out);
+    MU_ASSERT("at a voxel", fabs(out[0] - 211.0) < 1e-4);
+    MU_ASSERT("between voxels", fabs(out[1] - 166.5) < 1e-4);
+    MU_ASSERT("0 outside", out[2] == 0.0f);
+    MU_ASSERT("0 without a position", out[3] == 0.0f);
+}
+
 int
 main(void)
 {
@@ -1202,6 +1221,7 @@ main(void)
     MU_RUN_TEST(test_ventricle);
     MU_RUN_TEST(test_guard);
     MU_RUN_TEST(test_atlas);
+    MU_RUN_TEST(test_map);
     MU_RUN_TEST(test_resample);
     MU_RUN_TEST(test_resample_islands);
     MU_RUN_TEST(test_border);

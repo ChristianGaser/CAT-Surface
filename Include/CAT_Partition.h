@@ -183,6 +183,27 @@ extern "C"
                                    unsigned short *out);
 
     /**
+     * \brief Bring a map, such as a probability, from template space onto the
+     *        grid of an image.
+     *
+     * Trilinear sampling through an inverse deformation; see
+     * CAT_PartitionAtlasToImage(), which does it for labels.
+     *
+     * \param map       (in)  the map, x fastest
+     * \param mdims     (in)  its dimensions, at least 2
+     * \param world2vox (in)  row-major 4x4 matrix from the positions in mm to
+     *                        its voxels (0-based)
+     * \param mm        (in)  3 volumes on the image grid: x, y and z of the
+     *                        position in the template
+     * \param n         (in)  number of voxels of the image
+     * \param out       (out) the map on the image grid; 0 where the position
+     *                        lies outside of it or is not finite
+     */
+    void CAT_PartitionMapToImage(const float *map, const int mdims[3],
+                                 const double world2vox[16], const float *mm, size_t n,
+                                 float *out);
+
+    /**
      * \brief Split a label map into left and right hemisphere maps for
      *        surface extraction.
      *

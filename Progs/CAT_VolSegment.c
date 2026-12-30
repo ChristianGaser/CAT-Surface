@@ -30,6 +30,7 @@ static char *label_file = NULL;
 static char *prob_file = NULL;
 static char *corrected_file = NULL;
 static char *las_file = NULL;
+static char *wmh_file = NULL;
 static char *lh_file = NULL;
 static char *rh_file = NULL;
 static char *y_file = NULL;
@@ -43,6 +44,7 @@ static char *params_file = NULL;
 static char *atlas_file = NULL;
 static char *guard_file = NULL;
 static char *vessel_file = NULL;
+static char *lesion_file = NULL;
 static char *deform_tpl_file = NULL;
 static char *mask_file = NULL;
 static char *model_dir = NULL;
@@ -59,6 +61,9 @@ static ArgvInfo argTable[] = {
      "Bias-corrected image, denoised unless -no-sanlm is given."},
     {"-las", ARGV_STRING, (char *)1, (char *)&las_file,
      "Locally normalised image (background 0, CSF 1/3, GM 2/3, WM 1)."},
+    {"-wmh", ARGV_STRING, (char *)1, (char *)&wmh_file,
+     "Probability of a white matter hyperintensity, 0 outside of those found (needs "
+     "-lesions). In -label it is added to the 3 of white matter."},
     {"-lh", ARGV_STRING, (char *)1, (char *)&lh_file,
      "Label map of the left hemisphere for the surface tools (needs -atlas): deep\n\t\t\tnuclei and lateral ventricles filled with white matter; cerebellum,\n\t\t\tbrainstem and the right hemisphere set to CSF."},
     {"-rh", ARGV_STRING, (char *)1, (char *)&rh_file,
@@ -90,14 +95,18 @@ static ArgvInfo argTable[] = {
     {"-vessels", ARGV_STRING, (char *)1, (char *)&vessel_file,
      "Vessel atlas (cat_angiogram.nii.gz of CAT-Templates): blood vessels labelled grey "
      "or white matter become CSF. It needs -atlas."},
+    {"-lesions", ARGV_STRING, (char *)1, (char *)&lesion_file,
+     "Lesion atlas (cat_wmh.nii.gz of CAT-Templates), for white matter hyperintensities: "
+     "with -amap, which calls them grey matter, they stay white matter; -wmh writes "
+     "them. It needs -atlas and -guard."},
     {"-deform-template", ARGV_STRING, (char *)1, (char *)&deform_tpl_file,
      "Template_0 of the deformation (a series by _0_, or all five,\n\t\t\tcomma-separated), GM and WM first.  Without it: the Template_*_GS\n\t\t\tseries next to a Template_*_GS_6class series, else the GM and WM of\n\t\t\tthe six-class templates."},
 
     {NULL, ARGV_HELP, NULL, NULL, "Stages:"},
     {"-no-dura", ARGV_CONSTANT, (char *)0, (char *)&opts.dura,
-     "Keep strips of dura and veins at the skull that are labelled white matter "
-     "(without -atlas they always stay), and with -models the rim of dura at the edge "
-     "of the brain."},
+     "Keep what lies around the brain: parts that are not connected with it, the rim of "
+     "dura at its edge, and strips of dura and veins at the skull that are labelled "
+     "white matter (without -atlas these always stay)."},
     {"-keep-noncortical-gm", ARGV_CONSTANT, (char *)0, (char *)&opts.noncortical_gm,
      "With -models: keep grey matter around the ventricles and in the brainstem that is "
      "a partial volume of white matter and CSF. It goes to these in -prob, the warped "
@@ -164,7 +173,8 @@ runs its stages:\n\
      start from (CAT_VolPartition), on voxels of -vox mm.\n\
 \n\
 With -atlas and -vessels, blood vessels labelled grey or white matter become\n\
-CSF after stage 2, which runs then.\n\
+CSF after stage 2, which runs then.  With -lesions, -amap or -wmh looks for\n\
+white matter hyperintensities there.\n\
 \n\
 With -models the networks of T1Prep (deepmriprep) take the place of stage 1:\n\
 \n\
@@ -206,11 +216,10 @@ int main(int argc, char *argv[])
     CAT_SegmentPriors priors;
     CAT_SegmentResult res;
     nifti_image *hdr_in = NULL, *hdr_tpl = NULL;
-    float *src, *label = NULL, *corrected = NULL, *las = NULL, *y = NULL, *iy = NULL;
-    float *jac = NULL;
-    unsigned char *prob = NULL, *mask = NULL;
+    CAT_SegmentOutputs out;
+    float *src, *vessels = NULL, *lesions = NULL;
+    unsigned char *mask = NULL;
     unsigned short *atlas = NULL, *guard = NULL;
-    float *vessels = NULL;
     double mat[16], vox[3], ovox[3], tvox[3];
     int dims[3], d2[3], k, ret, need_deform, need_warp, need_tissue, nvol = 1;
     CAT_Net net = {NULL, NULL};
@@ -222,12 +231,12 @@ int main(int argc, char *argv[])
        it while the tool runs */
     if (opts.verbose)
         setvbuf(stdout, NULL, _IOLBF, BUFSIZ);
-    if (!label_file && !prob_file && !corrected_file && !las_file && !lh_file && !rh_file &&
-        !y_file && !iy_file && !mwp1_file && !mwp2_file && !rp1_file && !rp2_file &&
+    if (!label_file && !prob_file && !corrected_file && !las_file && !wmh_file && !lh_file &&
+        !rh_file && !y_file && !iy_file && !mwp1_file && !mwp2_file && !rp1_file && !rp2_file &&
         !report_file && !params_file)
         cat_usage_error(argv[0], &usage,
                         "at least one output is required (-label, -prob, -corrected, -las, "
-                        "-lh, -rh, -y, -iy, -mwp1, -mwp2, -rp1, -rp2, -report or -params)");
+                        "-wmh, -lh, -rh, -y, -iy, -mwp1, -mwp2, -rp1, -rp2, -report or -params)");
     need_warp = mwp1_file || mwp2_file;
     need_tissue = need_warp || rp1_file || rp2_file;
     if ((lh_file || rh_file) && !atlas_file)
@@ -236,6 +245,12 @@ int main(int argc, char *argv[])
         cat_usage_error(argv[0], &usage, "-guard needs -atlas");
     if (vessel_file && !atlas_file)
         cat_usage_error(argv[0], &usage, "-vessels needs -atlas");
+    if (lesion_file && !guard_file)
+        cat_usage_error(argv[0], &usage, "-lesions needs -atlas and -guard");
+    if (lesion_file && !wmh_file && !opts.amap)
+        cat_usage_error(argv[0], &usage, "-lesions needs -amap or -wmh");
+    if (wmh_file && !lesion_file)
+        cat_usage_error(argv[0], &usage, "-wmh needs -lesions");
     if (no_las && !opts.amap && !las_file)
         cat_usage_error(argv[0], &usage,
                         "-no-las needs -amap or -las: without them no local normalisation runs");
@@ -261,7 +276,7 @@ int main(int argc, char *argv[])
 
     /* every output, before a minute of work and not after it */
     {
-        const char *const volumes[] = {label_file, prob_file, corrected_file, las_file,
+        const char *const volumes[] = {label_file, prob_file, corrected_file, las_file, wmh_file,
                                        lh_file,    rh_file,   y_file,         iy_file,
                                        mwp1_file,  mwp2_file, rp1_file,       rp2_file};
         const char *const others[] = {report_file, params_file};
@@ -347,6 +362,13 @@ int main(int argc, char *argv[])
                 exit(EXIT_FAILURE);
             priors.vessels = vessels;
         }
+        if (lesion_file)
+        {
+            lesions = CAT_SegmentIOReadMap(lesion_file, priors.wdims, priors.w_world2vox);
+            if (!lesions)
+                exit(EXIT_FAILURE);
+            priors.wmh = lesions;
+        }
     }
     if (mask_file)
     {
@@ -376,23 +398,24 @@ int main(int argc, char *argv[])
         free(m);
     }
 
-    if (label_file) label = (float *)malloc(sizeof(float) * n);
-    if (prob_file || need_tissue) prob = (unsigned char *)malloc(3 * n);
-    if (corrected_file) corrected = (float *)malloc(sizeof(float) * n);
-    if (las_file) las = (float *)malloc(sizeof(float) * n);
-    if (y_file || need_warp) y = (float *)malloc(sizeof(float) * 3 * nt);
-    if (iy_file) iy = (float *)malloc(sizeof(float) * 3 * n);
-    if (need_warp) jac = (float *)malloc(sizeof(float) * nt);
-    if ((label_file && !label) || ((prob_file || need_tissue) && !prob) ||
-        (corrected_file && !corrected) || (las_file && !las) || ((y_file || need_warp) && !y) ||
-        (iy_file && !iy) || (need_warp && !jac))
+    memset(&out, 0, sizeof(out));
+    if (label_file) out.label = (float *)malloc(sizeof(float) * n);
+    if (prob_file || need_tissue) out.prob = (unsigned char *)malloc(3 * n);
+    if (corrected_file) out.corrected = (float *)malloc(sizeof(float) * n);
+    if (las_file) out.las = (float *)malloc(sizeof(float) * n);
+    if (wmh_file) out.wmh = (float *)malloc(sizeof(float) * n);
+    if (y_file || need_warp) out.y = (float *)malloc(sizeof(float) * 3 * nt);
+    if (iy_file) out.iy = (float *)malloc(sizeof(float) * 3 * n);
+    if (need_warp) out.jac = (float *)malloc(sizeof(float) * nt);
+    if ((label_file && !out.label) || ((prob_file || need_tissue) && !out.prob) ||
+        (corrected_file && !out.corrected) || (las_file && !out.las) || (wmh_file && !out.wmh) ||
+        ((y_file || need_warp) && !out.y) || (iy_file && !out.iy) || (need_warp && !out.jac))
     {
         fprintf(stderr, "Error: out of memory.\n");
         exit(EXIT_FAILURE);
     }
 
-    ret = CAT_Segment(src, dims, mat, vox, &priors, mask, &opts, label, prob, corrected, las, y,
-                      iy, jac, &res);
+    ret = CAT_Segment(src, dims, mat, vox, &priors, mask, &opts, &out, &res);
     if (ret)
     {
         static const char *const why[] = {
@@ -401,9 +424,7 @@ int main(int argc, char *argv[])
             "too large at -vox)",
             "out of memory", "the registration or the unified segmentation failed",
             "the local normalisation found no samples of a tissue", "AMAP failed",
-            "no two hemispheres: the atlas names no left or no right side on the image (aseg "
-            "numbering is required), a side holds no tissue or less than the atlas has deep "
-            "nuclei there, or the two sides are not connected",
+            "the atlas names no left or no right side (aseg numbering is required)",
             "a network could not be run", "the networks found no brain in the image"};
 
         fprintf(stderr, "%s: The segmentation failed: %s.\n", argv[0],
@@ -411,18 +432,24 @@ int main(int argc, char *argv[])
         exit(EXIT_FAILURE);
     }
 
-    if (label_file && !write_nifti_float(label_file, label, DT_FLOAT32, 1.0, dims, vox, hdr_in))
+    {
+        const struct
+        {
+            const char *file;
+            float *map;
+        } maps[] = {{label_file, out.label}, {corrected_file, out.corrected},
+                    {las_file, out.las}, {wmh_file, out.wmh}};
+
+        for (k = 0; k < (int)(sizeof(maps) / sizeof(maps[0])); k++)
+            if (maps[k].file &&
+                !write_nifti_float(maps[k].file, maps[k].map, DT_FLOAT32, 1.0, dims, vox, hdr_in))
+                exit(EXIT_FAILURE);
+    }
+    if (prob_file && CAT_SegmentIOWriteBytes(prob_file, out.prob, dims, 3, hdr_in))
         exit(EXIT_FAILURE);
-    if (prob_file && CAT_SegmentIOWriteBytes(prob_file, prob, dims, 3, hdr_in))
+    if (y_file && CAT_SegmentIOWriteDeformation(y_file, out.y, priors.tdims, mat, hdr_tpl))
         exit(EXIT_FAILURE);
-    if (corrected_file &&
-        !write_nifti_float(corrected_file, corrected, DT_FLOAT32, 1.0, dims, vox, hdr_in))
-        exit(EXIT_FAILURE);
-    if (las_file && !write_nifti_float(las_file, las, DT_FLOAT32, 1.0, dims, vox, hdr_in))
-        exit(EXIT_FAILURE);
-    if (y_file && CAT_SegmentIOWriteDeformation(y_file, y, priors.tdims, mat, hdr_tpl))
-        exit(EXIT_FAILURE);
-    if (iy_file && CAT_SegmentIOWriteDeformation(iy_file, iy, dims, priors.tmat, hdr_in))
+    if (iy_file && CAT_SegmentIOWriteDeformation(iy_file, out.iy, dims, priors.tmat, hdr_in))
         exit(EXIT_FAILURE);
     if (need_tissue)
     {
@@ -434,10 +461,10 @@ int main(int argc, char *argv[])
             int warp;
         } maps[] = {{mwp1_file, 0, 1}, {mwp2_file, 1, 1}, {rp1_file, 0, 0}, {rp2_file, 1, 0}};
         float *tissue = (float *)malloc(sizeof(float) * n);
-        float *out = (float *)malloc(sizeof(float) * nt);
+        float *map = (float *)malloc(sizeof(float) * nt);
         int m;
 
-        if (!tissue || !out)
+        if (!tissue || !map)
         {
             fprintf(stderr, "Error: out of memory.\n");
             exit(EXIT_FAILURE);
@@ -447,11 +474,11 @@ int main(int argc, char *argv[])
             if (!maps[m].file)
                 continue;
             for (i = 0; i < n; i++)
-                tissue[i] = prob[maps[m].cls * n + i] / 255.0f;
-            if (maps[m].warp ? CAT_SegmentWarp(tissue, dims, mat, y, jac, priors.tdims,
-                                               priors.tmat, out)
+                tissue[i] = out.prob[maps[m].cls * n + i] / 255.0f;
+            if (maps[m].warp ? CAT_SegmentWarp(tissue, dims, mat, out.y, out.jac, priors.tdims,
+                                               priors.tmat, map)
                              : CAT_SegmentAffine(tissue, dims, mat, res.uniseg.affine,
-                                                 priors.tdims, priors.tmat, out))
+                                                 priors.tdims, priors.tmat, map))
             {
                 fprintf(stderr, "Error: %s could not be computed.\n", maps[m].file);
                 exit(EXIT_FAILURE);
@@ -463,24 +490,26 @@ int main(int argc, char *argv[])
                 for (i = 0; i < n; i++)
                     vn += tissue[i];
                 for (i = 0; i < nt; i++)
-                    vt += out[i];
+                    vt += map[i];
                 printf("%s: %.1f ml in the image, %.1f ml modulated\n", maps[m].cls ? "WM" : "GM",
                        vn * vox[0] * vox[1] * vox[2] / 1000.0,
                        vt * tvox[0] * tvox[1] * tvox[2] / 1000.0);
             }
-            if (!write_nifti_float(maps[m].file, out, DT_FLOAT32, 1.0, priors.tdims, tvox,
+            if (!write_nifti_float(maps[m].file, map, DT_FLOAT32, 1.0, priors.tdims, tvox,
                                    hdr_tpl))
                 exit(EXIT_FAILURE);
         }
         free(tissue);
-        free(out);
+        free(map);
     }
     for (k = 0; k < 3; k++)
         ovox[k] = (opts.vox > 0.0) ? opts.vox : vox[k];
-    if (lh_file && CAT_SegmentIOWriteLattice(lh_file, res.lh.map, res.lh.dims, res.lh.start,
+    if (lh_file && res.lh.map &&
+        CAT_SegmentIOWriteLattice(lh_file, res.lh.map, res.lh.dims, res.lh.start,
                                              res.lh.step, ovox, hdr_in))
         exit(EXIT_FAILURE);
-    if (rh_file && CAT_SegmentIOWriteLattice(rh_file, res.rh.map, res.rh.dims, res.rh.start,
+    if (rh_file && res.rh.map &&
+        CAT_SegmentIOWriteLattice(rh_file, res.rh.map, res.rh.dims, res.rh.start,
                                              res.rh.step, ovox, hdr_in))
         exit(EXIT_FAILURE);
     if (report_file && CAT_SegmentWriteJson(report_file, &res, &opts, argv[1]))
@@ -495,6 +524,15 @@ int main(int argc, char *argv[])
         exit(EXIT_FAILURE);
     }
 
+    /* everything else is written by now */
+    if ((lh_file || rh_file) && !res.part_done)
+    {
+        fprintf(stderr, "%s: No two hemispheres on the image: a side holds no tissue or less than "
+                        "the atlas has deep nuclei there, or the two are not connected.\n",
+                argv[0]);
+        exit(EXIT_FAILURE);
+    }
+
     CAT_NetOnnxClose(&net);
     CAT_SegmentResultFree(&res);
     free(src);
@@ -506,14 +544,16 @@ int main(int argc, char *argv[])
     free(atlas);
     free(guard);
     free(vessels);
+    free(lesions);
     free(mask);
-    free(label);
-    free(prob);
-    free(corrected);
-    free(las);
-    free(y);
-    free(iy);
-    free(jac);
+    free(out.label);
+    free(out.prob);
+    free(out.corrected);
+    free(out.las);
+    free(out.wmh);
+    free(out.y);
+    free(out.iy);
+    free(out.jac);
     nifti_image_free(hdr_in);
     nifti_image_free(hdr_tpl);
     return EXIT_SUCCESS;

@@ -3,6 +3,7 @@
 #include "CAT_SegmentIO.h"
 #include "CAT_NiftiLib.h"
 #include "useg_phantom.h"
+#include "segment_call.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -535,39 +536,39 @@ test_chain_arguments(void)
     MU_ASSERT("the bias field of 45 mm is estimated coarse to fine",
               o.uniseg.biasfwhm == 45.0 && o.uniseg.bias_levels == 2);
 
-    MU_ASSERT("no result is rejected", CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL,
+    MU_ASSERT("no result is rejected", segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL,
                                                    NULL, NULL, NULL, NULL, NULL, NULL) == 1);
-    MU_ASSERT("no image is rejected", CAT_Segment(NULL, idims, M, NULL, &pr, NULL, &o, NULL, NULL,
+    MU_ASSERT("no image is rejected", segment(NULL, idims, M, NULL, &pr, NULL, &o, NULL, NULL,
                                                   NULL, NULL, NULL, NULL, NULL, &res) == 1);
-    MU_ASSERT("no priors are rejected", CAT_Segment(img, idims, M, NULL, NULL, NULL, &o, NULL,
+    MU_ASSERT("no priors are rejected", segment(img, idims, M, NULL, NULL, NULL, &o, NULL,
                                                     NULL, NULL, NULL, NULL, NULL, NULL, &res) == 1);
     pr.templates[3] = NULL;
     MU_ASSERT("a missing template is rejected",
-              CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL, NULL,
+              segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL, NULL,
                           NULL, &res) == 1);
     phantom_priors(tpl, NULL, &pr);
     o.vox = -1.0;
     MU_ASSERT("a negative voxel size of the hemisphere maps is rejected",
-              CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL, NULL,
+              segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL, NULL,
                           NULL, &res) == 1);
     MU_ASSERT("... and leaves a result that can be freed", res.lh.map == NULL && res.rh.map == NULL);
     CAT_SegmentResultFree(&res);
     CAT_SegmentResultFree(NULL);
     o.vox = 0.5 * CAT_SEGMENT_VOX_MIN;
     MU_ASSERT("... and one that asks for maps of billions of voxels",
-              CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL, NULL,
+              segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL, NULL,
                           NULL, &res) == 1);
     MU_ASSERT("... before the unified segmentation has run", res.time_useg == 0.0);
     chain_options(&o);
     o.amap = 1;
     o.amap_opts.sub = 0;
     MU_ASSERT("an invalid option of AMAP is rejected",
-              CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL, NULL,
+              segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL, NULL,
                           NULL, &res) == 1);
     MU_ASSERT("... before the unified segmentation has run", res.time_useg == 0.0);
     o.amap = 0;
     MU_ASSERT("... and is no error without AMAP",
-              CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL, NULL,
+              segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL, NULL,
                           NULL, &res) == 0);
     CAT_SegmentResultFree(&res);
     {
@@ -583,7 +584,7 @@ test_chain_arguments(void)
                 atlas[v] = (unsigned short)((atlas[v] == 41) ? 2 : 3);
         phantom_priors(tpl, atlas, &pr);
         MU_ASSERT("an atlas without a right hemisphere is refused",
-                  CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL,
+                  segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL,
                               NULL, NULL, &res) == 6);
         MU_ASSERT("... before the unified segmentation has run", res.time_useg == 0.0);
         MU_ASSERT("... and leaves nothing to free",
@@ -607,12 +608,12 @@ test_chain_arguments(void)
             }
         phantom_priors(tpl, wide, &pr);
         pr.adims[0] = WX;
-        MU_ASSERT("an atlas without a right hemisphere on the image fails in the partition",
-                  CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL,
-                              NULL, NULL, &res) == 6);
-        MU_ASSERT("... after the unified segmentation", res.time_useg > 0.0);
-        MU_ASSERT("... and leaves nothing to free either",
-                  res.uniseg.bias_coef == NULL && res.lh.map == NULL && res.rh.map == NULL);
+        MU_ASSERT("an atlas without a right hemisphere on the image is no failure",
+                  segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL,
+                              NULL, NULL, &res) == 0);
+        MU_ASSERT("... but gives no hemisphere maps",
+                  res.volume[1] > 0.0 && !res.part_done && !res.lh.map && !res.rh.map);
+        CAT_SegmentResultFree(&res);
         free(wide);
         free(atlas);
         phantom_priors(tpl, NULL, &pr);
@@ -686,15 +687,14 @@ test_chain(void)
     o.las.fwhm_wm = 16.0;
     o.part.side_dilate *= 4.0;
     o.border = 5.0;
-    rc = CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, label, prob, cor, las, NULL, iy, NULL,
+    o.dura = 0; /* no tool of its own does this step */
+    rc = segment(img, idims, M, NULL, &pr, NULL, &o, label, prob, cor, las, NULL, iy, NULL,
                      &res);
     MU_ASSERT("the chain without AMAP runs", rc == 0);
     if (rc)
         goto done;
     MU_ASSERT("it says what it did",
-              res.las_done && !res.amap_done && res.part_done && res.dura_done);
-    MU_ASSERT("dura was looked for by default, and the phantom has none",
-              res.dura.n_strips == 0 && res.dura.tissue_ml == 0.0);
+              res.las_done && !res.amap_done && res.part_done && !res.dura_done);
     MU_ASSERT("grey and white matter are recovered",
               label_dice(label, truth, 0) > 0.90 && label_dice(label, truth, 1) > 0.95);
 
@@ -779,10 +779,10 @@ test_chain(void)
         pr.vessels = everywhere;
         memcpy(pr.vdims, pr.adims, sizeof(pr.vdims));
         memcpy(pr.v_world2vox, pr.a_world2vox, sizeof(pr.v_world2vox));
-        rc = CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, label, prob, NULL, las, NULL, NULL,
+        rc = segment(img, idims, M, NULL, &pr, NULL, &o, label, prob, NULL, las, NULL, NULL,
                          NULL, &vres);
         MU_ASSERT("the chain with a vessel atlas runs", rc == 0);
-        CAT_VesselAtlasToImage(everywhere, pr.vdims, pr.v_world2vox, mm, NI, here);
+        CAT_PartitionMapToImage(everywhere, pr.vdims, pr.v_world2vox, mm, NI, here);
         MU_ASSERT("so does the step by itself",
                   CAT_Vessels(rlas, rlabel, here, idims, ivox, gone, &found) == 0);
         for (i = 0; i < NI; i++)
@@ -801,7 +801,7 @@ test_chain(void)
                            res.volume[1] - res.volume[2]) < 1e-6);
         CAT_SegmentResultFree(&vres);
         o.vessels = 0;
-        rc = CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, label, NULL, NULL, NULL, NULL, NULL,
+        rc = segment(img, idims, M, NULL, &pr, NULL, &o, label, NULL, NULL, NULL, NULL, NULL,
                          NULL, &vres);
         MU_ASSERT("switched off the label map stays",
                   rc == 0 && !vres.vessels_done && memcmp(label, rlabel, sizeof(float) * NI) == 0);
@@ -818,8 +818,9 @@ test_chain(void)
     o.vox = 0.0;
     MU_ASSERT("AMAP is not part of the default chain", o.amap == 0);
     o.amap = 1;
+    o.dura = 0;
     o.amap_opts.sub = 40; /* not the default either */
-    rc = CAT_Segment(img, idims, M, ivox, &pr, NULL, &o, alabel, aprob, NULL, NULL, NULL, NULL,
+    rc = segment(img, idims, M, ivox, &pr, NULL, &o, alabel, aprob, NULL, NULL, NULL, NULL,
                      NULL, &ares);
     MU_ASSERT("the chain with AMAP runs", rc == 0);
     if (rc)
@@ -840,7 +841,7 @@ test_chain(void)
     MU_ASSERT("the label map is that of CAT_SegmentAmap()",
               memcmp(alabel, ralabel, sizeof(float) * NI) == 0);
     MU_ASSERT("the fractions too", memcmp(aprob, raprob, 3 * NI) == 0);
-    MU_ASSERT("no working grid was used", ares.grid_dims[0] == 0);
+    MU_ASSERT("no working grid was used", ares.grid.dims[0] == 0);
     MU_ASSERT("the summary of AMAP too",
               ares.amap_mean[0] == rmean[0] && ares.amap_mean[1] == rmean[1] &&
                   ares.amap_mean[2] == rmean[2] && ares.amap_changed_ml == rchanged &&
@@ -928,10 +929,12 @@ test_chain_without_atlas(void)
 {
     float **tpl = make_templates();
     float *img = (float *)malloc(sizeof(float) * NI), *label = (float *)malloc(sizeof(float) * NI);
+    float *cor = (float *)malloc(sizeof(float) * NI);
     CAT_SegmentPriors pr;
     CAT_SegmentOpts o;
     CAT_SegmentResult res;
     double M[16];
+    size_t i, head = 0, kept = 0;
     int rc;
 
     make_image(img, NULL, 2.0, 1);
@@ -939,9 +942,16 @@ test_chain_without_atlas(void)
     phantom_priors(tpl, NULL, &pr);
     chain_options(&o);
     o.amap = 0;
-    rc = CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, label, NULL, NULL, NULL, NULL, NULL,
+    rc = segment(img, idims, M, NULL, &pr, NULL, &o, label, NULL, cor, NULL, NULL, NULL,
                      NULL, &res);
     MU_ASSERT("the chain runs without an atlas", rc == 0);
+    for (i = 0; i < NI && !rc; i++)
+        if (img[i] > 0.0f && label[i] == 0.0f)
+        {
+            head++;
+            kept += cor[i] > 0.0f;
+        }
+    MU_ASSERT("the corrected image keeps the head round the brain", head > 1000 && kept == head);
     MU_ASSERT("... and makes no hemisphere maps",
               !res.part_done && res.lh.map == NULL && res.rh.map == NULL);
     MU_ASSERT("... nor looks for dura, which it could not tell from the cerebellum",
@@ -952,6 +962,7 @@ test_chain_without_atlas(void)
         CAT_SegmentResultFree(&res);
     free(img);
     free(label);
+    free(cor);
     free_templates(tpl);
 }
 
@@ -994,7 +1005,7 @@ test_chain_mask(void)
     phantom_priors(tpl, NULL, &pr);
     chain_options(&o);
     o.amap = 1;
-    rc = CAT_Segment(img, idims, M, NULL, &pr, mask, &o, label, NULL, NULL, las, NULL, NULL, NULL,
+    rc = segment(img, idims, M, NULL, &pr, mask, &o, label, NULL, NULL, las, NULL, NULL, NULL,
                      &res);
     MU_ASSERT("the chain runs with a mask", rc == 0 && res.las_done && res.amap_done);
     for (i = 0; i < NI && !rc; i++)
@@ -1050,32 +1061,34 @@ test_chain_grid(void)
     o.uniseg.shoot.regstr = 0.5; /* fewer iterations are enough here */
     o.grid = 6.0;
     MU_ASSERT("a grid coarser than the templates is refused",
-              CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL, NULL,
+              segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL, NULL,
                           NULL, &res) == 1);
     o.grid = -1.0;
     MU_ASSERT("a negative one too",
-              CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL, NULL,
+              segment(img, idims, M, NULL, &pr, NULL, &o, NULL, NULL, NULL, NULL, NULL, NULL,
                           NULL, &res) == 1);
     MU_ASSERT("... before anything has run", res.time_useg == 0.0);
     /* the filter without a working grid: two passes on the image */
     o.grid = 0.0;
     o.denoise = 1;
     MU_ASSERT("the filtered image is segmented on its own grid",
-              CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, label, NULL, NULL, NULL, NULL, NULL,
+              segment(img, idims, M, NULL, &pr, NULL, &o, label, NULL, NULL, NULL, NULL, NULL,
                           NULL, &res) == 0);
-    MU_ASSERT("... which is no working grid", res.grid_dims[0] == 0 && res.lh.map != NULL);
+    MU_ASSERT("... which is no working grid", res.grid.dims[0] == 0 && res.lh.map != NULL);
     MU_ASSERT("... and grey and white matter are recovered",
               label_dice(label, truth, 0) > 0.90 && label_dice(label, truth, 1) > 0.95);
     CAT_SegmentResultFree(&res);
     o.grid = 2.0;
     o.vox = 1.0;
-    rc = CAT_Segment(img, idims, M, NULL, &pr, NULL, &o, label, prob, cor, las, y, iy, jac, &res);
+    rc = segment(img, idims, M, NULL, &pr, NULL, &o, label, prob, cor, las, y, iy, jac, &res);
     MU_ASSERT("the segmentation on the working grid runs", rc == 0);
     if (rc)
         goto done;
+    MU_ASSERT("dura was looked for by default, and the phantom has no strips of it",
+              res.dura_done && res.dura.n_strips == 0 && res.dura.tissue_ml == 0.0);
     MU_ASSERT("the working grid has the voxel size asked for",
-              res.grid_dims[0] == 2 * TX && res.grid_dims[1] == 2 * TY &&
-                  res.grid_dims[2] == 2 * TZ);
+              res.grid.dims[0] == 2 * TX && res.grid.dims[1] == 2 * TY &&
+                  res.grid.dims[2] == 2 * TZ);
     MU_ASSERT("grey and white matter are recovered on the voxels of the image",
               label_dice(label, truth, 0) > 0.90 && label_dice(label, truth, 1) > 0.95);
     for (i = 0; i < NI; i++)
@@ -1182,7 +1195,7 @@ test_chain_grid(void)
     P[8] = M[10];
     P[11] = M[11];
     P[15] = 1.0;
-    rc = CAT_Segment(pimg, pdims, P, NULL, &pr, NULL, &o, plabel, NULL, NULL, NULL, NULL, NULL,
+    rc = segment(pimg, pdims, P, NULL, &pr, NULL, &o, plabel, NULL, NULL, NULL, NULL, NULL,
                      NULL, &ores);
     MU_ASSERT("the image runs in another storage order", rc == 0);
     if (!rc)

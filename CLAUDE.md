@@ -3177,16 +3177,25 @@ Measured and not done:
 segmentation, LAS, AMAP on the LAS image, partition into hemisphere maps; before LAS, dura and
 veins at the skull are taken out of the label map (below). It is a thin wrapper around
 `CAT_Segment()`, and its options are deliberately few: the outputs (`-label`, `-prob`,
-`-corrected`, `-las`, `-lh`, `-rh`, `-y`, `-iy`, `-mwp1`, `-mwp2`, `-rp1`, `-rp2`, `-report`,
-`-params`), the atlases (`-atlas`, `-guard`, `-deform-template`), `-no-dura`, `-no-las`,
+`-corrected`, `-las`, `-wmh`, `-lh`, `-rh`, `-y`, `-iy`, `-mwp1`, `-mwp2`, `-rp1`, `-rp2`, `-report`,
+`-params`), the atlases (`-atlas`, `-guard`, `-vessels`, `-lesions`, `-deform-template`), `-no-dura`, `-no-las`,
 `-amap`, `-skullstripped`, `-no-sanlm`, `-mask`, `-grid`, `-vox`, `-threads`, `-verbose`. The
 unified segmentation runs with T1Prep's settings and on T1Prep's working grid (next section),
 the other stages with their library defaults; whoever needs another setting chains the single
 tools.
 
-**Without `-amap` LAS changes no result.** Only AMAP and the `-las` output read the LAS image;
-label map, class maps and hemisphere maps come from the unified segmentation, so LAS does not
-even run by default (`"las": {"done": 0}` in the report). `-no-las` without one of the two is
+**T1Prep runs this function and no copy of it** (after 0.10.0, `cat_surf.vol_segment`), so a stage
+is changed here and nowhere else. T1Prep hands in its networks as a callback (`CAT_Net`), gets a
+callback at every step for its progress bar (`CAT_SegmentOpts::step`), and reads volumes of atlas
+regions and warped maps from the working grid (`keep_grid`, `CAT_SegmentResult::grid`).
+
+`Lib/CAT_Segment.c` has three layers: `segment_two_pass()` (registration, filter, skull-strip in RAS
+order), `segment_on_grid()` (image to the working grid, results back) and `segment_image()`, which
+runs the `stage_*()` functions on one grid. They share the struct `Stages`; every map in it belongs
+to `segment_image()`. The caller names the maps it wants in `CAT_SegmentOutputs`.
+
+**Without `-amap`, `-vessels` and `-wmh` LAS changes no result.** Only these and the `-las` output read the LAS image,
+so LAS does not even run without them (`"las": {"done": 0}` in the report). `-no-las` without one of the two is
 therefore refused; it used to be accepted and to change nothing.
 
 **With `grid` 0, `denoise` 0, `dura` 0 and without AMAP it is the chain of the single tools bit
@@ -4098,15 +4107,14 @@ order, `CAT_BrainNetStrip()`, the registration of the unfiltered head with
 - `-mask` (lesions) and other grids are refused. `-skullstripped 1` takes what holds data for the
   brain.
 - **Against the code of T1Prep 0.9.10 with the same steps, in grey and white matter** (one scan): 0.09% of the
-  voxels differ by more than 0.1, Dice 0.998 / 0.999. T1Prep closes the brain mask before the
-  networks, which takes away the lowest 3.5 mm of brainstem at the border of the grid; the chain
-  keeps them.
+  voxels differ by more than 0.1, Dice 0.998 / 0.999.
 - `test_brainnet.c` (`test_chain`) runs the chain on a phantom with stand-in networks.
 
 **Two rules of T1Prep follow the networks** and not the unified segmentation, whose priors keep
 dura and ventricle walls out:
 
-- `CAT_DuraRim()` (`dura`, `-no-dura`): the skull-strip leaves one or two voxels of dura outside the
+- `CAT_DuraRim()` (`dura`, `-no-dura`; also after the unified segmentation, whose label map is cut to
+  the largest connected brain first): the skull-strip leaves one or two voxels of dura outside the
   CSF, which count for CSF and TIV. Found by the order of the layers on a grid of about 1 mm. Not the
   same as `CAT_DuraRemove()`, which looks for strips labelled *white matter* and needs an atlas. The
   rule is that of the Python original.
@@ -4164,6 +4172,22 @@ map alone and lowers white matter that is cut off.
 - The atlas needs the deformation. Placed by the affine registration it finds 50% instead of 65% on
   `sub-02`, and takes more cortex.
 - `test_vessels.c`.
+
+**White matter hyperintensities** (`CAT_Lesions()`, `-lesions cat_wmh.nii.gz`, needs `-atlas` and
+`-guard`): looked for with `-amap`, whose grey matter in them goes back to white matter, and for the
+output `-wmh`. In the label map a lesion is 3 plus its probability. The rule is T1Prep's
+(`_lesions.py` up to 0.10.0): discrepancy between label and image in the deep white matter less its
+local level, and the lesion atlas, in a logistic model. T1Prep's `evaluation/tools/fit_wmh_calibration.py`
+refits the constants of `Lib/CAT_Lesions.c`.
+
+- The image is normalised with one scale for the whole brain for it (LAS with strength 0). The local
+  scale follows a lesion and takes 40% of its contrast.
+- It needs a label map that calls lesions white matter. The networks do; the unified segmentation
+  does as long as a lesion is not as dark as grey matter.
+- The atlases lie through the deformation, where T1Prep placed them by the affine registration alone.
+- `scripts/CAT_Preprocess` looks for them with `--lesions` only: the atlas is in the set
+  `templates_volumes` (20 MB), which nothing else there needs.
+- `test_lesions.c`; the chain with AMAP in `test_brainnet.c`.
 
 ## Architecture rules
 

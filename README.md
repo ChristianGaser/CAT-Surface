@@ -151,7 +151,7 @@ Below is a summary of the available command-line programs in CAT-Surface, each d
 | **CAT_VolOrnlm**                | Optimized blockwise non-local means (ORNLM) denoising with Rician correction; the strength follows the noise estimated from the image. |
 | **CAT_VolLas**                  | Local adaptive segmentation (LAS): maps a bias-corrected T1 image onto the label scale through tissue levels that vary over the image, from the corrected image and label map of `CAT_VolUnifiedSeg`. `-simple` is CAT12's simple LAS. |
 | **CAT_VolPartition**            | Splits a label map into the two hemisphere maps the surface tools start from: the other hemisphere, cerebellum and brainstem become CSF, deep nuclei and lateral ventricles white matter. Atlases come through the `-iy` of `CAT_VolUnifiedSeg`; `-vox 0.5` writes the maps on 0.5 mm voxels for `CAT_VolThicknessPbt`. |
-| **CAT_VolSegment**              | Tissue segmentation of a T1 image in one call: the unified segmentation of `CAT_VolUnifiedSeg` as T1Prep `--unified-seg` runs it (affine registration, SANLM filter, segmentation on a 0.5 mm grid in template space; `-grid 0` stays on the grid of the image), with `-amap` local adaptive segmentation (`CAT_VolLas`) and AMAP on the normalised image, and with `-atlas`, the two hemisphere maps of `CAT_VolPartition` on 0.5 mm voxels (`-lh`, `-rh`) for `CAT_SurfEstimate`, or `CAT_VolThicknessPbt` and `CAT_VolMarchingCubes`. With `-atlas` it also removes strips of dura and veins at the skull that were labelled white matter (`-no-dura` keeps them). Few options; every stage has a tool of its own with all of them. |
+| **CAT_VolSegment**              | Tissue segmentation of a T1 image in one call: the unified segmentation of `CAT_VolUnifiedSeg` as T1Prep `--unified-seg` runs it (affine registration, SANLM filter, segmentation on a 0.5 mm grid in template space; `-grid 0` stays on the grid of the image), with `-amap` local adaptive segmentation (`CAT_VolLas`) and AMAP on the normalised image, and with `-atlas`, the two hemisphere maps of `CAT_VolPartition` on 0.5 mm voxels (`-lh`, `-rh`) for `CAT_SurfEstimate`, or `CAT_VolThicknessPbt` and `CAT_VolMarchingCubes`. With `-atlas` it also removes strips of dura and veins at the skull that were labelled white matter (`-no-dura` keeps them), and with `-lesions` it finds white matter hyperintensities (`-wmh`), which AMAP then does not call grey matter. This is the segmentation T1Prep runs. Few options; every stage has a tool of its own with all of them. |
 | **CAT_VolSkullstrip**           | Skull-stripping of a T1 image of any orientation and voxel size with the two networks of deepbet, as T1Prep does it: brain, mask and probability. The networks are run by ONNX Runtime, see [Neural networks](#neural-networks-cat_volskullstrip-cat_volsegment--models). |
 | **CAT_SurfEstimate**            | Cortical surfaces and thickness of one hemisphere in one call, from a hemisphere map of `CAT_VolSegment`, with the settings and in the order of T1Prep: PBT with the sulcal barrier, marching cubes, central, pial and white surfaces, folding-corrected thickness, area, spherical registration and surface atlases. `-report` writes the quality measures T1Prep reports, `-initial-surf` starts from a given surface instead of marching cubes. Every step has a tool of its own with all of its options. |
 
@@ -287,7 +287,8 @@ names. The label map is refined by local adaptive segmentation and AMAP
 out. `--networks` segments with T1Prep's [neural networks](#neural-networks-cat_volskullstrip-cat_volsegment--models)
 instead of the unified segmentation, without AMAP unless `--amap` is given, and
 downloads them and ONNX Runtime on the first run. The two ways give different
-thickness and volumes: use one of them for all images of a study. Like the shell script of T1Prep it takes the binaries for the system and
+thickness and volumes: use one of them for all images of a study. `--lesions` looks
+for white matter hyperintensities as well (`mri/p4<name>.nii`). Like the shell script of T1Prep it takes the binaries for the system and
 processor from `bin/<system>` beside its own folder (`MacOS`, `MacOSIntel`,
 `Linux`, `LinuxARM64`, `Windows`), else from the PATH or `--bin-dir`; the
 templates and atlases come from `data/` beside its folder, where it downloads
@@ -347,8 +348,7 @@ CAT_VolSegment -models data/networks_onnx -label p0.nii -corrected m.nii \
 
 With `-models` the networks take the place of the unified segmentation in
 `CAT_VolSegment`; the bias field is estimated from their own label map, and all other
-options and outputs stay. With `-vessels`, blood vessels labelled grey or white matter
-become CSF, with and without the networks. The networks run on the CPU. On four cores a
+options and outputs stay. The networks run on the CPU. On four cores a
 skull-strip takes about 3 s and 0.7 GB, the label map of a 1 mm scan about 80 s and 3.6
 GB.
 

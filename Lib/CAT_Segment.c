@@ -18,6 +18,8 @@
 #include "CAT_Segment.h"
 #include "CAT_Amap.h"
 #include "CAT_BrainNet.h"
+#include "CAT_Lesions.h"
+#include "CAT_Math.h"
 #include "CAT_NoncorticalGm.h"
 #include "CAT_Nlm.h"
 #include "CAT_SegmentGrid.h"
@@ -77,12 +79,16 @@ void CAT_SegmentOptionsInit(CAT_SegmentOpts *opt)
     opt->dura = 1;
     opt->noncortical_gm = 1;
     opt->vessels = 1;
+    opt->lesions = 1;
     CAT_LasOptionsInit(&opt->las);
     opt->amap = 0;
     CAT_SegmentAmapOptionsInit(&opt->amap_opts);
     CAT_PartitionOptionsInit(&opt->part);
     opt->vox = 0.5;
     opt->border = 3.0;
+    opt->keep_grid = 0;
+    opt->step = NULL;
+    opt->step_data = NULL;
     opt->verbose = 0;
 }
 
@@ -98,8 +104,11 @@ void CAT_SegmentResultFree(CAT_SegmentResult *res)
     CAT_UnifiedSegResultFree(&res->uniseg);
     free(res->lh.map);
     free(res->rh.map);
-    res->lh.map = NULL;
-    res->rh.map = NULL;
+    free(res->grid.label);
+    free(res->grid.prob);
+    free(res->grid.iy);
+    res->lh.map = res->rh.map = res->grid.label = res->grid.iy = NULL;
+    res->grid.prob = NULL;
 }
 
 /* The fractions of CSF, GM and WM a label says: below 1 the rest is no
@@ -370,169 +379,365 @@ int CAT_SegmentAmap(const float *src, const float *label0, const int dims[3],
 
 static int affine_inverse(const double m[16], double inv[16]);
 
-/* An atlas on the grid of the image, through the positions in mm, and its
-   roles added.  guard: the roles of the guard atlas instead of the aseg ones,
-   and region, optional (NULL), where grey matter is none by that atlas.
+/* What the stages of the segmentation work on: one grid, and the maps on it.
+   Every map belongs to segment_image(), which frees it. */
+typedef struct
+{
+    const int *dims;
+    const double *vox;
+    size_t n;       /* voxels */
+    double voxvol;  /* ml of one */
+    const unsigned char *mask;
+    const CAT_SegmentPriors *priors;
+    const CAT_SegmentOpts *o;
+    CAT_SegmentResult *res;
+    float *lab;               /* label map */
+    float *cor;               /* bias-corrected image */
+    float *las;               /* locally normalised image */
+    float *wmh;               /* probability of a lesion */
+    float *wmh_atlas;         /* the atlases on this grid */
+    float *vessel_atlas;
+    unsigned short *roles;    /* of the partition */
+    unsigned char *region;    /* where grey matter is no cortex */
+    unsigned char *no_lesion; /* where there are no lesions */
+    unsigned char *pve;       /* fractions of GM, WM, CSF ... */
+    double ml[3];             /* ... and the volumes of these three */
+} Stages;
+
+/* A stage begins: 0, or 9 if the caller wants to stop. */
+static int
+begin(const CAT_SegmentOpts *o, const char *name)
+{
+    return (o->step && o->step(name, o->step_data)) ? 9 : 0;
+}
+
+/* The atlases on this grid, through the positions mm in template space.
    Returns 0, or 2 if memory ran out. */
 static int
-add_roles(const unsigned short *atlas, const int adims[3], const double world2vox[16],
-          const float *mm, size_t n, int guard, unsigned short *roles, unsigned char *region)
+place_atlases(Stages *s, const float *mm)
 {
-    unsigned short *a = (unsigned short *)malloc(sizeof(unsigned short) * n);
+    const CAT_SegmentPriors *p = s->priors;
+    unsigned short *a = (unsigned short *)malloc(sizeof(unsigned short) * s->n);
 
-    if (!a)
+    s->roles = (unsigned short *)calloc(s->n, sizeof(unsigned short));
+    if (!a || !s->roles)
+    {
+        free(a);
         return 2;
-    CAT_PartitionAtlasToImage(atlas, adims, world2vox, mm, n, a);
-    if (guard)
-        CAT_PartitionRolesNmm(a, n, roles);
-    else
-        CAT_PartitionRolesAseg(a, n, roles);
-    if (region)
-        CAT_NoncorticalGmRegion(a, n, region);
+    }
+    CAT_PartitionAtlasToImage(p->atlas, p->adims, p->a_world2vox, mm, s->n, a);
+    CAT_PartitionRolesAseg(a, s->n, s->roles);
+    if (p->guard)
+    {
+        CAT_PartitionAtlasToImage(p->guard, p->gdims, p->g_world2vox, mm, s->n, a);
+        CAT_PartitionRolesNmm(a, s->n, s->roles);
+        if (s->region)
+            CAT_NoncorticalGmRegion(a, s->n, s->region);
+        if (s->no_lesion)
+            CAT_LesionsExclude(a, s->n, s->no_lesion);
+    }
     free(a);
+    if (s->vessel_atlas)
+        CAT_PartitionMapToImage(p->vessels, p->vdims, p->v_world2vox, mm, s->n, s->vessel_atlas);
+    if (s->wmh_atlas)
+        CAT_PartitionMapToImage(p->wmh, p->wdims, p->w_world2vox, mm, s->n, s->wmh_atlas);
     return 0;
 }
 
-/* The grey and white matter of the fractions pve6 goes to the CSF where gone is
-   set; moved: how much of the two, in voxels. */
+/* The grey and white matter of the fractions goes to the CSF where gone is set,
+   and their volumes follow. */
 static void
-fractions_to_csf(const unsigned char *gone, size_t n, unsigned char *pve6, double moved[2])
+fractions_to_csf(Stages *s, const unsigned char *gone)
 {
+    unsigned char *gm = s->pve, *wm = gm ? gm + s->n : NULL, *csf = gm ? wm + s->n : NULL;
     size_t i;
-    int k;
 
-    for (i = 0; i < n; i++)
-    {
-        int csf = pve6[2 * n + i];
-
-        if (!gone[i])
-            continue;
-        for (k = 0; k < 2; k++)
+    for (i = 0; gm && i < s->n; i++)
+        if (gone[i])
         {
-            moved[k] += pve6[k * n + i] / 255.0;
-            csf += pve6[k * n + i];
-            pve6[k * n + i] = 0;
+            s->ml[0] -= gm[i] / 255.0 * s->voxvol;
+            s->ml[1] -= wm[i] / 255.0 * s->voxvol;
+            s->ml[2] += (gm[i] + wm[i]) / 255.0 * s->voxvol;
+            csf[i] = (unsigned char)fmin(csf[i] + gm[i] + wm[i], 255);
+            gm[i] = wm[i] = 0;
         }
-        pve6[2 * n + i] = (unsigned char)(csf < 255 ? csf : 255);
-    }
 }
 
 /* Strips of dura and veins at the skull that the label map calls white matter
    become CSF, in the cerebrum as the roles say it.  mm: the positions in
-   template space; pve6: optional (NULL), the fractions, which follow.  moved:
-   the GM and WM that went from them to the CSF, in voxels.  The return value
-   is that of CAT_DuraRemove(). */
+   template space.  The return value is that of CAT_DuraRemove(). */
 static int
-remove_dura(float *lab, const float *cor, const float *mm, const unsigned char *mask,
-            const unsigned short *roles, const int dims[3], const double vox[3],
-            const CAT_SegmentPriors *priors, unsigned char *pve6, double moved[2],
-            CAT_DuraResult *res)
+remove_dura(Stages *s, const float *mm)
 {
-    const size_t n = (size_t)dims[0] * dims[1] * dims[2];
-    unsigned char *region = (unsigned char *)malloc(n), *gone = (unsigned char *)malloc(n);
+    const CAT_SegmentPriors *p = s->priors;
+    unsigned char *region = (unsigned char *)malloc(s->n), *gone = (unsigned char *)malloc(s->n);
     double w2v[16];
     size_t i;
     int rc;
 
     if (!region || !gone)
         rc = 2;
-    else if (affine_inverse(priors->tmat, w2v))
+    else if (affine_inverse(p->tmat, w2v))
         rc = 1;
     else
     {
-        for (i = 0; i < n; i++)
-            region[i] = (roles[i] & (CAT_PART_LEFT | CAT_PART_RIGHT))           ? 1
-                        : (roles[i] & (CAT_PART_EXCLUDE | CAT_PART_BRAINSTEM)) ? 2
-                                                                               : 0;
-        rc = CAT_DuraRemove(lab, cor, mm, mask, region, dims, vox,
-                            priors->templates[CAT_SHOOT_NTEMPLATES - 1], priors->tdims, w2v, gone,
-                            res);
+        for (i = 0; i < s->n; i++)
+            region[i] = (s->roles[i] & (CAT_PART_LEFT | CAT_PART_RIGHT))           ? 1
+                        : (s->roles[i] & (CAT_PART_EXCLUDE | CAT_PART_BRAINSTEM)) ? 2
+                                                                                  : 0;
+        rc = CAT_DuraRemove(s->lab, s->cor, mm, s->mask, region, s->dims, s->vox,
+                            p->templates[CAT_SHOOT_NTEMPLATES - 1], p->tdims, w2v, gone,
+                            &s->res->dura);
     }
-    if (!rc && pve6)
-        fractions_to_csf(gone, n, pve6, moved);
+    if (!rc)
+        fractions_to_csf(s, gone);
     free(region);
     free(gone);
+    s->res->dura_done = !rc;
+    if (!rc && s->o->verbose)
+        printf("Dura: %d strips at the skull, %.2f ml of white matter and %.2f ml of tissue "
+               "became CSF\n",
+               s->res->dura.n_strips, s->res->dura.wm_ml, s->res->dura.tissue_ml);
     return rc;
 }
 
-/* Blood vessels that the label map calls grey or white matter become CSF: in
-   the label map, the locally normalised image las and the fractions pve6.
-   atlas: the vessel atlas on this grid; mask: optional (NULL), voxels where it
-   is zero stay; moved as in remove_dura(). */
-static int
-remove_vessels(float *lab, float *las, const float *atlas, const unsigned char *mask,
-               const int dims[3], const double vox[3], unsigned char *pve6, double moved[2],
-               CAT_VesselResult *res)
+/* What is no brain leaves it: label map, bias-corrected image and fractions
+   become 0 there, and the volumes of the fractions follow. */
+static void
+cut_off(Stages *s, const unsigned char *gone)
 {
-    const size_t n = (size_t)dims[0] * dims[1] * dims[2];
-    unsigned char *gone = (unsigned char *)malloc(n);
     size_t i;
-    int rc = gone ? CAT_Vessels(las, lab, atlas, dims, vox, gone, res) : 2;
+    int k;
 
-    for (i = 0; !rc && i < n; i++)
+    for (i = 0; i < s->n; i++)
     {
-        gone[i] = gone[i] && (!mask || mask[i]);
-        if (gone[i])
+        if (!gone[i])
+            continue;
+        s->lab[i] = s->cor[i] = 0.0f;
+        for (k = 0; k < 3; k++)
         {
-            lab[i] = 1.0f;
-            las[i] = fminf(las[i], 1.0f / 3.0f);
+            s->ml[k] -= s->pve[k * s->n + i] / 255.0 * s->voxvol;
+            s->pve[k * s->n + i] = 0;
         }
     }
-    if (!rc && pve6)
-        fractions_to_csf(gone, n, pve6, moved);
-    free(gone);
+}
+
+/* The brain of the unified segmentation is the largest connected part of where
+   grey matter, white matter and CSF are more likely than the rest of the head,
+   with its holes. */
+static int
+cut_to_brain(Stages *s)
+{
+    unsigned char *mask = (unsigned char *)malloc(s->n);
+    int d[3] = {s->dims[0], s->dims[1], s->dims[2]}, rc = 2;
+    size_t i;
+
+    if (!mask)
+        return 2;
+    for (i = 0; i < s->n; i++)
+        mask[i] = s->pve[i] + s->pve[s->n + i] + s->pve[2 * s->n + i] >= 128;
+    keep_largest_cluster(mask, 0.5, d, DT_UINT8, 0, 1, 26);
+    if (!fill_voids(mask, d))
+    {
+        for (i = 0; i < s->n; i++)
+            mask[i] = !mask[i];
+        cut_off(s, mask);
+        rc = 0;
+    }
+    free(mask);
     return rc;
 }
 
-/* The rim of dura leaves the brain: label map and bias-corrected image become 0
-   there. */
+/* The rim of dura leaves the brain. */
 static int
-remove_dura_rim(float *lab, float *cor, const int dims[3], const double vox[3],
-                CAT_DuraRimResult *res)
+remove_dura_rim(Stages *s)
 {
-    const size_t n = (size_t)dims[0] * dims[1] * dims[2];
-    unsigned char *rim = (unsigned char *)malloc(n);
-    size_t i;
-    int rc = rim ? CAT_DuraRim(cor, lab, dims, vox, rim, res) : 2;
+    unsigned char *rim = (unsigned char *)malloc(s->n);
+    int rc = rim ? CAT_DuraRim(s->cor, s->lab, s->dims, s->vox, rim, &s->res->rim) : 2;
 
-    for (i = 0; !rc && i < n; i++)
-        if (rim[i])
-            lab[i] = cor[i] = 0.0f;
+    if (!rc)
+        cut_off(s, rim);
     free(rim);
+    if (!rc && s->o->verbose)
+        printf("Dura: %.2f ml at the edge of the brain removed%s\n", s->res->rim.ml,
+               s->res->rim.skipped ? " (not looked for: no contrast)" : "");
     return rc;
 }
 
 /* Grey matter that is a partial volume of white matter and CSF goes to them by
-   halves: in the fractions and in the volumes of res, not in the label map,
-   which would stay the same. */
+   halves: in the fractions and in their volumes, not in the label map, which
+   would stay the same. */
 static int
-split_noncortical_gm(const float *lab, const unsigned char *region, const int dims[3],
-                     const double vox[3], unsigned char *pve, CAT_SegmentResult *res)
+split_noncortical_gm(Stages *s)
 {
-    const size_t n = (size_t)dims[0] * dims[1] * dims[2];
-    const double voxvol = vox[0] * vox[1] * vox[2] / 1000.0;
-    unsigned char *mask = (unsigned char *)malloc(n);
-    double gm = 0.0;
+    unsigned char *mask = (unsigned char *)malloc(s->n);
+    unsigned char *gm = s->pve, *wm = gm + s->n, *csf = wm + s->n;
+    double ml = 0.0;
     size_t i;
-    int rc = mask ? CAT_NoncorticalGm(lab, region, dims, vox, mask, &res->noncortical_gm_ml) : 2;
+    int rc = mask ? CAT_NoncorticalGm(s->lab, s->region, s->dims, s->vox, mask,
+                                      &s->res->noncortical_gm_ml)
+                  : 2;
 
-    for (i = 0; !rc && i < n; i++)
+    for (i = 0; !rc && i < s->n; i++)
         if (mask[i])
         {
-            const int half = pve[i] / 2;
+            const int half = gm[i] / 2;
             double f[3];
 
-            label_fractions((double)lab[i], f);
-            gm += f[1];
-            pve[n + i] = (unsigned char)(pve[n + i] + half);
-            pve[2 * n + i] = (unsigned char)(pve[2 * n + i] + pve[i] - half);
-            pve[i] = 0;
+            label_fractions((double)s->lab[i], f);
+            ml += f[1] * s->voxvol;
+            wm[i] = (unsigned char)(wm[i] + half);
+            csf[i] = (unsigned char)(csf[i] + gm[i] - half);
+            gm[i] = 0;
         }
     free(mask);
-    res->uniseg.pve_volume[0] -= gm * voxvol;
-    res->uniseg.pve_volume[1] += 0.5 * gm * voxvol;
-    res->uniseg.pve_volume[2] += 0.5 * gm * voxvol;
+    s->ml[0] -= ml;
+    s->ml[1] += 0.5 * ml;
+    s->ml[2] += 0.5 * ml;
+    if (!rc && s->o->verbose)
+        printf("Grey matter that is a partial volume of WM and CSF: %.2f ml of voxels\n",
+               s->res->noncortical_gm_ml);
     return rc;
+}
+
+/* The corrected image on the scale of its tissues; what the mask takes out
+   carries no data: not finite, it is no sample and maps to 0, which AMAP reads
+   as no data in turn.  Returns 0 or a code of CAT_Segment(): 4 for an image
+   without the contrast of a T1. */
+static int
+normalise(const Stages *s, double strength, float *out, CAT_LasResult *res)
+{
+    CAT_LasOptions las = s->o->las;
+    float *masked = NULL;
+    size_t i;
+    int rc;
+
+    las.strength = strength;
+    if (s->mask)
+    {
+        masked = (float *)malloc(sizeof(float) * s->n);
+        if (!masked)
+            return 2;
+        for (i = 0; i < s->n; i++)
+            masked[i] = s->mask[i] ? s->cor[i] : (float)NAN;
+    }
+    rc = CAT_Las(masked ? masked : s->cor, s->lab, NULL, s->dims, s->vox, &las, out, NULL, NULL,
+                 NULL, res);
+    free(masked);
+    return (rc == 2) ? 4 : rc ? 1 : 0;
+}
+
+/* An image without the contrast of a T1: only its white matter becomes 1. */
+static int
+scale_to_white_matter(Stages *s)
+{
+    float *wm = (float *)malloc(sizeof(float) * s->n);
+    double level = 0.0;
+    size_t i;
+    int n = 0;
+
+    if (!wm)
+        return 2;
+    for (i = 0; i < s->n; i++)
+        if (fabsf(s->lab[i] - 3.0f) < 0.1f && s->cor[i] > 0.0f && (!s->mask || s->mask[i]))
+            wm[n++] = s->cor[i];
+    if (n)
+        level = get_median(wm, n, 0, DT_FLOAT32);
+    free(wm);
+    if (!(level > 0.0))
+        return 4;
+    for (i = 0; i < s->n; i++)
+        s->las[i] = (!s->mask || s->mask[i]) ? (float)(s->cor[i] / level) : 0.0f;
+    fprintf(stderr, "Warning: no T1 contrast between CSF, GM and WM: the image is only scaled to "
+                    "WM = 1, and blood vessels are not removed.\n");
+    return 0;
+}
+
+/* The lesions, in the image with one scale for the whole brain. */
+static int
+find_lesions(Stages *s)
+{
+    float *global = (float *)malloc(sizeof(float) * s->n);
+    CAT_LasResult scale;
+    size_t i;
+    int rc = global ? normalise(s, 0.0, global, &scale) : 2;
+
+    for (i = 0; !rc && s->mask && i < s->n; i++)
+        if (!s->mask[i])
+            global[i] = s->lab[i] / 3.0f; /* no data, no lesion */
+    if (!rc)
+        rc = CAT_Lesions(global, s->lab, s->wmh_atlas, s->no_lesion, s->dims, s->vox, s->wmh, NULL,
+                         &s->res->lesions_ml);
+    free(global);
+    s->res->lesions_done = !rc;
+    if (!rc && s->o->verbose)
+        printf("Lesions: %.2f ml of white matter hyperintensities\n", s->res->lesions_ml);
+    return rc;
+}
+
+/* Blood vessels that the label map calls grey or white matter become CSF: in
+   the label map, the locally normalised image and the fractions. */
+static int
+remove_vessels(Stages *s)
+{
+    unsigned char *gone = (unsigned char *)malloc(s->n);
+    size_t i;
+    int rc = gone ? CAT_Vessels(s->las, s->lab, s->vessel_atlas, s->dims, s->vox, gone,
+                                &s->res->vessels)
+                  : 2;
+
+    for (i = 0; !rc && i < s->n; i++)
+    {
+        gone[i] = gone[i] && (!s->mask || s->mask[i]);
+        if (gone[i])
+        {
+            s->lab[i] = 1.0f;
+            s->las[i] = fminf(s->las[i], 1.0f / 3.0f);
+        }
+    }
+    if (!rc)
+        fractions_to_csf(s, gone);
+    free(gone);
+    s->res->vessels_done = !rc;
+    if (!rc && s->o->verbose)
+        printf("Blood vessels: %.2f ml of tissue became CSF, %.2f ml of it labelled white "
+               "matter\n",
+               s->res->vessels.ml, s->res->vessels.wm_ml);
+    return rc;
+}
+
+/* The grey matter AMAP finds in lesions goes back to white matter: AMAP knows
+   intensities, and a lesion is as dark as grey matter.  Without lesions only
+   the volumes are summed up.  AMAP's label holds two tissues at most, so it
+   says the fractions; where its limit kept the label of the unified
+   segmentation that is a posterior mean, read here as two tissues as well:
+   about 1.7 ml of tissue counted as CSF on a 1 mm brain. */
+static void
+amap_volumes(Stages *s, unsigned char *prob)
+{
+    double *volume = s->res->volume; /* CSF, GM, WM */
+    size_t i;
+    int k;
+
+    for (i = 0; i < s->n; i++)
+    {
+        double f[3];
+
+        label_fractions((double)s->lab[i], f);
+        if (s->wmh && s->wmh[i] > 0.0f)
+        {
+            f[2] += f[1];
+            f[1] = 0.0;
+            s->lab[i] = (float)(f[0] + 3.0 * f[2]);
+            if (prob)
+            {
+                prob[s->n + i] = (unsigned char)fmin(prob[s->n + i] + prob[i], 255);
+                prob[i] = 0;
+            }
+        }
+        for (k = 0; k < 3; k++)
+            volume[k] += f[k] * s->voxvol;
+    }
 }
 
 /* Whether an atlas, in its own space, holds labels of both hemispheres in
@@ -560,6 +765,13 @@ atlas_names_sides(const unsigned short *atlas, const int adims[3])
     return left && right;
 }
 
+/* The codes of CAT_Segment() for those of the resampling of a hemisphere map. */
+static int
+resample_code(int rc)
+{
+    return (rc == 3) ? 2 : (rc == 2) ? 6 : rc;
+}
+
 /* A hemisphere map on voxels of vox mm, or as it is (vox 0); map is taken
    over or freed.  Returns 0, 1 if the lattice is refused, 2 if memory ran
    out, 6 if the map is empty. */
@@ -583,11 +795,7 @@ finish_hemi(float *map, const int dims[3], const double voxelsize[3], double vox
     rc = CAT_PartitionResample(map, dims, voxelsize, vox, border, &h->map, h->dims, h->start,
                                h->step);
     free(map);
-    if (rc == 3)
-        return 2;
-    if (rc == 1)
-        return 1;
-    return rc ? 6 : 0;
+    return resample_code(rc);
 }
 
 /* The codes of CAT_Segment() for those of the CAT_BrainNet functions. */
@@ -605,361 +813,325 @@ uniseg_code(int rc)
 }
 
 /* What the unified segmentation gives, from the networks: the label map, the
-   fractions of GM, WM and CSF (pve), the corrected image, the bias field and
-   the deformation, all but the first optional (NULL).  src is the stripped
-   brain on the working grid, affine the registration of the grid to the
-   templates. */
+   fractions of GM, WM and CSF, the corrected image, the bias field and the
+   deformation.  src is the stripped brain on the working grid, affine the
+   registration of the grid to the templates. */
 static int
-segment_networks(const float *src, const int dims[3], const double mat[16], const double vox[3],
-                 const CAT_SegmentPriors *priors, const unsigned char *mask,
-                 const double affine[16], const CAT_SegmentOpts *o, float *lab,
-                 unsigned char *pve, float *cor, float *bias, float *y, float *iy, float *jac,
-                 CAT_SegmentResult *res)
+segment_networks(Stages *s, const float *src, const double mat[16], const double affine[16],
+                 float *bias, float *y, float *iy, float *jac)
 {
-    const size_t n = (size_t)dims[0] * dims[1] * dims[2];
-    const double voxvol = vox[0] * vox[1] * vox[2] / 1000.0;
-    float *field = bias ? bias : cor;
+    const CAT_SegmentPriors *p = s->priors;
+    const CAT_SegmentOpts *o = s->o;
     CAT_VolShootOpts shoot = o->uniseg.deform_shoot;
+    CAT_UnifiedSegResult *useg = &s->res->uniseg;
     double ml[3] = {0.0, 0.0, 0.0};
     size_t i;
     int k, rc;
 
-    rc = CAT_BrainNetSegment(src, mask, dims, vox, 1, o->uniseg.n_threads, o->net, lab, field);
+    rc = CAT_BrainNetSegment(src, s->mask, s->dims, s->vox, 1, o->uniseg.n_threads, o->net, s->lab,
+                             bias ? bias : s->cor);
     if (rc)
         return net_code(rc);
-    for (i = 0; cor && i < n; i++)
-        cor[i] = isfinite(src[i]) ? src[i] * field[i] : 0.0f;
-    if (o->dura)
-    {
-        rc = remove_dura_rim(lab, cor, dims, vox, &res->rim);
-        if (rc)
-            return rc;
-        if (o->verbose)
-            printf("Dura: %.2f ml at the edge of the brain removed%s\n", res->rim.ml,
-                   res->rim.skipped ? " (not looked for: no contrast)" : "");
-    }
-    for (i = 0; i < n; i++)
+    for (i = 0; s->cor && i < s->n; i++)
+        s->cor[i] = isfinite(src[i]) ? src[i] * (bias ? bias : s->cor)[i] : 0.0f;
+    for (i = 0; i < s->n; i++)
     {
         double f[3];
 
-        label_fractions((double)lab[i], f); /* CSF, GM, WM */
+        label_fractions((double)s->lab[i], f); /* CSF, GM, WM */
         for (k = 0; k < 3; k++)
-            ml[k] += f[k] * voxvol;
-        for (k = 0; pve && k < 3; k++)
-            pve[k * n + i] = (unsigned char)(255.0 * f[(k + 1) % 3] + 0.5);
+            ml[k] += f[k] * s->voxvol;
+        for (k = 0; s->pve && k < 3; k++)
+            s->pve[k * s->n + i] = (unsigned char)(255.0 * f[(k + 1) % 3] + 0.5);
     }
     for (k = 0; k < 3; k++) /* GM, WM and CSF there */
-        res->uniseg.volume[k] = res->uniseg.pve_volume[k] = ml[(k + 1) % 3];
+        useg->volume[k] = useg->pve_volume[k] = s->ml[k] = ml[(k + 1) % 3];
     if (o->verbose)
         printf("Networks: CSF %.1f  GM %.1f  WM %.1f ml\n", ml[0], ml[1], ml[2]);
-    res->net_done = 1;
+    s->res->net_done = 1;
+    if (o->dura && (rc = remove_dura_rim(s)) != 0) /* it can hold grey matter by its label */
+        return rc;
     if (!y && !iy && !jac)
         return 0;
+    if ((rc = begin(o, "deformation")) != 0)
+        return rc;
     shoot.n_threads = o->uniseg.n_threads;
     shoot.verbose = o->uniseg.verbose > 1;
     return uniseg_code(CAT_UnifiedSegDeform(
-        lab, dims, mat, affine,
-        priors->deform_templates[0] ? priors->deform_templates : priors->templates, priors->tdims,
-        priors->tmat, &shoot, y, iy, jac, &res->uniseg.deform_shoot));
+        s->lab, s->dims, mat, affine, p->deform_templates[0] ? p->deform_templates : p->templates,
+        p->tdims, p->tmat, &shoot, y, iy, jac, &useg->deform_shoot));
+}
+
+/* Template voxels to mm: mm from iy, 3 volumes of n voxels; both may be the
+   same. */
+static void
+template_mm(const float *iy, size_t n, const double tmat[16], float *mm)
+{
+    size_t i;
+    int k;
+
+    for (i = 0; i < n; i++)
+    {
+        const double a = iy[i], b = iy[n + i], c = iy[2 * n + i];
+
+        for (k = 0; k < 3; k++)
+            mm[k * n + i] = (float)(tmat[4 * k] * a + tmat[4 * k + 1] * b + tmat[4 * k + 2] * c +
+                                    tmat[4 * k + 3]);
+    }
+}
+
+/* What follows from where the atlases lie: their roles, the strips of dura and
+   the grey matter that is no cortex.  iy is the inverse deformation; with own
+   it is given up for the positions in mm. */
+static int
+stage_atlases(Stages *s, float *iy, int own)
+{
+    double t = wall_time();
+    float *mm = own ? iy : (float *)malloc(sizeof(float) * 3 * s->n);
+    int rc = 2;
+
+    if (mm)
+    {
+        template_mm(iy, s->n, s->priors->tmat, mm);
+        rc = place_atlases(s, mm);
+    }
+    s->res->time_part += wall_time() - t;
+    if (!rc && s->o->dura)
+    {
+        t = wall_time();
+        rc = remove_dura(s, mm);
+        s->res->time_dura = wall_time() - t;
+    }
+    if (!own)
+        free(mm);
+    if (!rc && s->region)
+        rc = split_noncortical_gm(s);
+    return rc;
+}
+
+/* The local normalisation, if there is a map for it, and what needs an image with
+   known levels: lesions and blood vessels.  need_contrast: an image LAS cannot
+   normalise is an error. */
+static int
+stage_levels(Stages *s, int need_contrast)
+{
+    const double t = wall_time();
+    int rc = 0;
+
+    if (s->las && !(rc = begin(s->o, "local normalisation")))
+    {
+        rc = normalise(s, s->o->las.strength, s->las, &s->res->las);
+        s->res->las_done = !rc;
+        if (rc == 4 && !need_contrast)
+            rc = scale_to_white_matter(s);
+    }
+    if (!rc && s->wmh_atlas && !(rc = begin(s->o, "lesions")))
+        rc = find_lesions(s);
+    if (!rc && s->res->las_done && s->vessel_atlas && !(rc = begin(s->o, "blood vessels")))
+        rc = remove_vessels(s);
+    s->res->time_las = wall_time() - t;
+    return rc;
+}
+
+/* AMAP gives the final label map and its fractions prob (optional, NULL). */
+static int
+stage_amap(Stages *s, unsigned char *prob)
+{
+    const double t = wall_time();
+    CAT_SegmentResult *res = s->res;
+    int rc = begin(s->o, "AMAP");
+
+    if (rc)
+        return rc;
+    rc = CAT_SegmentAmap(s->las, s->lab, s->dims, s->vox, &s->o->amap_opts, s->lab, prob,
+                         res->amap_mean, &res->amap_changed_ml, &res->amap_limited_ml);
+    if (!rc)
+        amap_volumes(s, prob);
+    res->amap_done = !rc;
+    res->time_amap = wall_time() - t;
+    return (rc == 3) ? 5 : rc;
+}
+
+/* The return value rc of what makes the hemisphere maps.  A brain without two of
+   them (6), after an operation or with a large lesion, keeps everything else. */
+static int
+without_hemispheres(int rc, CAT_SegmentResult *res)
+{
+    if (rc != 6)
+        return rc;
+    fprintf(stderr, "Warning: no two hemispheres were found: there are no maps of them.\n");
+    free(res->lh.map);
+    free(res->rh.map);
+    res->lh.map = res->rh.map = NULL;
+    res->part_done = 0;
+    return 0;
+}
+
+/* The hemisphere maps, for the surfaces. */
+static int
+stage_hemispheres(Stages *s)
+{
+    const double t = wall_time();
+    float *map[2] = {NULL, NULL};
+    int k, rc = begin(s->o, "hemispheres");
+
+    if (rc)
+        return rc;
+    for (k = 0; k < 2; k++)
+        map[k] = (float *)malloc(sizeof(float) * s->n);
+    if (!map[0] || !map[1])
+        rc = 2;
+    else if ((rc = CAT_Partition(s->lab, s->roles, s->dims, s->vox, &s->o->part, map[0], map[1],
+                                 NULL, &s->res->part)) != 0)
+        rc = (rc == 2) ? 6 : 1;
+    free(s->roles);
+    s->roles = NULL;
+    for (k = 0; !rc && k < 2; k++)
+    {
+        rc = finish_hemi(map[k], s->dims, s->vox, s->o->vox, s->o->border,
+                         k ? &s->res->rh : &s->res->lh);
+        map[k] = NULL;
+    }
+    free(map[0]);
+    free(map[1]);
+    s->res->part_done = !rc;
+    s->res->time_part += wall_time() - t;
+    return rc;
+}
+
+/* A map that is not needed any more, unless it is that of the caller. */
+static void
+discard(float **map, const float *of_caller)
+{
+    if (*map != of_caller)
+        free(*map);
+    *map = NULL;
 }
 
 /* The stages of CAT_Segment() on one grid: src is the image as it is
    segmented, vox its voxel size, o the checked options.  affine: optional
    (NULL: estimated here), the registration as o->uniseg.affine_mode uses it,
-   and with o->net that of this grid to the templates; bias: optional output, the
-   bias field.  The hemisphere maps are resampled to o->vox, 0: they stay on this
-   grid. */
+   and with o->net that of this grid to the templates; bias: optional output,
+   the bias field.  The hemisphere maps are resampled to o->vox, 0: they stay
+   on this grid. */
 static int
 segment_image(const float *src, const int dims[3], const double mat[16], const double vox[3],
               const CAT_SegmentPriors *priors, const unsigned char *mask,
-              const double affine[16], const CAT_SegmentOpts *o, float *label,
-              unsigned char *prob, float *corrected, float *bias, float *las, float *y, float *iy,
-              float *jac, CAT_SegmentResult *res)
+              const double affine[16], const CAT_SegmentOpts *o, const CAT_SegmentOutputs *out,
+              float *bias, CAT_SegmentResult *res)
 {
-    float *lab = NULL, *cor = NULL, *lasb = NULL, *iyb = NULL, *lh = NULL, *rh = NULL;
-    unsigned char *pve = NULL; /* GM, WM, CSF, and three classes of the unified segmentation */
-    unsigned char *region = NULL; /* where grey matter is no cortex */
-    float *vessels = NULL;        /* the vessel atlas on this grid */
-    unsigned short *roles = NULL;
-    double voxvol, t0, t1, moved[2] = {0.0, 0.0}; /* GM and WM that became CSF */
-    int k, rc, ret = 0, need_las, need_part, need_cor, need_dura, need_region, need_vessels;
-    int need_pve, have_d;
-    size_t n, i;
+    const int atlas = priors->atlas != NULL;
+    const int vessels = o->vessels && atlas && priors->vessels;
+    const int lesions = o->lesions && atlas && priors->guard && priors->wmh && (o->amap || out->wmh);
+    const int region = o->net && o->noncortical_gm && !o->amap && atlas && priors->guard;
+    const int levels = o->amap || out->las || vessels;
+    const int fractions = !o->amap && (out->prob || region || vessels);
+    const size_t n = (size_t)dims[0] * dims[1] * dims[2];
+    const double t0 = wall_time();
+    Stages s;
+    float *iy;
+    size_t i;
+    int ret;
 
-    n = (size_t)dims[0] * dims[1] * dims[2];
-    voxvol = vox[0] * vox[1] * vox[2] / 1000.0;
-    need_part = priors->atlas != NULL;
-    need_vessels = o->vessels && need_part && priors->vessels;
-    need_las = o->amap || las != NULL || need_vessels;
-    need_dura = o->dura && need_part;
-    need_region = o->net && o->noncortical_gm && !o->amap && need_part && priors->guard;
-    need_pve = (prob || need_dura || need_region || need_vessels) && !o->amap;
-    need_cor = need_las || need_dura || (o->net && o->dura);
-    have_d = priors->deform_templates[0] != NULL;
-    t0 = wall_time();
-
-    lab = label ? label : (float *)malloc(sizeof(float) * n);
-    cor = corrected ? corrected : (need_cor ? (float *)malloc(sizeof(float) * n) : NULL);
-    if (need_pve)
-        pve = (unsigned char *)malloc((size_t)(o->net ? 3 : CAT_USEG_NCLASSES) * n);
-    iyb = iy ? iy : (need_part ? (float *)malloc(sizeof(float) * 3 * n) : NULL);
-    if (!lab || (need_cor && !cor) || (need_pve && !pve) || (need_part && !iyb))
+    memset(&s, 0, sizeof(s));
+    s.dims = dims;
+    s.vox = vox;
+    s.n = n;
+    s.voxvol = vox[0] * vox[1] * vox[2] / 1000.0;
+    s.mask = mask;
+    s.priors = priors;
+    s.o = o;
+    s.res = res;
+    s.lab = out->label ? out->label : (float *)malloc(sizeof(float) * n);
+    /* a buffer of its own where the brain is cut out of the head */
+    s.cor = (o->dura && !o->net) ? NULL : out->corrected;
+    if (!s.cor && (levels || lesions || o->dura))
+        s.cor = (float *)malloc(sizeof(float) * n);
+    iy = out->iy;
+    if (!iy && atlas)
+        iy = (float *)malloc(sizeof(float) * 3 * n);
+    if (fractions || o->dura)
+        s.pve = (unsigned char *)malloc((size_t)(o->net ? 3 : CAT_USEG_NCLASSES) * n);
+    if (region)
+        s.region = (unsigned char *)malloc(n);
+    if (vessels)
+        s.vessel_atlas = (float *)malloc(sizeof(float) * n);
+    if (lesions)
     {
-        ret = 2;
-        goto done;
+        s.wmh = out->wmh ? out->wmh : (float *)malloc(sizeof(float) * n);
+        s.wmh_atlas = (float *)malloc(sizeof(float) * n);
+        s.no_lesion = (unsigned char *)malloc(n);
     }
+    ret = (!s.lab || (!s.cor && (levels || lesions || o->dura)) || (!iy && atlas) ||
+           (!s.pve && (fractions || o->dura)) ||
+           (!s.region && region) || (!s.vessel_atlas && vessels) ||
+           (lesions && (!s.wmh || !s.wmh_atlas || !s.no_lesion)))
+              ? 2
+              : begin(o, "segmentation");
 
     /* 1. unified segmentation, or the networks */
-    if (o->net)
-        ret = segment_networks(src, dims, mat, vox, priors, mask, affine, o, lab, pve, cor, bias, y,
-                               iyb, jac, res);
-    else
+    if (!ret && o->net)
+        ret = segment_networks(&s, src, mat, affine, bias, out->y, iy, out->jac);
+    else if (!ret)
+    {
         ret = uniseg_code(CAT_UnifiedSegEx(
             src, dims, mat, priors->templates, priors->tdims, priors->tmat,
-            have_d ? priors->deform_templates : NULL, mask, affine, &o->uniseg, NULL, lab, pve, cor,
-            bias, y, iyb, jac, &res->uniseg));
-    t1 = wall_time();
-    res->time_useg = t1 - t0;
-    if (ret)
-        goto done;
-
-    /* the atlases on the image, now, so that the positions can go */
-    if (need_part)
-    {
-        float *mm = iyb;
-        const double *tm = priors->tmat;
-
-        if (iy)
-        {
-            mm = (float *)malloc(sizeof(float) * 3 * n);
-            if (!mm)
-            {
-                ret = 2;
-                goto done;
-            }
-        }
-        /* template voxels to mm, as CAT_VolUnifiedSeg writes -iy */
-        for (i = 0; i < n; i++)
-        {
-            const double a = iyb[i], b = iyb[n + i], c = iyb[2 * n + i];
-
-            for (k = 0; k < 3; k++)
-                mm[k * n + i] = (float)(tm[4 * k] * a + tm[4 * k + 1] * b + tm[4 * k + 2] * c +
-                                        tm[4 * k + 3]);
-        }
-        if (!iy)
-            iyb = NULL; /* now mm, which owns it */
-        roles = (unsigned short *)calloc(n, sizeof(unsigned short));
-        rc = roles ? add_roles(priors->atlas, priors->adims, priors->a_world2vox, mm, n, 0, roles,
-                               NULL)
-                   : 2;
-        if (!rc && need_region && !(region = (unsigned char *)malloc(n)))
-            rc = 2;
-        if (!rc && priors->guard)
-            rc = add_roles(priors->guard, priors->gdims, priors->g_world2vox, mm, n, 1, roles,
-                           region);
-        res->time_part += wall_time() - t1;
-        if (!rc && o->dura)
-        {
-            t1 = wall_time();
-            rc = remove_dura(lab, cor, mm, mask, roles, dims, vox, priors, pve, moved, &res->dura);
-            res->dura_done = !rc;
-            res->time_dura = wall_time() - t1;
-            if (!rc && o->verbose)
-                printf("Dura: %d strips at the skull, %.2f ml of white matter and %.2f ml of "
-                       "tissue became CSF\n",
-                       res->dura.n_strips, res->dura.wm_ml, res->dura.tissue_ml);
-        }
-        if (!rc && need_vessels)
-        {
-            vessels = (float *)malloc(sizeof(float) * n);
-            if (vessels)
-                CAT_VesselAtlasToImage(priors->vessels, priors->vdims, priors->v_world2vox, mm, n,
-                                       vessels);
-            else
-                rc = 2;
-        }
-        free(mm);
-        if (!rc && region)
-            rc = split_noncortical_gm(lab, region, dims, vox, pve, res);
-        if (!rc && region && o->verbose)
-            printf("Grey matter that is a partial volume of WM and CSF: %.2f ml of voxels\n",
-                   res->noncortical_gm_ml);
-        free(region);
-        region = NULL;
-        if (rc)
-        {
-            ret = rc;
-            goto done;
-        }
+            priors->deform_templates[0] ? priors->deform_templates : NULL, mask, affine,
+            &o->uniseg, NULL, s.lab, s.pve, s.cor, bias, out->y, iy, out->jac, &res->uniseg));
+        memcpy(s.ml, res->uniseg.pve_volume, sizeof(s.ml)); /* GM, WM and CSF come first */
+        if (!ret && out->corrected && s.cor != out->corrected)
+            memcpy(out->corrected, s.cor, sizeof(float) * n);
+        if (!ret && o->dura)
+            ret = cut_to_brain(&s);
+        if (!ret && o->dura)
+            ret = remove_dura_rim(&s);
     }
+    res->time_useg = wall_time() - t0;
+    if (!ret && atlas)
+        ret = stage_atlases(&s, iy, iy != out->iy);
+    if (iy != out->iy)
+        free(iy);
 
-    /* 2. local normalisation */
-    if (need_las)
-    {
-        t1 = wall_time();
-        lasb = las ? las : (float *)malloc(sizeof(float) * n);
-        if (!lasb)
-        {
-            ret = 2;
-            goto done;
-        }
-        if (mask)
-        {
-            /* What the mask takes out carries no data in this stage either:
-               not finite, it is no sample and maps to 0, which AMAP reads as
-               no data in turn.  The corrected image itself keeps it. */
-            float *cm = (float *)malloc(sizeof(float) * n);
+    /* 2. local normalisation, lesions and vessels */
+    if (!ret && levels && !(s.las = out->las ? out->las : (float *)malloc(sizeof(float) * n)))
+        ret = 2;
+    if (!ret && (levels || lesions))
+        ret = stage_levels(&s, o->amap || lesions);
+    discard(&s.cor, out->corrected);
+    discard(&s.vessel_atlas, NULL);
+    discard(&s.wmh_atlas, NULL);
 
-            if (!cm)
-            {
-                ret = 2;
-                goto done;
-            }
-            for (i = 0; i < n; i++)
-                cm[i] = mask[i] ? cor[i] : (float)NAN;
-            rc = CAT_Las(cm, lab, NULL, dims, vox, &o->las, lasb, NULL, NULL, NULL, &res->las);
-            free(cm);
-        }
-        else
-            rc = CAT_Las(cor, lab, NULL, dims, vox, &o->las, lasb, NULL, NULL, NULL, &res->las);
-        res->time_las = wall_time() - t1;
-        if (rc && (rc != 2 || o->amap || las))
-        {
-            ret = (rc == 2) ? 4 : 1;
-            goto done;
-        }
-        res->las_done = !rc;
-        if (rc)
-            fprintf(stderr, "Warning: no T1 contrast between CSF, GM and WM: blood vessels are "
-                            "not removed.\n");
-        else if (need_vessels)
-        {
-            rc = remove_vessels(lab, lasb, vessels, mask, dims, vox, pve, moved, &res->vessels);
-            if (rc)
-            {
-                ret = rc;
-                goto done;
-            }
-            res->vessels_done = 1;
-            if (o->verbose)
-                printf("Blood vessels: %.2f ml of tissue became CSF, %.2f ml of it labelled "
-                       "white matter\n",
-                       res->vessels.ml, res->vessels.wm_ml);
-        }
-        free(vessels);
-        vessels = NULL;
-    }
-    if (cor != corrected)
+    /* 3. the final label map, its fractions and volumes */
+    if (!ret && o->amap)
+        ret = stage_amap(&s, out->prob);
+    else if (!ret)
     {
-        free(cor);
-        cor = NULL;
+        if (out->prob)
+            memcpy(out->prob, s.pve, 3 * n); /* GM, WM and CSF are the first three classes */
+        /* not from the label map: a posterior mean of CSF and WM reads as GM */
+        res->volume[0] = s.ml[2];
+        res->volume[1] = s.ml[0];
+        res->volume[2] = s.ml[1];
     }
-
-    /* 3. AMAP */
-    if (o->amap)
-    {
-        t1 = wall_time();
-        rc = CAT_SegmentAmap(lasb, lab, dims, vox, &o->amap_opts, lab, prob, res->amap_mean,
-                             &res->amap_changed_ml, &res->amap_limited_ml);
-        res->time_amap = wall_time() - t1;
-        if (rc)
-        {
-            ret = (rc == 3) ? 5 : rc;
-            goto done;
-        }
-        res->amap_done = 1;
-    }
-    else if (prob)
-        memcpy(prob, pve, 3 * n); /* GM, WM and CSF are the first three classes */
-    if (lasb != las)
-    {
-        free(lasb);
-        lasb = NULL;
-    }
-    if (o->amap)
-    {
-        /* AMAP's label holds two tissues at most, so it says the fractions.
-           Where the limit kept the label of the unified segmentation that
-           is a posterior mean, read here as two tissues as well: about
-           1.7 ml of tissue counted as CSF on a 1 mm brain. */
-        for (i = 0; i < n; i++)
-        {
-            double f[3];
-
-            label_fractions((double)lab[i], f);
-            res->volume[0] += f[0];
-            res->volume[1] += f[1];
-            res->volume[2] += f[2];
-        }
-        for (k = 0; k < 3; k++)
-            res->volume[k] *= voxvol;
-    }
-    else
-    {
-        /* a posterior mean does not: a voxel that is CSF or WM reads as GM */
-        res->volume[0] = res->uniseg.pve_volume[2] + (moved[0] + moved[1]) * voxvol;
-        res->volume[1] = res->uniseg.pve_volume[0] - moved[0] * voxvol;
-        res->volume[2] = res->uniseg.pve_volume[1] - moved[1] * voxvol;
-    }
+    discard(&s.las, out->las);
+    free(s.pve);
+    s.pve = NULL;
+    for (i = 0; !ret && lesions && i < n; i++)
+        if (s.wmh[i] > 0.0f)
+            s.lab[i] = fminf(s.lab[i], 3.0f) + s.wmh[i];
 
     /* 4. the hemisphere maps */
-    if (need_part)
-    {
-        t1 = wall_time();
-        lh = (float *)malloc(sizeof(float) * n);
-        rh = (float *)malloc(sizeof(float) * n);
-        if (!lh || !rh)
-        {
-            ret = 2;
-            goto done;
-        }
-        rc = CAT_Partition(lab, roles, dims, vox, &o->part, lh, rh, NULL, &res->part);
-        if (rc)
-        {
-            ret = (rc == 2) ? 6 : 1;
-            goto done;
-        }
-        free(roles);
-        roles = NULL;
-        ret = finish_hemi(lh, dims, vox, o->vox, o->border, &res->lh);
-        lh = NULL;
-        if (!ret)
-        {
-            ret = finish_hemi(rh, dims, vox, o->vox, o->border, &res->rh);
-            rh = NULL;
-        }
-        if (ret)
-            goto done;
-        res->part_done = 1;
-        res->time_part += wall_time() - t1;
-    }
+    if (!ret && atlas)
+        ret = without_hemispheres(stage_hemispheres(&s), res);
 
-done:
-    if (lab != label)
-        free(lab);
-    if (cor != corrected)
-        free(cor);
-    if (lasb != las)
-        free(lasb);
-    if (iyb != iy)
-        free(iyb);
-    free(pve);
-    free(roles);
-    free(region);
-    free(vessels);
-    free(lh);
-    free(rh);
+    discard(&s.lab, out->label);
+    discard(&s.wmh, out->wmh);
+    free(s.roles);
+    free(s.region);
+    free(s.no_lesion);
     res->time_total = wall_time() - t0;
     if (ret)
-    {
-        /* nothing is left for the caller to free */
-        CAT_UnifiedSegResultFree(&res->uniseg);
-        free(res->lh.map);
-        free(res->rh.map);
-        res->lh.map = NULL;
-        res->rh.map = NULL;
-    }
+        CAT_SegmentResultFree(res); /* nothing is left for the caller to free */
     return ret;
 }
 
@@ -997,6 +1169,7 @@ scale_volumes(CAT_SegmentResult *res, double f)
     res->dura.tissue_ml *= f;
     res->vessels.ml *= f;
     res->vessels.wm_ml *= f;
+    res->lesions_ml *= f;
     res->amap_changed_ml *= f;
     res->amap_limited_ml *= f;
     res->part.fill_ml *= f;
@@ -1025,42 +1198,55 @@ reslice_hemi(CAT_SegmentHemi *h, const int gdims[3], const double i2g[16], const
     rc = CAT_PartitionReslice(map, gdims, i2g, g2i, dims, voxelsize, vox, border, &h->map,
                               h->dims, h->start, h->step);
     free(map);
-    if (rc == 3)
-        return 2;
-    if (rc == 1)
-        return 1;
-    return rc ? 6 : 0;
+    return resample_code(rc);
 }
 
-/* The networks strip the skull of the filtered image den, in RAS order: the
-   brain mask, den without what is not brain, and the registration of the head
-   scaled to the size of brain they know.  With skullstripped 1 the mask is what
-   holds data in raw, the image as it came. */
-static int
-strip_brain(const float *raw, float *den, const int dims[3], const double mat[16],
-            const double affine[16], const CAT_SegmentOpts *o, unsigned char *brain,
-            double scaled[16], CAT_SegmentResult *res)
+/* The image in RAS storage order: the lattices of the registration and the
+   filter follow the stored voxels, and the result must not depend on them. */
+typedef struct
 {
-    const size_t n = (size_t)dims[0] * dims[1] * dims[2];
-    const double voxvol = fabs(CAT_AffineDet(mat)) / 1000.0;
+    int perm[3], flip[3], dims[3]; /* the order, and the dimensions in it */
+    double mat[16];
+    float *raw;                    /* the image as it came, 0 for not finite */
+    float *den;                    /* filtered */
+    unsigned char *mask;           /* where there are data; NULL: everywhere */
+} Ordered;
+
+/* The networks strip the skull of the filtered image: the brain mask, the image
+   without what is not brain, and the registration of the head scaled to the
+   size of brain they know.  With skullstripped 1 the mask is what holds data,
+   its small gaps closed and its holes filled. */
+static int
+strip_brain(Ordered *im, const double affine[16], const CAT_SegmentOpts *o, double scaled[16],
+            CAT_SegmentResult *res)
+{
+    const size_t n = (size_t)im->dims[0] * im->dims[1] * im->dims[2];
+    const double voxvol = fabs(CAT_AffineDet(im->mat)) / 1000.0;
     size_t i;
     int rc = 0;
 
     if (o->uniseg.skullstripped == 1)
+    {
         for (i = 0; i < n; i++)
-            brain[i] = raw[i] > 0.0f;
+            im->mask[i] = im->raw[i] > 0.0f;
+        morph_box(im->mask, im->mask, im->dims, 2, MORPH_BOX_CLOSE);
+        for (i = 0; i < n; i++) /* the closing takes what lies at the border of the image */
+            im->mask[i] |= im->raw[i] > 0.0f;
+        if (fill_voids(im->mask, im->dims))
+            return 2;
+    }
     else
-        rc = CAT_BrainNetStrip(den, dims, mat, 0.5, o->net, brain, NULL);
+        rc = CAT_BrainNetStrip(im->den, im->dims, im->mat, 0.5, o->net, im->mask, NULL);
     if (!rc)
-        rc = CAT_BrainNetFitSize(brain, dims, mat, affine, scaled, &res->net_scale);
+        rc = CAT_BrainNetFitSize(im->mask, im->dims, im->mat, affine, scaled, &res->net_scale);
     if (rc)
         return net_code(rc);
     res->net_brain_ml = 0.0;
     for (i = 0; i < n; i++)
-        if (brain[i])
+        if (im->mask[i])
             res->net_brain_ml += voxvol;
         else
-            den[i] = 0.0f;
+            im->den[i] = 0.0f;
     if (o->verbose)
         printf("Networks: brain of %.1f ml, brought to their size by a factor of %.3f\n",
                res->net_brain_ml, res->net_scale);
@@ -1096,271 +1282,317 @@ mask_on_grid(const unsigned char *mask, const int dims[3], const double g2i[16],
     return ret;
 }
 
-/* The two-pass segmentation of T1Prep: the affine registration on the image
-   as it came, the SANLM filter at the resolution of the image, and the
-   segmentation of the filtered image with that affine -- on the working grid
-   in template space (o->grid > 0), from which every output is brought back to
-   the image, or on the grid of the image. */
+/* The bias field of the working grid, at the voxels of the image, times the
+   filtered image: no interpolation but that of a smooth field, which goes on
+   beyond the grid as it ends. */
 static int
-segment_two_pass(const float *src, const int dims[3], const double mat[16], const double vox[3],
-                 const CAT_SegmentPriors *priors, const unsigned char *mask,
-                 const CAT_SegmentOpts *opts, float *label, unsigned char *prob,
-                 float *corrected, float *las, float *y, float *iy, float *jac,
-                 CAT_SegmentResult *res)
+corrected_on_image(const Ordered *im, const float *src, const int dims[3], const float *gbias,
+                   const int gdims[3], const double i2g[16], float *corrected)
 {
-    static const double eye[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    CAT_SegmentOpts o = *opts;
-    CAT_UnifiedSegOpts first = opts->uniseg;
-    CAT_UnifiedSegResult ra;
-    float *raw = NULL, *den = NULL, *img = NULL, *glabel = NULL, *gbias = NULL, *glas = NULL;
-    float *giy = NULL, *tmp = NULL;
-    unsigned char *rmask = NULL, *gmask = NULL, *gprob = NULL;
-    double rmat[16], gmat[16], gvox[3], r2g[16], g2r[16], i2g[16], g2i[16], det;
-    double grid_affine[16]; /* the registration under which the working grid lies */
-    double g2t[16];         /* from there to where the templates are */
-    const int have_mask = mask || opts->net;
-    const double t0 = wall_time();
-    int perm[3], flip[3], rdims[3], gdims[3], k, rc, ret = 0;
     const size_t n = (size_t)dims[0] * dims[1] * dims[2];
-    size_t ng, nt, i;
+    float *field = (float *)malloc(sizeof(float) * n);
+    size_t i;
 
-    memset(&ra, 0, sizeof(ra));
-    /* in RAS storage order: the lattices of the registration and the filter
-       follow the stored voxels, and the result must not depend on them */
-    if (CAT_SegmentGridRas(mat, dims, perm, flip, rdims, rmat))
-        return 1;
-    raw = (float *)malloc(sizeof(float) * n);
-    den = (float *)malloc(sizeof(float) * n);
-    rmask = have_mask ? (unsigned char *)malloc(n) : NULL;
-    if (!raw || !den || (have_mask && !rmask))
-    {
-        ret = 2;
-        goto done;
-    }
-    CAT_SegmentGridReorder(src, dims, perm, flip, 0, sizeof(float), raw);
+    if (!field)
+        return 2;
+    CAT_SegmentGridSample(gbias, gdims, i2g, CAT_GRID_CLAMP, dims, field);
+    CAT_SegmentGridReorder(im->den, dims, im->perm, im->flip, 1, sizeof(float), corrected);
     for (i = 0; i < n; i++)
-        if (!isfinite(raw[i]))
-            raw[i] = 0.0f;
-    if (mask)
-        CAT_SegmentGridReorder(mask, dims, perm, flip, 0, 1, rmask);
+        corrected[i] = (src[i] != 0.0f && isfinite(src[i])) ? corrected[i] * field[i] : 0.0f;
+    free(field);
+    return 0;
+}
 
-    /* 1. the affine registration, from the image without any filter */
-    first.sanlm = 0;
-    first.ornlm = 0;
-    first.noise = 0.0;
-    ret = uniseg_code(CAT_UnifiedSegAffine(raw, rdims, rmat, priors->templates, priors->tdims,
-                                           priors->tmat, mask ? rmask : NULL, NULL, &first, &ra));
-    if (ret)
-        goto done;
-    o.uniseg.affine_mode = CAT_USEG_AFFINE_FIXED;
+/* The fractions of the working grid at the voxels of the image. */
+static int
+fractions_on_image(const unsigned char *gprob, const int gdims[3], const double i2g[16],
+                   const int dims[3], unsigned char *prob)
+{
+    const size_t n = (size_t)dims[0] * dims[1] * dims[2];
+    const size_t ng = (size_t)gdims[0] * gdims[1] * gdims[2];
+    float *on_grid = (float *)malloc(sizeof(float) * ng), *f = (float *)malloc(sizeof(float) * n);
+    const int ret = (on_grid && f) ? 0 : 2;
+    size_t i;
+    int k;
 
-    /* 2. the filter; it must not create voxels with data */
-    memcpy(den, raw, sizeof(float) * n);
-    if (o.denoise)
+    for (k = 0; !ret && k < 3; k++)
     {
-        const double t1 = wall_time();
-
-        sanlm(den, 3, 1, 0, 1.0, rdims);
-        if (o.verbose)
-            printf("SANLM filter: %.1f s\n", wall_time() - t1);
-    }
-    memcpy(grid_affine, ra.affine, sizeof(grid_affine));
-    memcpy(g2t, eye, sizeof(g2t));
-    if (o.net)
-    {
-        double inv[16];
-
-        ret = strip_brain(raw, den, rdims, rmat, ra.affine, &o, rmask, grid_affine, res);
-        if (!ret && affine_inverse(grid_affine, inv))
-            ret = 3;
-        if (ret)
-            goto done;
-        CAT_AffineMul(ra.affine, inv, g2t);
-    }
-    o.uniseg.skullstripped = ra.skullstripped; /* decided on the whole image */
-
-    /* 3. without a working grid the filtered image is segmented as it lies */
-    if (!(o.grid > 0.0))
-    {
-        img = (float *)malloc(sizeof(float) * n);
-        if (!img)
-        {
-            ret = 2;
-            goto done;
-        }
+        for (i = 0; i < ng; i++)
+            on_grid[i] = gprob[k * ng + i];
+        CAT_SegmentGridSample(on_grid, gdims, i2g, CAT_GRID_LINEAR, dims, f);
         for (i = 0; i < n; i++)
-            if (raw[i] == 0.0f)
-                den[i] = 0.0f;
-        CAT_SegmentGridReorder(den, dims, perm, flip, 1, sizeof(float), img);
-        free(raw);
-        free(den);
-        free(rmask);
-        raw = den = NULL;
-        rmask = NULL;
-        ret = segment_image(img, dims, mat, vox, priors, mask, ra.affine, &o, label, prob,
-                            corrected, NULL, las, y, iy, jac, res);
-        goto report;
+            prob[k * n + i] = (unsigned char)(f[i] + 0.5f);
     }
+    free(on_grid);
+    free(f);
+    return ret;
+}
 
-    /* 4. the working grid, and the image on it */
-    if (CAT_SegmentGridTemplate(priors->tdims, priors->tmat, o.grid, gdims, gmat, gvox) ||
-        CAT_SegmentGridMap(rmat, grid_affine, gmat, g2r, r2g) ||
-        CAT_SegmentGridMap(mat, grid_affine, gmat, g2i, i2g))
+/* The inverse deformation of the working grid at the voxels of the image: no
+   position where the grid has none; 0 is a position. */
+static void
+inverse_on_image(const float *giy, const int gdims[3], const double i2g[16], const int dims[3],
+                 float *iy)
+{
+    const size_t n = (size_t)dims[0] * dims[1] * dims[2];
+    const size_t ng = (size_t)gdims[0] * gdims[1] * gdims[2];
+    size_t i;
+    int k;
+
+    for (k = 0; k < 3; k++)
+        CAT_SegmentGridSample(giy + k * ng, gdims, i2g, CAT_GRID_LINEAR, dims, iy + k * n);
+    for (i = 0; i < n; i++)
     {
-        ret = 1;
-        goto done;
+        const double p[3] = {(double)(i % dims[0]), (double)((i / dims[0]) % dims[1]),
+                             (double)(i / ((size_t)dims[0] * dims[1]))};
+        double q[3];
+
+        map_point(i2g, p, q);
+        for (k = 0; k < 3; k++)
+            if (q[k] < -1e-6 || q[k] > gdims[k] - 1 + 1e-6)
+                iy[i] = iy[n + i] = iy[2 * n + i] = (float)NAN;
     }
+}
+
+/* The segmentation on the working grid, which lies under grid_affine, and what
+   it gives brought back to the image; to_templates: from there to where the
+   templates are.  im is given up. */
+static int
+segment_on_grid(const float *src, const int dims[3], const double mat[16], const double vox[3],
+                Ordered *im, const CAT_SegmentPriors *priors, const double grid_affine[16],
+                const double to_templates[16], const CAT_SegmentOpts *opts,
+                const CAT_SegmentOutputs *out, CAT_SegmentResult *res)
+{
+    const size_t n = (size_t)dims[0] * dims[1] * dims[2];
+    const size_t nt = (size_t)priors->tdims[0] * priors->tdims[1] * priors->tdims[2];
+    CAT_SegmentGridMaps *grid = &res->grid;
+    CAT_SegmentOpts o = *opts;
+    CAT_SegmentOutputs g; /* the maps on the grid */
+    float *img = NULL, *gbias = NULL;
+    unsigned char *gmask = NULL;
+    double gvox[3], r2g[16], g2r[16], g2i[16], det;
+    int gdims[3], k, ret;
+    size_t ng, i;
+
+    if (CAT_SegmentGridTemplate(priors->tdims, priors->tmat, o.grid, gdims, grid->mat, gvox) ||
+        CAT_SegmentGridMap(im->mat, grid_affine, grid->mat, g2r, r2g) ||
+        CAT_SegmentGridMap(mat, grid_affine, grid->mat, g2i, grid->from_image))
+        return 1;
     ng = (size_t)gdims[0] * gdims[1] * gdims[2];
-    nt = (size_t)priors->tdims[0] * priors->tdims[1] * priors->tdims[2];
-    img = (float *)malloc(sizeof(float) * ng);
-    if (!img)
-    {
-        ret = 2;
-        goto done;
-    }
-    /* The spline runs out over a voxel and a half beside the brain.  The unified
-       segmentation would take that rim for tissue; the networks have to see it:
-       they were trained with it, and it sets the 0.5th percentile their image
-       is scaled by.  Without it they found 4% less white matter. */
+    memset(&g, 0, sizeof(g));
+
+    /* 1. the image on the grid.  The spline runs out over a voxel and a half
+       beside the brain.  The unified segmentation would take that rim for
+       tissue; the networks have to see it: they were trained with it, and it
+       sets the 0.5th percentile their image is scaled by.  Without it they
+       found 4% less white matter. */
     if (o.net)
         for (i = 0; i < n; i++)
-            raw[i] = 1.0f;
-    if ((ret = CAT_SegmentGridImage(den, raw, rdims, g2r, gdims, img)))
-        goto done;
-    if (have_mask)
+            im->raw[i] = 1.0f;
+    img = (float *)malloc(sizeof(float) * ng);
+    ret = img ? CAT_SegmentGridImage(im->den, im->raw, im->dims, g2r, gdims, img) : 2;
+    if (!ret && im->mask)
     {
         gmask = (unsigned char *)malloc(ng);
         /* T1Prep keeps what the networks say at the rim of the brain */
-        ret = gmask ? mask_on_grid(rmask, rdims, g2r, gdims, o.net != NULL, gmask) : 2;
-        if (ret)
-            goto done;
+        ret = gmask ? mask_on_grid(im->mask, im->dims, g2r, gdims, o.net != NULL, gmask) : 2;
     }
-    free(raw);
-    free(rmask);
-    raw = NULL;
-    rmask = NULL;
-    if (!corrected)
+    if (ret)
+        goto done;
+    free(im->raw);
+    free(im->mask);
+    im->raw = NULL;
+    im->mask = NULL;
+    if (!out->corrected)
     {
-        free(den);
-        den = NULL;
+        free(im->den);
+        im->den = NULL;
     }
     if (o.verbose)
         printf("Working grid: %d x %d x %d voxels of %.3f x %.3f x %.3f mm in template space; the "
                "stages on it print volumes of that space\n",
                gdims[0], gdims[1], gdims[2], gvox[0], gvox[1], gvox[2]);
 
-    /* 5. the stages on that grid */
+    /* 2. the stages on it */
     o.vox = 0.0;
-    if ((label && !(glabel = (float *)malloc(sizeof(float) * ng))) ||
-        (prob && !(gprob = (unsigned char *)malloc(3 * ng))) ||
-        (corrected && !(gbias = (float *)malloc(sizeof(float) * ng))) ||
-        (las && !(glas = (float *)malloc(sizeof(float) * ng))) ||
-        (iy && !(giy = (float *)malloc(sizeof(float) * 3 * ng))))
+    g.y = out->y;
+    g.jac = out->jac;
+    if (((out->label || o.keep_grid) && !(g.label = (float *)malloc(sizeof(float) * ng))) ||
+        ((out->prob || o.keep_grid) && !(g.prob = (unsigned char *)malloc(3 * ng))) ||
+        ((out->iy || o.keep_grid) && !(g.iy = (float *)malloc(sizeof(float) * 3 * ng))) ||
+        (out->las && !(g.las = (float *)malloc(sizeof(float) * ng))) ||
+        (out->wmh && !(g.wmh = (float *)malloc(sizeof(float) * ng))) ||
+        (out->corrected && !(gbias = (float *)malloc(sizeof(float) * ng))))
     {
         ret = 2;
         goto done;
     }
-    ret = segment_image(img, gdims, gmat, gvox, priors, gmask, g2t, &o, glabel, gprob, NULL, gbias, glas, y, giy, jac, res);
+    ret = segment_image(img, gdims, grid->mat, gvox, priors, gmask, to_templates, &o, &g, gbias,
+                        res);
     if (ret)
         goto done;
     free(img);
     img = NULL;
 
-    /* 6. back to the image */
+    /* 3. back to the image */
     det = CAT_AffineDet(g2i);
     scale_volumes(res, fabs(det) * vox[0] * vox[1] * vox[2] / (gvox[0] * gvox[1] * gvox[2]));
-    if (label)
-        CAT_SegmentGridSample(glabel, gdims, i2g, CAT_GRID_LINEAR, dims, label);
-    if (las)
-        CAT_SegmentGridSample(glas, gdims, i2g, CAT_GRID_LINEAR, dims, las);
-    free(glabel);
-    free(glas);
-    glabel = glas = NULL;
-    if (corrected)
+    if (out->label)
+        CAT_SegmentGridSample(g.label, gdims, grid->from_image, CAT_GRID_LINEAR, dims, out->label);
+    if (out->las)
+        CAT_SegmentGridSample(g.las, gdims, grid->from_image, CAT_GRID_LINEAR, dims, out->las);
+    if (out->wmh)
+        CAT_SegmentGridSample(g.wmh, gdims, grid->from_image, CAT_GRID_LINEAR, dims, out->wmh);
+    if (out->corrected)
+        ret = corrected_on_image(im, src, dims, gbias, gdims, grid->from_image, out->corrected);
+    if (!ret && out->prob)
+        ret = fractions_on_image(g.prob, gdims, grid->from_image, dims, out->prob);
+    if (ret)
+        goto done;
+    if (out->iy)
+        inverse_on_image(g.iy, gdims, grid->from_image, dims, out->iy);
+    for (i = 0; out->y && i < nt; i++)
     {
-        /* the filtered image itself, times the field: no interpolation but
-           that of a smooth field, which goes on beyond the grid as it ends */
-        tmp = (float *)malloc(sizeof(float) * n);
-        if (!tmp)
-        {
-            ret = 2;
-            goto done;
-        }
-        CAT_SegmentGridSample(gbias, gdims, i2g, CAT_GRID_CLAMP, dims, tmp);
-        free(gbias);
-        gbias = NULL;
-        CAT_SegmentGridReorder(den, dims, perm, flip, 1, sizeof(float), corrected);
-        for (i = 0; i < n; i++)
-            corrected[i] = (src[i] != 0.0f && isfinite(src[i])) ? corrected[i] * tmp[i] : 0.0f;
-        free(tmp);
-        tmp = NULL;
-    }
-    if (prob)
-    {
-        float *f = (float *)malloc(sizeof(float) * n);
+        const double p[3] = {out->y[i], out->y[nt + i], out->y[2 * nt + i]};
+        double q[3];
 
-        tmp = (float *)malloc(sizeof(float) * ng);
-        if (!tmp || !f)
-        {
-            free(f);
-            ret = 2;
-            goto done;
-        }
+        map_point(g2i, p, q);
         for (k = 0; k < 3; k++)
-        {
-            for (i = 0; i < ng; i++)
-                tmp[i] = gprob[k * ng + i];
-            CAT_SegmentGridSample(tmp, gdims, i2g, CAT_GRID_LINEAR, dims, f);
-            for (i = 0; i < n; i++)
-                prob[k * n + i] = (unsigned char)(f[i] + 0.5f);
-        }
-        free(f);
+            out->y[k * nt + i] = (float)q[k];
     }
-    if (iy)
-    {
-        float *f = iy;
-
-        for (k = 0; k < 3; k++, f += n)
-            CAT_SegmentGridSample(giy + k * ng, gdims, i2g, CAT_GRID_LINEAR, dims, f);
-        /* no position where the grid has none; 0 is a position */
-        for (i = 0; i < n; i++)
-        {
-            const double p[3] = {(double)(i % dims[0]), (double)((i / dims[0]) % dims[1]),
-                                 (double)(i / ((size_t)dims[0] * dims[1]))};
-            double q[3];
-
-            map_point(i2g, p, q);
-            if (q[0] < -1e-6 || q[1] < -1e-6 || q[2] < -1e-6 || q[0] > gdims[0] - 1 + 1e-6 ||
-                q[1] > gdims[1] - 1 + 1e-6 || q[2] > gdims[2] - 1 + 1e-6)
-                iy[i] = iy[n + i] = iy[2 * n + i] = (float)NAN;
-        }
-    }
-    if (y)
-        for (i = 0; i < nt; i++)
-        {
-            const double p[3] = {y[i], y[nt + i], y[2 * nt + i]};
-            double q[3];
-
-            map_point(g2i, p, q);
-            for (k = 0; k < 3; k++)
-                y[k * nt + i] = (float)q[k];
-        }
-    if (jac)
-        for (i = 0; i < nt; i++)
-            jac[i] = (float)(jac[i] * det);
+    for (i = 0; out->jac && i < nt; i++)
+        out->jac[i] = (float)(out->jac[i] * det);
     if (res->part_done)
     {
         const double t1 = wall_time();
 
-        ret = reslice_hemi(&res->lh, gdims, i2g, g2i, dims, vox, opts->vox, o.border);
+        ret = reslice_hemi(&res->lh, gdims, grid->from_image, g2i, dims, vox, opts->vox, o.border);
         if (!ret)
-            ret = reslice_hemi(&res->rh, gdims, i2g, g2i, dims, vox, opts->vox, o.border);
+            ret = reslice_hemi(&res->rh, gdims, grid->from_image, g2i, dims, vox, opts->vox,
+                               o.border);
+        ret = without_hemispheres(ret, res);
         res->time_part += wall_time() - t1;
     }
-    for (k = 0; k < 3; k++)
-        res->grid_dims[k] = gdims[k];
+    memcpy(grid->dims, gdims, sizeof(grid->dims));
+    /* with the networks the grid lies under a registration that is zoomed */
+    CAT_AffineMul(to_templates, grid->mat, grid->mat);
+    if (!ret && o.keep_grid)
+    {
+        grid->label = g.label;
+        grid->prob = g.prob;
+        grid->iy = g.iy;
+        g.label = g.iy = NULL;
+        g.prob = NULL;
+    }
 
-report:
+done:
+    free(img);
+    free(gmask);
+    free(gbias);
+    free(g.label);
+    free(g.prob);
+    free(g.iy);
+    free(g.las);
+    free(g.wmh);
+    return ret;
+}
+
+/* The two-pass segmentation of T1Prep: the affine registration on the image
+   as it came, the SANLM filter at the resolution of the image, and the
+   segmentation of the filtered image with that affine -- on the working grid
+   in template space (opts->grid > 0), or on the grid of the image. */
+static int
+segment_two_pass(const float *src, const int dims[3], const double mat[16], const double vox[3],
+                 const CAT_SegmentPriors *priors, const unsigned char *mask,
+                 const CAT_SegmentOpts *opts, const CAT_SegmentOutputs *out,
+                 CAT_SegmentResult *res)
+{
+    static const double eye[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const size_t n = (size_t)dims[0] * dims[1] * dims[2];
+    const double t0 = wall_time();
+    CAT_SegmentOpts o = *opts;
+    CAT_UnifiedSegOpts first = opts->uniseg;
+    CAT_UnifiedSegResult ra;
+    Ordered im;
+    double grid_affine[16], to_templates[16];
+    int ret;
+    size_t i;
+
+    memset(&ra, 0, sizeof(ra));
+    memset(&im, 0, sizeof(im));
+    if (CAT_SegmentGridRas(mat, dims, im.perm, im.flip, im.dims, im.mat))
+        return 1;
+    im.raw = (float *)malloc(sizeof(float) * n);
+    im.den = (float *)malloc(sizeof(float) * n);
+    im.mask = (mask || o.net) ? (unsigned char *)malloc(n) : NULL;
+    ret = (!im.raw || !im.den || (!im.mask && (mask || o.net)))
+              ? 2
+              : begin(&o, "affine registration");
+    if (ret)
+        goto done;
+    CAT_SegmentGridReorder(src, dims, im.perm, im.flip, 0, sizeof(float), im.raw);
+    for (i = 0; i < n; i++)
+        if (!isfinite(im.raw[i]))
+            im.raw[i] = 0.0f;
+    if (mask)
+        CAT_SegmentGridReorder(mask, dims, im.perm, im.flip, 0, 1, im.mask);
+
+    /* 1. the affine registration, from the image without any filter */
+    first.sanlm = 0;
+    first.ornlm = 0;
+    first.noise = 0.0;
+    ret = uniseg_code(CAT_UnifiedSegAffine(im.raw, im.dims, im.mat, priors->templates,
+                                           priors->tdims, priors->tmat, mask ? im.mask : NULL,
+                                           NULL, &first, &ra));
+    if (ret)
+        goto done;
+    o.uniseg.affine_mode = CAT_USEG_AFFINE_FIXED;
+
+    /* 2. the filter; it must not create voxels with data */
+    memcpy(im.den, im.raw, sizeof(float) * n);
+    if (o.denoise)
+    {
+        const double t1 = wall_time();
+
+        if ((ret = begin(&o, "denoising")) != 0)
+            goto done;
+        sanlm(im.den, 3, 1, 0, 1.0, im.dims);
+        if (o.verbose)
+            printf("SANLM filter: %.1f s\n", wall_time() - t1);
+    }
+    if (out->denoised)
+        CAT_SegmentGridReorder(im.den, dims, im.perm, im.flip, 1, sizeof(float), out->denoised);
+    memcpy(grid_affine, ra.affine, sizeof(grid_affine));
+    memcpy(to_templates, eye, sizeof(to_templates));
+    if (o.net)
+    {
+        double inv[16];
+
+        ret = begin(&o, "skull-stripping");
+        if (!ret)
+            ret = strip_brain(&im, ra.affine, &o, grid_affine, res);
+        if (!ret && affine_inverse(grid_affine, inv))
+            ret = 3;
+        if (ret)
+            goto done;
+        CAT_AffineMul(ra.affine, inv, to_templates);
+    }
+    o.uniseg.skullstripped = ra.skullstripped; /* decided on the whole image */
+
+    /* 3. the segmentation */
+    if (o.grid > 0.0)
+        ret = segment_on_grid(src, dims, mat, vox, &im, priors, grid_affine, to_templates, &o, out,
+                              res);
+    else
+    {
+        for (i = 0; i < n; i++)
+            if (im.raw[i] == 0.0f)
+                im.den[i] = 0.0f;
+        CAT_SegmentGridReorder(im.den, dims, im.perm, im.flip, 1, sizeof(float), im.raw);
+        free(im.den);
+        im.den = NULL;
+        ret = segment_image(im.raw, dims, mat, vox, priors, mask, ra.affine, &o, out, NULL, res);
+    }
     if (!ret)
     {
         /* the registration of the image, not the identity of the grid */
@@ -1375,17 +1607,9 @@ report:
     }
 
 done:
-    free(raw);
-    free(den);
-    free(img);
-    free(glabel);
-    free(gbias);
-    free(glas);
-    free(giy);
-    free(tmp);
-    free(rmask);
-    free(gmask);
-    free(gprob);
+    free(im.raw);
+    free(im.den);
+    free(im.mask);
     if (ret)
         CAT_SegmentResultFree(res);
     return ret;
@@ -1395,14 +1619,7 @@ done:
  * \brief Segment a T1-weighted image: unified segmentation, local
  *        normalisation, AMAP and the partition into hemispheres.
  *
- * With a working grid (opts->grid) or the filter (opts->denoise) this is the
- * two-pass segmentation of T1Prep (segment_two_pass()); without either, every
- * stage runs once on the grid of the image (segment_image()).
- *
- * The atlases are sampled right after the unified segmentation, through the
- * positions in mm in single precision, as CAT_VolPartition reads them from
- * the file CAT_VolUnifiedSeg writes; the inverse deformation is not kept
- * beyond that unless the caller asks for it.
+ * See the header.
  *
  * \param src       (in)  image
  * \param dims      (in)  its dimensions
@@ -1415,42 +1632,18 @@ done:
  *                        no data (lesions).  Such voxels take no part in any
  *                        stage and keep the label the priors give them
  * \param opts      (in)  options; NULL: the defaults
- * \param label     (out) optional (NULL): the final label map
- * \param prob      (out) optional (NULL): fractions of GM, WM and CSF times
- *                        255
- * \param corrected (out) optional (NULL): bias-corrected image, filtered with
- *                        opts->denoise
- * \param las       (out) optional (NULL): locally normalised image; 0 where
- *                        the mask is zero
- * \param y         (out) optional (NULL): deformation, template to image
- * \param iy        (out) optional (NULL): inverse deformation
- * \param jac       (out) optional (NULL): Jacobian determinant
+ * \param out       (out) optional (NULL): the maps to compute
  * \param res       (out) summary and hemisphere maps; release with
  *                        CAT_SegmentResultFree().  After a failure it holds
  *                        nothing that has to be freed
- * \return 0 on success, 1 for invalid arguments (those of the local
- *         normalisation and the partition are only found by their stages,
- *         after the unified segmentation has run, as is a hemisphere map of
- *         more than CAT_PART_RESAMPLE_MAX voxels at opts->vox), 2 if memory
- *         ran out (for
- *         the buffers of this function, of the unified segmentation, of
- *         CAT_SegmentAmap() and of the resampling; CAT_Las(),
- *         CAT_Partition() and Amap() end the process instead), 3 if the
- *         unified segmentation failed, 4 if the local normalisation failed
- *         (a tissue has no samples), 5 if AMAP failed, 6 if the partition
- *         found no two hemispheres (the atlas names no left or no right side
- *         in aseg numbering, which is found before the unified segmentation
- *         runs, or none on the image; a side holds no tissue, or less than
- *         the atlas has deep nuclei there; the two sides are not connected;
- *         or nothing above CSF is left of a hemisphere map), 7 if a network
- *         could not be run, 8 if the networks found no brain
+ * \return 0 on success, else why it failed (1 to 9; see the header)
  */
 int CAT_Segment(const float *src, const int dims[3], const double mat[16],
                 const double voxelsize[3], const CAT_SegmentPriors *priors,
-                const unsigned char *mask, const CAT_SegmentOpts *opts, float *label,
-                unsigned char *prob, float *corrected, float *las, float *y, float *iy,
-                float *jac, CAT_SegmentResult *res)
+                const unsigned char *mask, const CAT_SegmentOpts *opts,
+                const CAT_SegmentOutputs *out, CAT_SegmentResult *res)
 {
+    static const CAT_SegmentOutputs none;
     CAT_SegmentOpts o;
     double vox[3];
     int k;
@@ -1467,6 +1660,8 @@ int CAT_Segment(const float *src, const int dims[3], const double mat[16],
         o = *opts;
     else
         CAT_SegmentOptionsInit(&o);
+    if (!out)
+        out = &none;
     if (dims[0] < 2 || dims[1] < 2 || dims[2] < 2 || !isfinite(o.vox) || o.vox < 0.0 ||
         (o.vox > 0.0 && o.vox < CAT_SEGMENT_VOX_MIN) || !isfinite(o.border) || o.border < 0.0 ||
         !isfinite(o.grid) || o.grid < 0.0 || (o.grid > 0.0 && o.grid < CAT_SEGMENT_VOX_MIN))
@@ -1480,6 +1675,10 @@ int CAT_Segment(const float *src, const int dims[3], const double mat[16],
             return 6;
     }
     if (priors->vessels && (priors->vdims[0] < 2 || priors->vdims[1] < 2 || priors->vdims[2] < 2))
+        return 1;
+    if (priors->wmh && (priors->wdims[0] < 2 || priors->wdims[1] < 2 || priors->wdims[2] < 2))
+        return 1;
+    if (out->wmh && !(o.lesions && priors->wmh && priors->atlas && priors->guard))
         return 1;
     /* the networks know one grid, and no mask but their own */
     if (o.net)
@@ -1513,11 +1712,14 @@ int CAT_Segment(const float *src, const int dims[3], const double mat[16],
         o.amap_opts.verbose = 1;
         o.part.verbose = 1;
     }
-    k = (o.grid > 0.0 || o.denoise)
-            ? segment_two_pass(src, dims, mat, vox, priors, mask, &o, label, prob, corrected, las,
-                               y, iy, jac, res)
-            : segment_image(src, dims, mat, vox, priors, mask, NULL, &o, label, prob, corrected,
-                            NULL, las, y, iy, jac, res);
+    if (o.grid > 0.0 || o.denoise)
+        k = segment_two_pass(src, dims, mat, vox, priors, mask, &o, out, res);
+    else
+    {
+        if (out->denoised)
+            memcpy(out->denoised, src, sizeof(float) * dims[0] * dims[1] * dims[2]);
+        k = segment_image(src, dims, mat, vox, priors, mask, NULL, &o, out, NULL, res);
+    }
     if (!k && o.verbose)
         printf("Final segmentation: CSF %.1f  GM %.1f  WM %.1f ml\n", res->volume[0],
                res->volume[1], res->volume[2]);
@@ -1591,21 +1793,6 @@ affine_inverse(const double m[16], double inv[16])
         if (!isfinite(inv[r]))
             return 1;
     return 0;
-}
-
-/* c = a * b for row-major 4x4 matrices; c must not alias a or b. */
-static void
-mat4_mul(const double a[16], const double b[16], double c[16])
-{
-    int r, k, j;
-
-    for (r = 0; r < 4; r++)
-        for (j = 0; j < 4; j++)
-        {
-            c[4 * r + j] = 0.0;
-            for (k = 0; k < 4; k++)
-                c[4 * r + j] += a[4 * r + k] * b[4 * k + j];
-        }
 }
 
 /* the arguments both functions below check */
@@ -1716,8 +1903,8 @@ CAT_SegmentAffine(const float *map, const int dims[3], const double mat[16],
         return 1;
     if (affine_inverse(mat, imat) || affine_inverse(affine, iaff))
         return 1;
-    mat4_mul(iaff, tmat, a); /* template voxel -> image mm */
-    mat4_mul(imat, a, m);    /* -> image voxel */
+    CAT_AffineMul(iaff, tmat, a); /* template voxel -> image mm */
+    CAT_AffineMul(imat, a, m);    /* -> image voxel */
     for (z = 0; z < tdims[2]; z++)
         for (y = 0; y < tdims[1]; y++)
             for (x = 0; x < tdims[0]; x++, t++)
@@ -1772,10 +1959,18 @@ int CAT_SegmentWriteJson(const char *file, const CAT_SegmentResult *res,
             res->volume[0] + res->volume[1] + res->volume[2]);
 
     fprintf(fp, "  \"grid\": {\"mm\": %g, \"dims\": [%d, %d, %d], \"sanlm\": %d},\n", o.grid,
-            res->grid_dims[0], res->grid_dims[1], res->grid_dims[2], o.denoise);
+            res->grid.dims[0], res->grid.dims[1], res->grid.dims[2], o.denoise);
     fprintf(fp, "  \"unified_seg\": {\"skullstripped\": %d, \"head_coverage\": %.4f, "
-                "\"log_likelihood\": %.6g,\n    ",
-            res->uniseg.skullstripped, res->uniseg.head_coverage, res->uniseg.ll);
+                "\"mutual_information\": %.6g, \"log_likelihood\": %.6g,\n    ",
+            res->uniseg.skullstripped, res->uniseg.head_coverage, res->uniseg.affine_ll,
+            res->uniseg.ll);
+    if (!res->net_done)
+        fprintf(fp, "\"shooting\": {\"iterations\": %d, \"det_min\": %.6g, \"det_max\": %.6g, "
+                    "\"hotspot_corrections\": %d,\n    \"step_halvings\": %d, "
+                    "\"steps_reverted\": %d},\n    ",
+                res->uniseg.shoot.iterations, res->uniseg.shoot.det_min,
+                res->uniseg.shoot.det_max, res->uniseg.shoot.hotspot_corrections,
+                res->uniseg.shoot.step_halvings, res->uniseg.shoot.steps_reverted);
     json_triple(fp, "pve_mean", res->uniseg.pve_mean, ",\n    ");
     fprintf(fp, "\"volume_ml\": {\"CSF\": %.3f, \"GM\": %.3f, \"WM\": %.3f},\n    \"affine\": [",
             res->uniseg.pve_volume[2], res->uniseg.pve_volume[0], res->uniseg.pve_volume[1]);
@@ -1783,13 +1978,12 @@ int CAT_SegmentWriteJson(const char *file, const CAT_SegmentResult *res,
         fprintf(fp, "%.9g%s", res->uniseg.affine[k], (k < 15) ? ", " : "]},\n");
     fprintf(fp, "  \"networks\": {\"done\": %d", res->net_done);
     if (res->net_done)
-        fprintf(fp, ", \"brain_ml\": %.3f, \"scale\": %.5f, \"bias_fwhm\": %g,\n    "
-                    "\"dura_rim_ml\": %.3f, \"noncortical_gm_ml\": %.3f",
-                res->net_brain_ml, res->net_scale, CAT_USEG_LABEL_FWHM, res->rim.ml,
-                res->noncortical_gm_ml);
+        fprintf(fp, ", \"brain_ml\": %.3f, \"scale\": %.5f, \"bias_fwhm\": %g, "
+                    "\"noncortical_gm_ml\": %.3f",
+                res->net_brain_ml, res->net_scale, CAT_USEG_LABEL_FWHM, res->noncortical_gm_ml);
     fprintf(fp, "},\n");
 
-    fprintf(fp, "  \"dura\": {\"done\": %d", res->dura_done);
+    fprintf(fp, "  \"dura\": {\"rim_ml\": %.3f, \"done\": %d", res->rim.ml, res->dura_done);
     if (res->dura_done)
         fprintf(fp, ", \"strips\": %d, \"wm_ml\": %.3f, \"tissue_ml\": %.3f", res->dura.n_strips,
                 res->dura.wm_ml, res->dura.tissue_ml);
@@ -1797,6 +1991,9 @@ int CAT_SegmentWriteJson(const char *file, const CAT_SegmentResult *res,
     if (res->vessels_done)
         fprintf(fp, ", \"tissue_ml\": %.3f, \"wm_ml\": %.3f", res->vessels.ml,
                 res->vessels.wm_ml);
+    fprintf(fp, "},\n  \"lesions\": {\"done\": %d", res->lesions_done);
+    if (res->lesions_done)
+        fprintf(fp, ", \"ml\": %.3f", res->lesions_ml);
     fprintf(fp, "},\n  \"las\": {\"done\": %d", res->las_done);
     if (res->las_done)
     {

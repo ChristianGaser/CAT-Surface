@@ -1313,6 +1313,12 @@ cdef extern from "CAT_Vessels.h":
                     const int *dims, const double *voxelsize,
                     unsigned char *mask, CAT_VesselResult *res)
 
+cdef extern from "CAT_Lesions.h":
+    int CAT_Lesions(const float *src, const float *label, const float *atlas,
+                    const unsigned char *exclude, const int *dims,
+                    const double *voxelsize, float *prob, float *signal,
+                    double *ml)
+
 cdef extern from "CAT_UnifiedSeg.h":
     double CAT_USEG_LABEL_FWHM
     int CAT_UnifiedSegBias(const float *src, const float *label, const int *dims,
@@ -1332,3 +1338,63 @@ cdef extern from "CAT_Segment.h":
                         const double *voxelsize, const CAT_SegmentAmapOpts *opt,
                         float *label, unsigned char *prob, double *mean,
                         double *changed_ml, double *limited_ml)
+    ctypedef int (*CAT_SegmentStepFn)(const char *name, void *data) noexcept
+    ctypedef struct CAT_SegmentOpts:
+        CAT_UnifiedSegOpts uniseg
+        const CAT_Net *net
+        int amap
+        double vox
+        int keep_grid
+        CAT_SegmentStepFn step
+        void *step_data
+        int verbose
+    ctypedef struct CAT_SegmentPriors:
+        const float *templates[5]
+        int tdims[3]
+        double tmat[16]
+        const unsigned short *atlas
+        int adims[3]
+        double a_world2vox[16]
+        const unsigned short *guard
+        int gdims[3]
+        double g_world2vox[16]
+        const float *vessels
+        int vdims[3]
+        double v_world2vox[16]
+        const float *wmh
+        int wdims[3]
+        double w_world2vox[16]
+    ctypedef struct CAT_SegmentOutputs:
+        float *label
+        unsigned char *prob
+        float *denoised
+        float *corrected
+        float *las
+        float *wmh
+        float *y
+        float *iy
+        float *jac
+    ctypedef struct CAT_SegmentHemi:
+        float *map
+        int dims[3]
+        double start[3]
+        double step[3]
+    ctypedef struct CAT_SegmentGridMaps:
+        int dims[3]
+        double mat[16]
+        double from_image[16]
+        float *label
+        unsigned char *prob
+        float *iy
+    ctypedef struct CAT_SegmentResult:
+        CAT_SegmentGridMaps grid
+        CAT_SegmentHemi lh
+        CAT_SegmentHemi rh
+    void CAT_SegmentOptionsInit(CAT_SegmentOpts *opt)
+    void CAT_SegmentResultFree(CAT_SegmentResult *res)
+    int CAT_Segment(const float *src, const int *dims, const double *mat,
+                    const double *voxelsize, const CAT_SegmentPriors *priors,
+                    const unsigned char *mask, const CAT_SegmentOpts *opts,
+                    const CAT_SegmentOutputs *out, CAT_SegmentResult *res)
+    int CAT_SegmentWriteJson(const char *file, const CAT_SegmentResult *res,
+                             const CAT_SegmentOpts *opts, const char *image)

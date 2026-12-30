@@ -51,6 +51,7 @@ estimate_spherereg=1    # sphere, spherical registration and surface atlases
 save_pial_white=1       # pial and white surfaces
 save_mwp=1              # modulated warped GM/WM
 save_rp=0               # affine-registered GM/WM
+save_lesions=0          # white matter hyperintensities
 save_hemi=0             # keep the hemisphere maps after the surfaces
 networks=0              # neural networks instead of the unified segmentation
 use_amap=""             # AMAP after LAS; empty: 1, with the networks 0
@@ -186,6 +187,7 @@ names them:
                              the brain alone
   mri/mwp1<name>.nii         grey matter, warped and modulated (also mwp2)
   mri/rp1<name>.nii          grey matter, affine only (--rp; also rp2)
+  mri/p4<name>.nii           white matter hyperintensities (--lesions)
   mri/lh.seg.<name>.nii      hemisphere map, kept with --hemi (also rh)
   surf/lh.central.<name>.gii central surface (also pial, white, sphere,
                              sphere.reg)
@@ -235,6 +237,10 @@ Options:
   --no-pial-white       No pial and white surfaces.
   --no-mwp              No modulated warped GM/WM.
   --rp                  Also the affine-registered GM/WM.
+  --lesions             Look for white matter hyperintensities. Their
+                        probability goes to mri/p4<name>.nii and is added to
+                        the 3 of white matter in the label map, and AMAP does
+                        not call them grey matter. Gets 20 MB more of templates.
   --hemi                Keep the hemisphere maps.
   --atlas-surf <list>   Surface atlases, comma-separated, from
                         atlases_surfaces_32k. [default: ${atlas_surf}]
@@ -360,6 +366,7 @@ parse_args()
             --no-pial-white|--no-pial) save_pial_white=0 ;;
             --no-mwp|--no-warped-seg) save_mwp=0 ;;
             --rp|--affine-seg) save_rp=1 ;;
+            --lesions|--wmh) save_lesions=1 ;;
             --hemi|--hemisphere|--hemispheres) save_hemi=1 ;;
             --no-correct-folding) correct_folding=0 ;;
             --no-vessel|--no-vessels) vessel=0 ;;
@@ -522,6 +529,8 @@ look_for_data()
         # newer than the other atlases: a folder without it does as before
         atlas_vessels=""
         [ $vessel -eq 0 ] || atlas_vessels=$(find_nifti "${tpl_dir}/cat_angiogram") || :
+        [ $save_lesions -eq 0 ] || atlas_lesions=$(find_nifti "${tpl_dir}/cat_wmh") ||
+            missing+=("${tpl_dir}/cat_wmh.nii.gz")
     fi
 
     atlases=()
@@ -593,6 +602,8 @@ find_data()
 {
     local missing missing_networks sets
     local loader="${script_dir}/CAT_DownloadTemplates"
+
+    [ $save_lesions -eq 0 ] || data_sets+=(templates_volumes)
 
     if [ -z "$data_dir" ]; then
         data_dir="${root_dir}/data"
@@ -898,12 +909,15 @@ process_image()
         cmd=(CAT_VolSegment -verbose -threads "$seg_threads"
              -label "${mri}/p0${name}.${nii_ext}"
              -corrected "${mri}/m${name}.${nii_ext}"
-             -report "${report}/CATseg_${name}.json")
+             -report "${report}/CATseg_${name}.json"
+             -atlas "$atlas_ibsr" -guard "$atlas_guard")
+        [ -z "$atlas_vessels" ] || cmd+=(-vessels "$atlas_vessels")
         if [ $estimate_surf -eq 1 ] || [ $save_hemi -eq 1 ]; then
             cmd+=(-lh "${mri}/lh.seg.${name}.${nii_ext}"
-                  -rh "${mri}/rh.seg.${name}.${nii_ext}"
-                  -atlas "$atlas_ibsr" -guard "$atlas_guard")
-            [ -z "$atlas_vessels" ] || cmd+=(-vessels "$atlas_vessels")
+                  -rh "${mri}/rh.seg.${name}.${nii_ext}")
+        fi
+        if [ $save_lesions -eq 1 ]; then
+            cmd+=(-lesions "$atlas_lesions" -wmh "${mri}/p4${name}.${nii_ext}")
         fi
         if [ $save_mwp -eq 1 ]; then
             cmd+=(-mwp1 "${mri}/mwp1${name}.${nii_ext}"

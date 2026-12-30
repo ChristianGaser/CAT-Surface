@@ -10,8 +10,6 @@
 #ifndef _CAT_VESSELS_H_
 #define _CAT_VESSELS_H_
 
-#include <stddef.h>
-
 #ifdef __cplusplus
 extern "C"
 {
@@ -25,26 +23,6 @@ extern "C"
         double ml;    /**< volume of the vessels labelled as tissue */
         double wm_ml; /**< the part of it labelled white matter (>= 2.5) */
     } CAT_VesselResult;
-
-    /**
-     * \brief Bring the vessel atlas onto the grid of an image.
-     *
-     * Trilinear sampling through an inverse deformation, as
-     * CAT_PartitionAtlasToImage() does it for labels.
-     *
-     * \param atlas     (in)  atlas, x fastest
-     * \param adims     (in)  its dimensions, at least 2
-     * \param world2vox (in)  row-major 4x4 matrix from the positions in mm to
-     *                        its voxels (0-based)
-     * \param mm        (in)  3 volumes on the image grid: x, y and z of the
-     *                        position in the template
-     * \param n         (in)  number of voxels of the image
-     * \param out       (out) atlas on the image grid; 0 where the position
-     *                        lies outside of it or is not finite
-     */
-    void CAT_VesselAtlasToImage(const float *atlas, const int adims[3],
-                                const double world2vox[16], const float *mm, size_t n,
-                                float *out);
 
     /**
      * \brief Find blood vessels that are labelled grey or white matter.
@@ -81,7 +59,7 @@ extern "C"
      * \param label     (in)  label map: 0 background, 1 CSF, 2 GM, 3 WM; at
      *                        most INT_MAX voxels
      * \param atlas     (in)  vessel atlas on this grid, 0..1, as from
-     *                        CAT_VesselAtlasToImage()
+     *                        CAT_PartitionMapToImage()
      * \param dims      (in)  {nx, ny, nz}
      * \param voxelsize (in)  voxel size in mm
      * \param mask      (out) 1 in the vessels found, 0 elsewhere

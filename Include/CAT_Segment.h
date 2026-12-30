@@ -78,6 +78,23 @@ extern "C"
     } CAT_SegmentAmapOpts;
 
     /**
+     * \brief Called by CAT_Segment() when a step begins, in the thread that
+     *        called it.
+     *
+     * The names, in this order: "affine registration", "denoising" (with
+     * denoise), "skull-stripping" (with net), "segmentation", "deformation"
+     * (with net; else it is part of the segmentation), "local normalisation",
+     * "lesions", "blood vessels", "AMAP" and "hemispheres", as far as they
+     * run.  Without grid and denoise the registration is part of the
+     * segmentation, too.
+     *
+     * \param name (in) name of the step
+     * \param data (in) CAT_SegmentOpts::step_data
+     * \return 0 to go on, anything else to stop here
+     */
+    typedef int (*CAT_SegmentStepFn)(const char *name, void *data);
+
+    /**
      * \brief Options of CAT_Segment().  Initialise with
      *        CAT_SegmentOptionsInit().
      */
@@ -110,17 +127,18 @@ extern "C"
                                         it.  With 0 and grid 0 the unified
                                         segmentation runs once, as
                                         CAT_VolUnifiedSeg does */
-        int dura;                  /**< 1 (default): strips of dura and veins at
-                                        the skull that the unified
-                                        segmentation called white matter
-                                        become CSF before the next stage
-                                        (CAT_DuraRemove()).  It needs the
+        int dura;                  /**< 1 (default): what lies around the brain
+                                        goes.  Parts of the unified
+                                        segmentation that are not connected
+                                        with the brain, or more likely no
+                                        brain, and a rim of dura outside the
+                                        CSF (CAT_DuraRim()) leave the label
+                                        map, the fractions and the volumes.
+                                        Strips of dura and veins at the skull
+                                        labelled white matter become CSF
+                                        (CAT_DuraRemove()); this needs the
                                         atlas, which tells the cerebrum from
-                                        the cerebellum, and does nothing
-                                        without.  With net also the rim of
-                                        dura their skull-strip left outside
-                                        the CSF leaves the brain
-                                        (CAT_DuraRim()); 0: both stay */
+                                        the cerebellum.  0: all of it stays */
         int noncortical_gm;        /**< 1 (default): with net, but not amap,
                                         the fractions of grey matter that is a
                                         partial volume of white matter and CSF
@@ -135,6 +153,16 @@ extern "C"
                                         needs the vessel atlas and the atlas,
                                         and does nothing without; 0: they
                                         stay */
+        int lesions;               /**< 1 (default): white matter
+                                        hyperintensities are looked for
+                                        (CAT_Lesions()) with AMAP, which calls
+                                        them grey matter and gives it back to
+                                        white matter there, and where the
+                                        output wmh is asked for.  In the label
+                                        map their probability is added: 3 to
+                                        4.  It needs the lesion atlas, the
+                                        atlas and the guard atlas, and does
+                                        nothing without; 0: they are not */
         CAT_LasOptions las;        /**< the local normalisation; strength 0 is
                                         the global mapping through the tissue
                                         peaks alone */
@@ -153,6 +181,13 @@ extern "C"
                                         CAT_SEGMENT_VOX_MIN */
         double border;             /**< with vox > 0: margin in mm around the
                                         hemisphere */
+        int keep_grid;             /**< 1: the result holds the maps of the
+                                        working grid as well, for measures
+                                        that would lose by the way to the
+                                        image (0) */
+        CAT_SegmentStepFn step;    /**< called at the begin of every step
+                                        (NULL) */
+        void *step_data;           /**< passed on to step (NULL) */
         int verbose;               /**< 1: the stages and their summaries; it
                                         is handed on to every stage */
     } CAT_SegmentOpts;
@@ -191,7 +226,47 @@ extern "C"
                                         CAT-Templates); NULL: none */
         int vdims[3];              /**< its dimensions, at least 2 */
         double v_world2vox[16];    /**< from mm to its voxels */
+        const float *wmh;          /**< how often there is a white matter
+                                        hyperintensity at a place (cat_wmh of
+                                        CAT-Templates); NULL: none */
+        int wdims[3];              /**< its dimensions, at least 2 */
+        double w_world2vox[16];    /**< from mm to its voxels */
     } CAT_SegmentPriors;
+
+    /**
+     * \brief The maps CAT_Segment() is to compute: memory of the caller, NULL
+     *        for those not needed.  dims is the grid of the image, tdims that
+     *        of the templates.
+     */
+    typedef struct
+    {
+        float *label;        /**< dims: the final label map, 0 background, 1
+                                  CSF, 2 GM, 3 WM, partial volumes in between;
+                                  in lesions, if they were looked for, plus
+                                  their probability, so 3 to 4 in white
+                                  matter */
+        unsigned char *prob; /**< 3 volumes of dims: the fractions of GM, WM
+                                  and CSF times 255 -- from the final label map
+                                  with AMAP, the fractions of the unified
+                                  segmentation without */
+        float *denoised;     /**< dims: the image after the filter
+                                  (opts->denoise) */
+        float *corrected;    /**< dims: bias-corrected image: the filtered
+                                  image times the bias field, on the voxels of
+                                  the image */
+        float *las;          /**< dims: locally normalised image (background 0,
+                                  CSF 1/3, GM 2/3, WM 1); 0 where the mask is
+                                  zero, and with opts->dura outside the brain */
+        float *wmh;          /**< dims: probability of a white matter
+                                  hyperintensity, 0 outside of those found;
+                                  needs opts->lesions and their atlases */
+        float *y;            /**< tdims x 3: for every template voxel the image
+                                  voxel (0-based) it pulls from */
+        float *iy;           /**< dims x 3: for every image voxel the template
+                                  voxel (0-based) it maps to */
+        float *jac;          /**< tdims: Jacobian determinant of y (see
+                                  CAT_UnifiedSeg()) */
+    } CAT_SegmentOutputs;
 
     /**
      * \brief A hemisphere map of CAT_Segment().
@@ -204,6 +279,24 @@ extern "C"
                               image, counted from 0 */
         double step[3];  /**< size of its voxels in voxels of the image */
     } CAT_SegmentHemi;
+
+    /**
+     * \brief The maps of CAT_Segment() on the working grid; allocated by it
+     *        with CAT_SegmentOpts::keep_grid.
+     */
+    typedef struct
+    {
+        int dims[3];           /**< dimensions of the grid; 0 without one */
+        double mat[16];        /**< voxel to mm in template space, through the
+                                    affine registration alone */
+        double from_image[16]; /**< voxel of the image to voxel of the grid,
+                                    0-based */
+        float *label;          /**< the label map, as the output label */
+        unsigned char *prob;   /**< the fractions, as the output prob */
+        float *iy;             /**< 3 volumes: for every voxel of the grid the
+                                    template voxel (0-based) it maps to, NAN
+                                    where there is none */
+    } CAT_SegmentGridMaps;
 
     /**
      * \brief What CAT_Segment() did.  Release with CAT_SegmentResultFree().
@@ -229,6 +322,8 @@ extern "C"
         CAT_VesselResult vessels;  /**< what was removed */
         int las_done;              /**< the local normalisation ran */
         CAT_LasResult las;         /**< its summary */
+        int lesions_done;          /**< the lesions were looked for */
+        double lesions_ml;         /**< their volume */
         int amap_done;             /**< AMAP ran */
         double amap_mean[3];       /**< AMAP's intensity of pure CSF, GM and WM
                                         in the locally normalised image */
@@ -243,8 +338,8 @@ extern "C"
                                         label map is a posterior mean, which
                                         reads a voxel that is CSF or WM as
                                         GM) */
-        int grid_dims[3];          /**< dimensions of the working grid; 0
-                                        without one */
+        CAT_SegmentGridMaps grid;  /**< the working grid, with its maps if
+                                        opts->keep_grid is set */
         int part_done;             /**< the hemisphere maps were made */
         CAT_PartitionResult part;  /**< summary of the partition */
         CAT_SegmentHemi lh;        /**< left hemisphere map */
@@ -343,19 +438,19 @@ extern "C"
      *    image (opts->denoise), and the segmentation of the filtered image on
      *    a working grid in template space (opts->grid, 0.5 mm; see
      *    CAT_SegmentGridTemplate()): bias correction, the six classes of the
-     *    templates, a label map with partial volumes, cleaned up, and the
-     *    deformation.
+     *    templates, a label map with partial volumes, cleaned up and cut to
+     *    the brain (opts->dura), and the deformation.
      *    With opts->net T1Prep's networks take its place: they strip the
      *    skull of the filtered image (CAT_BrainNetStrip()) and segment the
      *    brain on the working grid (CAT_BrainNetSegment()), whose bias field
-     *    comes from their own label map; a rim of dura left at the edge of
-     *    the brain goes (CAT_DuraRim(), opts->dura).  The affine
+     *    comes from their own label map.  The affine
      *    registration is the same but for a zoom to the size of brain they
      *    know, and the deformation is that of the grey and white matter of
      *    the label map.
-     *    With an atlas, strips of dura and veins at the skull that its label
-     *    map calls white matter then become CSF, in the label map and the
-     *    fractions (CAT_DuraRemove(), opts->dura).  With the networks and
+     *    A rim of dura left at the edge of the brain goes (CAT_DuraRim(),
+     *    opts->dura).  With an atlas, strips of dura and veins at the skull
+     *    that the label map calls white matter then become CSF, in the label
+     *    map and the fractions (CAT_DuraRemove(), opts->dura).  With the networks and
      *    the guard atlas, grey matter around the ventricles and in the
      *    brainstem that is a partial volume of white matter and CSF goes to
      *    these in the fractions (CAT_NoncorticalGm(), opts->noncortical_gm).
@@ -366,9 +461,14 @@ extern "C"
      *    vessel atlas, those the label map calls grey or white matter then
      *    become CSF, in the label map, the fractions and the normalised
      *    image (CAT_Vessels(), opts->vessels).  An image LAS cannot
-     *    normalise keeps its vessels, with a warning.
+     *    normalise is only scaled to white matter 1 and keeps its vessels,
+     *    with a warning.
+     *    White matter hyperintensities (CAT_Lesions(), opts->lesions) are
+     *    found before the vessels go, in the image with one scale for the
+     *    whole brain.
      * 3. CAT_SegmentAmap() on the locally normalised image (opts->amap): the
-     *    final label map.  Without it the label map of stage 1 is final.
+     *    final label map, with the grey matter in lesions given back to white
+     *    matter.  Without it the label map of stage 1 is final.
      * 4. With an atlas: the atlases are brought onto the working grid through
      *    the inverse deformation and CAT_Partition() splits the final label
      *    map into the two hemisphere maps the surface tools start from, which
@@ -402,27 +502,12 @@ extern "C"
      *                        local normalisation, not classified by AMAP --
      *                        and keep the label the priors give them
      * \param opts      (in)  options; NULL: the defaults
-     * \param label     (out) optional (NULL), dims: the final label map, 0
-     *                        background, 1 CSF, 2 GM, 3 WM, partial volumes
-     *                        in between
-     * \param prob      (out) optional (NULL), 3 volumes of dims: the
-     *                        fractions of GM, WM and CSF times 255 -- from
-     *                        the final label map with AMAP, the fractions of
-     *                        the unified segmentation without
-     * \param corrected (out) optional (NULL), dims: bias-corrected image: the
-     *                        filtered image times the bias field, on the
-     *                        voxels of the image
-     * \param las       (out) optional (NULL), dims: locally normalised image
-     *                        (background 0, CSF 1/3, GM 2/3, WM 1); 0 where
-     *                        the mask is zero
-     * \param y         (out) optional (NULL), tdims x 3: for every template
-     *                        voxel the image voxel (0-based) it pulls from
-     * \param iy        (out) optional (NULL), dims x 3: for every image voxel
-     *                        the template voxel (0-based) it maps to
-     * \param jac       (out) optional (NULL), tdims: Jacobian determinant of
-     *                        y (see CAT_UnifiedSeg())
+     * \param out       (out) optional (NULL): the maps to compute
      * \param res       (out) summary, and the hemisphere maps if
-     *                        priors->atlas is given; release with
+     *                        priors->atlas is given and the brain has two
+     *                        (part_done; a side without tissue, or with less
+     *                        than the atlas has deep nuclei there, or two
+     *                        that are not connected, only give a warning); release with
      *                        CAT_SegmentResultFree().  After a failure it
      *                        holds nothing that has to be freed
      * \return 0 on success, 1 for invalid arguments (those of the local
@@ -435,20 +520,17 @@ extern "C"
      *         CAT_Las(), CAT_Partition() and Amap() end the process
      *         instead), 3 if the registration or the unified
      *         segmentation failed, 4 if the
-     *         local normalisation failed (a tissue has no samples), 5 if
-     *         AMAP failed, 6 if the partition found no two hemispheres
-     *         (the atlas names no left or no right side in aseg numbering,
-     *         which is found before the unified segmentation runs, or none
-     *         on the image; a side holds no tissue, or less than the atlas
-     *         has deep nuclei there; the two sides are not connected; or
-     *         nothing above CSF is left of a hemisphere map), 7 if a network
-     *         could not be run, 8 if the networks found no brain
+     *         local normalisation failed (a tissue has no samples), which
+     *         AMAP, the lesions and nothing else need, 5 if
+     *         AMAP failed, 6 if the atlas names no left or no right side in
+     *         aseg numbering, which is found before the segmentation runs, 7 if
+     *         a network could not be run, 8 if the networks found no brain, 9 if
+     *         opts->step asked to stop
      */
     int CAT_Segment(const float *src, const int dims[3], const double mat[16],
                     const double voxelsize[3], const CAT_SegmentPriors *priors,
-                    const unsigned char *mask, const CAT_SegmentOpts *opts, float *label,
-                    unsigned char *prob, float *corrected, float *las, float *y, float *iy,
-                    float *jac, CAT_SegmentResult *res);
+                    const unsigned char *mask, const CAT_SegmentOpts *opts,
+                    const CAT_SegmentOutputs *out, CAT_SegmentResult *res);
 
     /**
      * \brief A tissue map of the image warped to template space through the

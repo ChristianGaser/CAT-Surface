@@ -35,60 +35,6 @@
 #define ABOVE_WM_FROM 3.1
 #define ABOVE_WM_RANGE 1.0
 
-/**
- * \brief Bring the vessel atlas onto the grid of an image.
- *
- * See the header.
- *
- * \param atlas     (in)  atlas, x fastest
- * \param adims     (in)  its dimensions, at least 2
- * \param world2vox (in)  from the positions in mm to its voxels (0-based)
- * \param mm        (in)  3 volumes: position of every voxel in the template
- * \param n         (in)  number of voxels of the image
- * \param out       (out) atlas on the image grid, 0 outside of it
- */
-void CAT_VesselAtlasToImage(const float *atlas, const int adims[3], const double world2vox[16],
-                            const float *mm, size_t n, float *out)
-{
-    const size_t sx = (size_t)adims[0], sxy = sx * (size_t)adims[1];
-    size_t i;
-    int k;
-
-    for (i = 0; i < n; i++)
-    {
-        double f[3];
-        size_t p = 0;
-        int inside = 1;
-        const float *a;
-
-        for (k = 0; k < 3; k++)
-        {
-            const double *m = world2vox + 4 * k;
-            const double v = m[0] * mm[i] + m[1] * mm[n + i] + m[2] * mm[2 * n + i] + m[3];
-            double below;
-
-            if (!(v >= 0.0 && v <= adims[k] - 1)) /* not finite fails too */
-            {
-                inside = 0;
-                break;
-            }
-            below = fmin(floor(v), adims[k] - 2);
-            f[k] = v - below;
-            p += (size_t)below * (k == 0 ? 1 : k == 1 ? sx : sxy);
-        }
-        if (!inside)
-        {
-            out[i] = 0.0f;
-            continue;
-        }
-        a = atlas + p;
-        out[i] = (float)((1.0 - f[2]) * ((1.0 - f[1]) * ((1.0 - f[0]) * a[0] + f[0] * a[1]) +
-                                         f[1] * ((1.0 - f[0]) * a[sx] + f[0] * a[sx + 1])) +
-                         f[2] * ((1.0 - f[1]) * ((1.0 - f[0]) * a[sxy] + f[0] * a[sxy + 1]) +
-                                 f[1] * ((1.0 - f[0]) * a[sxy + sx] + f[0] * a[sxy + sx + 1])));
-    }
-}
-
 /* Means of blocks of step voxels; those at the end may be smaller.  Values that
    are not finite count as 0. */
 static void

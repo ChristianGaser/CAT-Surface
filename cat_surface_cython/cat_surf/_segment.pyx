@@ -1,6 +1,6 @@
 # cython: language_level=3, boundscheck=False, wraparound=False
 """
-Stages of ``CAT_VolSegment`` one by one.
+``CAT_VolSegment`` as a whole (:func:`vol_segment`), and its stages one by one.
 
 For the stages with T1Prep's neural networks (``CAT_BrainNet``) libCAT prepares
 the input of the networks and makes masks and label maps of their output.  It
@@ -8,8 +8,14 @@ leaves running them to the caller, who hands in a function, so any framework
 and any device will do.
 """
 
+import json
+import os
+import tempfile
+
 import numpy as np
 cimport numpy as cnp
+
+from libc.string cimport memset
 
 cimport cat_surf._cat_funcs as C
 from cat_surf._vol import _label_volume, _matrix44, _real_volume, _voxel_size
@@ -510,3 +516,338 @@ def vol_vessels(volume, label, atlas, voxelsize):
     if rc:
         raise MemoryError("vol_vessels")
     return mask, {"ml": res.ml, "wm_ml": res.wm_ml}
+
+
+def vol_lesions(volume, label, atlas, voxelsize, exclude=None):
+    """
+    Find white matter hyperintensities (``CAT_Lesions``): white matter by its
+    label that is darker than the white matter around it.
+
+    Parameters
+    ----------
+    volume : array_like, (X, Y, Z)
+        The image with one scale for the whole brain (CSF 1/3, GM 2/3, WM 1), as
+        :func:`vol_las` gives it with ``strength=0``.
+    label : array_like, (X, Y, Z)
+        A label map that calls lesions white matter: 0 background, 1 CSF, 2 GM,
+        3 WM.
+    atlas : array_like, (X, Y, Z)
+        How often there is a lesion at a place, on any scale.
+    voxelsize : sequence of 3 floats
+        Voxel size in mm.
+    exclude : array_like, (X, Y, Z), optional
+        Not 0 where lesions do not occur.
+
+    Returns
+    -------
+    probability : ndarray, (X, Y, Z), float32
+        Probability of a lesion inside the lesions found, 0 elsewhere.
+    signal : ndarray, (X, Y, Z), float32
+        What the probability is made of, together with the atlas; NaN where
+        lesions are not looked for.
+    ml : float
+        Volume of the lesions.
+    """
+    cdef int dims[3]
+    cdef double vx[3]
+    cdef const unsigned char *exclude_ptr = NULL
+    cdef double ml = 0.0
+    cdef int k, rc
+
+    vol, lab = _real_volume(volume, "volume"), _real_volume(label, "label")
+    prior = _real_volume(atlas, "atlas")
+    if not vol.shape == lab.shape == prior.shape:
+        raise ValueError(f"label and atlas must be on the grid of the image: {lab.shape} and "
+                         f"{prior.shape} against {vol.shape}")
+    if exclude is not None:
+        exclude = _label_volume(np.asarray(exclude) != 0, "exclude", np.uint8, vol.shape)
+        exclude_ptr = <const unsigned char *>cnp.PyArray_DATA(exclude)
+    vs = _voxel_size(voxelsize)
+    for k in range(3):
+        dims[k] = vol.shape[k]
+        vx[k] = vs[k]
+    probability = np.empty(vol.shape, dtype=np.float32, order="F")
+    signal = np.empty(vol.shape, dtype=np.float32, order="F")
+    rc = C.CAT_Lesions(<const float *>cnp.PyArray_DATA(vol), <const float *>cnp.PyArray_DATA(lab),
+                       <const float *>cnp.PyArray_DATA(prior), exclude_ptr, dims, vx,
+                       <float *>cnp.PyArray_DATA(probability),
+                       <float *>cnp.PyArray_DATA(signal), &ml)
+    if rc == 1:
+        raise ValueError("vol_lesions: libCAT refused its arguments")
+    if rc:
+        raise MemoryError("vol_lesions")
+    return probability, signal, ml
+
+
+class _Callbacks(_Networks):
+    """The functions :func:`vol_segment` calls, and what one of them raised."""
+
+    def __init__(self, run, step):
+        super().__init__(run if run is not None else step)
+        if step is not None and not callable(step):
+            raise TypeError("step must be a function step(name)")
+        self.step = step
+
+
+cdef int _on_step(const char *name, void *ctx) noexcept with gil:
+    """``CAT_SegmentOpts::step``: tell the caller that a step begins."""
+    calls = <object>ctx
+    try:
+        calls.step(name.decode())
+    except BaseException as exc:
+        calls.error = exc
+        return 1
+    return 0
+
+
+cdef object _copy_map(const void *data, shape, dtype):
+    """A map that libCAT allocated, as an array of its own."""
+    cdef cnp.npy_intp n = 1
+    for k in shape:
+        n *= k
+    cdef int kind = cnp.NPY_FLOAT32 if dtype is np.float32 else cnp.NPY_UINT8
+    flat = cnp.PyArray_SimpleNewFromData(1, &n, kind, <void *>data)
+    return np.array(flat).reshape(shape, order="F")
+
+
+cdef object _matrix(const double *m):
+    return np.array([m[k] for k in range(16)]).reshape(4, 4)
+
+
+cdef _place(name, atlas, dtype, int *dims, double *world2vox):
+    """An atlas ``(array, affine)``: the array as libCAT reads it, its
+    dimensions and the matrix from mm to its voxels."""
+    try:
+        data, affine = atlas
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a pair (array, affine)") from None
+    if dtype is np.float32:
+        data = _real_volume(data, name)
+    else:
+        data = _label_volume(data, name, dtype)
+    inverse = np.linalg.inv(_matrix44(affine, f"affine of {name}").reshape(4, 4)).reshape(-1)
+    for k in range(3):
+        dims[k] = data.shape[k]
+    for k in range(16):
+        world2vox[k] = inverse[k]
+    return data
+
+
+#: Why CAT_Segment() failed, by its return code.
+_SEGMENT_ERRORS = {
+    1: (ValueError, "libCAT refused its arguments"),
+    2: (MemoryError, "out of memory"),
+    3: (RuntimeError, "the registration or the unified segmentation failed"),
+    4: (RuntimeError, "no T1 contrast (CSF darker than GM darker than WM), which AMAP and the "
+                      "lesions need"),
+    5: (RuntimeError, "AMAP failed"),
+    6: (RuntimeError, "the atlas names no left or no right side (aseg numbering is required)"),
+    7: (RuntimeError, "a network could not be run"),
+    8: (RuntimeError, "the networks found no brain in the image"),
+    9: (RuntimeError, "stopped by step"),
+}
+
+
+def vol_segment(volume, affine, templates, template_affine, *, atlas=None, guard=None,
+                vessels=None, lesions=None, run=None, int skullstripped=-1, bint amap=False,
+                bint wmh=False, bint denoised=False, bint corrected=False, bint grid=False,
+                double vox=0.5, deform_regstr=None, deform_reg_scale=None, int n_threads=0,
+                step=None, int verbose=0):
+    """
+    Segment a T1-weighted image (``CAT_Segment``, the tool ``CAT_VolSegment``).
+
+    Denoising, registration, the unified segmentation or T1Prep's networks, bias
+    correction, removal of dura and blood vessels, local normalisation, AMAP,
+    white matter hyperintensities, the deformation to the templates and the maps
+    of the hemispheres, with the settings of the tool.
+
+    Parameters
+    ----------
+    volume : array_like, (X, Y, Z)
+        The image as it came, with any orientation and voxel size.
+    affine : array_like, (4, 4)
+        Its voxel-to-world matrix, as nibabel has it.
+    templates : sequence of five arrays, (X', Y', Z', 6)
+        The shooting templates, coarse to fine: GM, WM, CSF, bone, soft tissue
+        and air (``Template_<k>_GS`` of CAT-Templates).
+    template_affine : array_like, (4, 4)
+        Their voxel-to-world matrix.
+    atlas : (array, affine), optional
+        Atlas with the numbering of FreeSurfer's aseg (IBSR of CAT-Templates);
+        without it there are no hemispheres.  The other atlases need it.
+    guard : (array, affine), optional
+        Neuromorphometrics atlas.
+    vessels : (array, affine), optional
+        Atlas of blood vessels (cat_angiogram); without it they stay.
+    lesions : (array, affine), optional
+        Atlas of white matter hyperintensities (cat_wmh), which AMAP then does
+        not call grey matter; needs ``guard``.
+    run : callable, optional
+        Runs T1Prep's networks (see :func:`vol_brainnet_strip`), which take the
+        place of the unified segmentation.
+    skullstripped : int
+        1: the image is skull-stripped, 0: it is not, -1: found out.
+    amap : bool
+        Refine the label map with AMAP.
+    wmh, denoised, corrected, grid : bool
+        Return these maps as well; ``wmh`` needs ``lesions``.
+    vox : float
+        Voxel size in mm of the hemisphere maps; 0: that of the image.
+    deform_regstr, deform_reg_scale : float, optional
+        Settings of the deformation (see :func:`vol_unified_seg`).
+    n_threads : int
+        0: the default of libCAT.
+    step : callable, optional
+        ``step(name)`` is called when a step begins; what it raises ends the
+        segmentation.  ``CAT_SegmentStepFn`` lists the names.
+    verbose : int
+        1 prints the stages.
+
+    Returns
+    -------
+    dict
+        On the grid of the image: ``label`` (float32: 0 background, 1 CSF, 2 GM,
+        3 WM with partial volumes; in lesions plus their probability), ``prob`` ((X, Y, Z, 3)
+        uint8, fractions of GM, WM and CSF times 255), ``las`` (locally
+        normalised image, WM 1), ``wmh`` (probability of a lesion),
+        ``denoised`` and ``corrected`` (denoised and bias-corrected).
+        On the grid of the templates: ``y`` ((X', Y', Z', 3), the voxel of the
+        image a voxel pulls from) and ``jac``, its Jacobian determinant.
+        ``lh``, ``rh``: the hemisphere maps as ``(array, affine)``; missing if
+        the brain does not have two.
+        ``grid``: the maps on the 0.5 mm grid in template space the image was
+        segmented on: ``label``, ``prob`` and ``iy`` (the voxel of the templates
+        a voxel maps to, NaN where there is none), ``affine`` (voxel to mm in
+        template space, through the affine registration alone) and ``from_image`` (voxel of the image to voxel of the
+        grid).
+        ``info``: the report of the tool.
+
+    Raises
+    ------
+    RuntimeError
+        A stage failed; the message says which.
+    Whatever ``run`` or ``step`` raises comes through.
+    """
+    cdef C.CAT_SegmentOpts opts
+    cdef C.CAT_SegmentPriors priors
+    cdef C.CAT_SegmentOutputs maps
+    cdef C.CAT_SegmentResult res
+    cdef C.CAT_Net net
+    cdef const C.CAT_SegmentHemi *hemi
+    cdef int dims[3]
+    cdef double mat[16]
+    cdef int k, rc
+
+    if (guard is not None or vessels is not None) and atlas is None:
+        raise ValueError("guard and vessels need atlas")
+    if lesions is not None and guard is None:
+        raise ValueError("lesions need atlas and guard")
+    memset(&priors, 0, sizeof(priors))
+    memset(&maps, 0, sizeof(maps))
+    img = _real_volume(volume, "volume")
+    world = _matrix44(affine, "affine")
+    for k in range(3):
+        dims[k] = img.shape[k]
+    for k in range(16):
+        mat[k] = world[k]
+    keep = []       # the templates priors points to
+    if len(templates) != 5:
+        raise ValueError("templates must hold the five shooting templates")
+    for k, template in enumerate(templates):
+        t = np.asfortranarray(template, dtype=np.float32)
+        if t.ndim != 4 or t.shape[3] != 6 or (keep and t.shape != keep[0].shape):
+            raise ValueError("the templates must be of one size, (X, Y, Z, 6)")
+        priors.templates[k] = <const float *>cnp.PyArray_DATA(t)
+        keep.append(t)
+    tshape = tuple(keep[0].shape[:3])
+    world = _matrix44(template_affine, "template_affine")
+    for k in range(3):
+        priors.tdims[k] = tshape[k]
+    for k in range(16):
+        priors.tmat[k] = world[k]
+    if atlas is not None:
+        atlas = _place("atlas", atlas, np.uint16, priors.adims, priors.a_world2vox)
+        priors.atlas = <const unsigned short *>cnp.PyArray_DATA(atlas)
+    if guard is not None:
+        guard = _place("guard", guard, np.uint16, priors.gdims, priors.g_world2vox)
+        priors.guard = <const unsigned short *>cnp.PyArray_DATA(guard)
+    if vessels is not None:
+        vessels = _place("vessels", vessels, np.float32, priors.vdims, priors.v_world2vox)
+        priors.vessels = <const float *>cnp.PyArray_DATA(vessels)
+    if lesions is not None:
+        lesions = _place("lesions", lesions, np.float32, priors.wdims, priors.w_world2vox)
+        priors.wmh = <const float *>cnp.PyArray_DATA(lesions)
+
+    C.CAT_SegmentOptionsInit(&opts)
+    opts.uniseg.skullstripped = skullstripped
+    opts.uniseg.n_threads = n_threads
+    if deform_regstr is not None:
+        opts.uniseg.deform_shoot.regstr = float(deform_regstr)
+    if deform_reg_scale is not None:
+        opts.uniseg.deform_shoot.reg_scale = float(deform_reg_scale)
+    opts.amap = amap
+    opts.vox = vox
+    opts.keep_grid = grid
+    opts.verbose = verbose
+    calls = _Callbacks(run, step) if run is not None or step is not None else None
+    if run is not None:
+        net.run = _run_network
+        net.ctx = <void *>calls
+        opts.net = &net
+    if step is not None:
+        opts.step = _on_step
+        opts.step_data = <void *>calls
+
+    shape = tuple(img.shape)
+    out = {name: np.empty(shape, dtype=np.float32, order="F")
+           for name, wanted in (("label", True), ("las", True), ("wmh", wmh),
+                                ("denoised", denoised), ("corrected", corrected)) if wanted}
+    out["prob"] = np.empty(shape + (3,), dtype=np.uint8, order="F")
+    out["y"] = np.empty(tshape + (3,), dtype=np.float32, order="F")
+    out["jac"] = np.empty(tshape, dtype=np.float32, order="F")
+    maps.label = <float *>cnp.PyArray_DATA(out["label"])
+    maps.las = <float *>cnp.PyArray_DATA(out["las"])
+    maps.prob = <unsigned char *>cnp.PyArray_DATA(out["prob"])
+    maps.y = <float *>cnp.PyArray_DATA(out["y"])
+    maps.jac = <float *>cnp.PyArray_DATA(out["jac"])
+    if wmh:
+        maps.wmh = <float *>cnp.PyArray_DATA(out["wmh"])
+    if denoised:
+        maps.denoised = <float *>cnp.PyArray_DATA(out["denoised"])
+    if corrected:
+        maps.corrected = <float *>cnp.PyArray_DATA(out["corrected"])
+
+    rc = C.CAT_Segment(<const float *>cnp.PyArray_DATA(img), dims, mat, NULL, &priors, NULL,
+                       &opts, &maps, &res)
+    if calls is not None and calls.error is not None:
+        raise calls.error
+    if rc:
+        error, why = _SEGMENT_ERRORS.get(rc, (RuntimeError, f"failed ({rc})"))
+        raise error(f"vol_segment: {why}")
+    try:
+        for name in ("lh", "rh"):
+            hemi = &res.lh if name == "lh" else &res.rh
+            if hemi.map == NULL:
+                continue
+            to_image = np.diag([hemi.step[0], hemi.step[1], hemi.step[2], 1.0])
+            to_image[:3, 3] = [hemi.start[k] for k in range(3)]
+            out[name] = (_copy_map(hemi.map, [hemi.dims[k] for k in range(3)], np.float32),
+                         _matrix(mat) @ to_image)
+        if grid:
+            gshape = [res.grid.dims[k] for k in range(3)]
+            out["grid"] = {
+                "label": _copy_map(res.grid.label, gshape, np.float32),
+                "prob": _copy_map(res.grid.prob, gshape + [3], np.uint8),
+                "iy": _copy_map(res.grid.iy, gshape + [3], np.float32),
+                "affine": _matrix(res.grid.mat),
+                "from_image": _matrix(res.grid.from_image),
+            }
+        with tempfile.TemporaryDirectory() as folder:
+            report = os.path.join(folder, "report.json")
+            if C.CAT_SegmentWriteJson(os.fsencode(report), &res, &opts, b""):
+                raise OSError(f"vol_segment: {report} could not be written")
+            with open(report, encoding="utf-8") as f:
+                out["info"] = json.load(f)
+    finally:
+        C.CAT_SegmentResultFree(&res)
+    return out

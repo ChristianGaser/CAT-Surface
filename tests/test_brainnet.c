@@ -5,6 +5,7 @@
 #include <stdio.h>
 
 #include "useg_phantom.h"
+#include "segment_call.h"
 
 /* T1Prep's own code on the same heads with the same stand-in networks:
    printed by tests/brainnet_reference/make_reference.py. */
@@ -750,6 +751,24 @@ check_hemisphere(const CAT_SegmentHemi *h, const double W[16], int right)
     MU_ASSERT("a hemisphere on the wrong side", tissue > 1000 && wrong < 0.01 * tissue);
 }
 
+/* The steps a run reports, one letter each, and the one to stop at. */
+typedef struct
+{
+    char seen[32];
+    char stop;
+} Steps;
+
+static int
+on_step(const char *name, void *data)
+{
+    Steps *s = (Steps *)data;
+    const size_t n = strlen(s->seen);
+
+    if (n + 1 < sizeof(s->seen))
+        s->seen[n] = name[0];
+    return name[0] == s->stop;
+}
+
 /* CAT_Segment() with the networks: a brain without its head, stored inferior,
    left, posterior.  The label map, the corrected image and the volumes come back
    on the grid of the image, the deformation leads from there to the templates and
@@ -760,22 +779,26 @@ test_chain(void)
 {
     enum { MX = 80, MY = 90, MZ = 76 };
     const int d[3] = {MX, MY, MZ}, td[3] = {113, 137, 113};
-    const int perm[3] = {1, 2, 0}, flip[3] = {1, 1, 1};
+    const int perm[3] = {1, 2, 0}, flip[3] = {1, 1, 1}, cut = 30;
     const size_t n = (size_t)MX * MY * MZ, nt = (size_t)113 * 137 * 113;
+    const size_t slice = (size_t)MZ * MX; /* of the image as it is stored */
     float *img = (float *)malloc(sizeof(float) * n), *stored = (float *)malloc(sizeof(float) * n);
     float *label = (float *)malloc(sizeof(float) * n), *corr = (float *)malloc(sizeof(float) * n);
     float *tpl = (float *)malloc(sizeof(float) * NCLS * nt), *ras = (float *)malloc(sizeof(float) * n);
     float *y = (float *)malloc(sizeof(float) * 3 * nt), *iy = (float *)malloc(sizeof(float) * 3 * n);
     float *jac = (float *)malloc(sizeof(float) * nt);
+    float *known = (float *)malloc(sizeof(float) * nt);
     unsigned char *mask = (unsigned char *)calloc(n, 1);
     unsigned short *atlas = (unsigned short *)calloc(nt, sizeof(unsigned short)), *guard;
     double moved[3] = {0.0, 0.0, 0.0}, centre[3] = {0.0, 0.0, 0.0};
     double M[16], M2[16], W[16], c[3], p[NCLS], ml[3] = {0.0, 0.0, 0.0};
-    double brain_ml = 0.0, label_error = 0.0, n_wm = 0.0;
+    double brain_ml = 0.0, label_error = 0.0, n_wm = 0.0, spot = 0.0;
     double mean[2] = {0.0, 0.0}, cv[2] = {0.0, 0.0}; /* of white matter: raw, corrected */
     CAT_SegmentPriors priors;
+    CAT_SegmentOutputs out;
     CAT_SegmentResult res;
     CAT_SegmentOpts opts;
+    Steps steps;
     stand_in_seg s;
     const CAT_Net net = {run_stand_in_seg, &s};
     int d2[3], r, k;
@@ -837,10 +860,10 @@ test_chain(void)
     opts.uniseg.deform_shoot.nits = 3;
     memset(&s, 0, sizeof(s));
     s.binary = 1;
-    MU_ASSERT("chain", CAT_Segment(stored, d2, M2, NULL, &priors, NULL, &opts, label, NULL, corr, NULL,
+    MU_ASSERT("chain", segment(stored, d2, M2, NULL, &priors, NULL, &opts, label, NULL, corr, NULL,
                                    y, iy, jac, &res) == 0);
     MU_ASSERT("the networks did not run", res.net_done && s.coarse == 2 && !s.wrong);
-    MU_ASSERT("no working grid", res.grid_dims[1] == CAT_BRAINNET_NY);
+    MU_ASSERT("no working grid", res.grid.dims[1] == CAT_BRAINNET_NY);
     MU_ASSERT("volume of the brain", fabs(res.net_brain_ml - brain_ml) < 1e-6 * brain_ml);
     CAT_SegmentGridReorder(label, d2, perm, flip, 0, sizeof(float), ras);
     for (v = 0; v < n; v++)
@@ -923,7 +946,7 @@ test_chain(void)
         memset(&s, 0, sizeof(s));
         s.binary = 1;
         MU_ASSERT("chain with a guard atlas",
-                  CAT_Segment(stored, d2, M2, NULL, &priors, NULL, &opts, NULL, NULL, NULL, NULL, NULL,
+                  segment(stored, d2, M2, NULL, &priors, NULL, &opts, NULL, NULL, NULL, NULL, NULL,
                               NULL, NULL, &res) == 0);
         MU_ASSERT("grey matter moves only if asked for", (res.noncortical_gm_ml > 0.0) == k);
         for (r = 0; r < 3; r++)
@@ -932,25 +955,109 @@ test_chain(void)
     }
     MU_ASSERT("by halves", moved[1] < 0.0 && fabs(moved[0] + 0.5 * moved[1]) < 1e-3 &&
                                fabs(moved[2] + 0.5 * moved[1]) < 1e-3);
+
+    /* A dark spot in the white matter of the right side, which the stand-ins
+       still call white matter.  To AMAP it is grey matter, but not if it is
+       found as a lesion. */
+    for (v = 0; v < n; v++)
+    {
+        phantom_at(M, d, v, c, p);
+        c[0] += centre[0] / n_wm;
+        c[1] -= centre[1] / n_wm;
+        c[2] -= centre[2] / n_wm;
+        mask[v] = c[0] * c[0] + c[1] * c[1] + c[2] * c[2] < 36.0;
+        if (mask[v])
+            img[v] *= 0.8f;
+        spot += mask[v];
+    }
+    CAT_SegmentGridReorder(img, d2, perm, flip, 1, sizeof(float), stored);
+    for (v = 0; v < nt; v++)
+        known[v] = 1.0f;
+    priors.wmh = known;
+    memcpy(priors.wdims, td, sizeof(td));
+    memcpy(priors.w_world2vox, priors.a_world2vox, sizeof(priors.a_world2vox));
+    opts.amap = 1;
+    opts.keep_grid = 1;
+    opts.step = on_step;
+    opts.step_data = &steps;
+    memset(&out, 0, sizeof(out));
+    out.label = label;
+    out.wmh = corr;
+    memset(&s, 0, sizeof(s));
+    memset(&steps, 0, sizeof(steps));
+    s.binary = 1;
+    MU_ASSERT("chain with AMAP and lesions",
+              CAT_Segment(stored, d2, M2, NULL, &priors, NULL, &opts, &out, &res) == 0);
+    MU_ASSERT("lesions", res.lesions_done && res.lesions_ml > 0.0);
+    /* affine, skull-stripping, segmentation, deformation, local normalisation,
+       lesions, AMAP, hemispheres */
+    MU_ASSERT("steps", strcmp(steps.seen, "assdllAh") == 0);
+    MU_ASSERT("maps of the grid", res.grid.label && res.grid.prob && res.grid.iy);
+    for (v = 0, ml[0] = 0.0; v < (size_t)CAT_BRAINNET_NX * CAT_BRAINNET_NY * CAT_BRAINNET_NZ; v++)
+        ml[0] += res.grid.prob[v] / 255.0;
+    ml[0] *= 2.2 * 2.2 * 2.2 / 1000.0 / fabs(CAT_AffineDet(res.grid.from_image));
+    MU_ASSERT("... hold the grey matter of the result",
+              fabs(ml[0] - res.volume[1]) < 0.005 * res.volume[1]);
+    CAT_SegmentResultFree(&res);
+    MU_ASSERT("... until the result is freed", !res.grid.label && !res.grid.prob && !res.grid.iy);
+    CAT_SegmentGridReorder(corr, d2, perm, flip, 0, sizeof(float), ras);
+    /* also at the edge of the white matter, where the label of the stand-ins has
+       no partial volume and the image has */
+    for (v = 0, moved[0] = 0.0; v < n; v++)
+        moved[0] += (mask[v] && ras[v] > 0.0f) / spot;
+    MU_ASSERT("the spot is a lesion", moved[0] > 0.8);
+    CAT_SegmentGridReorder(label, d2, perm, flip, 0, sizeof(float), ras);
+    for (v = 0, mean[0] = 0.0; v < n; v++)
+        mean[0] += mask[v] ? ras[v] / spot : 0.0;
+    MU_ASSERT("more than white matter in the label map, not grey matter", mean[0] > 3.1);
+    opts.lesions = 0;
+    MU_ASSERT("a map of lesions nobody looks for",
+              CAT_Segment(stored, d2, M2, NULL, &priors, NULL, &opts, &out, &res) == 1);
+    opts.lesions = 1;
+    steps.stop = 's';
+    MU_ASSERT("a step stops the chain",
+              CAT_Segment(stored, d2, M2, NULL, &priors, NULL, &opts, &out, &res) == 9);
+
+    /* a brain the image cuts off keeps all of its voxels */
+    for (v = cut * slice, spot = 0.0, brain_ml = 0.0; v < n; v++)
+        if (stored[v] > 0.0f)
+        {
+            brain_ml += 2.2 * 2.2 * 2.2 / 1000.0;
+            spot += v < (cut + 1) * slice;
+        }
+    d2[2] -= cut;
+    for (r = 0; r < 3; r++)
+        M2[4 * r + 3] += cut * M2[4 * r + 2];
+    memset(&s, 0, sizeof(s));
+    s.binary = 1;
+    steps.stop = 'd';
+    MU_ASSERT("a cropped brain",
+              spot > 100 && CAT_Segment(stored + cut * slice, d2, M2, NULL, &priors, NULL, &opts,
+                                        &out, &res) == 9);
+    MU_ASSERT("... loses nothing at the border", fabs(res.net_brain_ml - brain_ml) < 1e-6 * brain_ml);
+    opts.step = NULL;
+    opts.amap = 0;
     priors.guard = NULL;
+    priors.wmh = NULL;
 
     /* a network that fails, and what the networks cannot do */
     memset(&s, 0, sizeof(s));
     opts.uniseg.skullstripped = -1; /* the skull-strip, which the stand-in does not know */
-    MU_ASSERT("failing network", CAT_Segment(stored, d2, M2, NULL, &priors, NULL, &opts, label, NULL,
+    MU_ASSERT("failing network", segment(stored, d2, M2, NULL, &priors, NULL, &opts, label, NULL,
                                              NULL, NULL, NULL, NULL, NULL, &res) == 7);
-    MU_ASSERT("mask", CAT_Segment(stored, d2, M2, NULL, &priors, mask, &opts, label, NULL, NULL, NULL,
+    MU_ASSERT("mask", segment(stored, d2, M2, NULL, &priors, mask, &opts, label, NULL, NULL, NULL,
                                   NULL, NULL, NULL, &res) == 1);
     opts.grid = 0.75;
-    MU_ASSERT("grid", CAT_Segment(stored, d2, M2, NULL, &priors, NULL, &opts, label, NULL, NULL, NULL,
+    MU_ASSERT("grid", segment(stored, d2, M2, NULL, &priors, NULL, &opts, label, NULL, NULL, NULL,
                                   NULL, NULL, NULL, &res) == 1);
     opts.grid = 0.0;
-    MU_ASSERT("no grid", CAT_Segment(stored, d2, M2, NULL, &priors, NULL, &opts, label, NULL, NULL,
+    MU_ASSERT("no grid", segment(stored, d2, M2, NULL, &priors, NULL, &opts, label, NULL, NULL,
                                      NULL, NULL, NULL, NULL, &res) == 1);
     free(img);
     free(stored);
     free(label);
     free(corr);
+    free(known);
     free(tpl);
     free(ras);
     free(mask);

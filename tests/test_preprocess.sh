@@ -68,6 +68,9 @@ for set in "$@"; do
             t=$dir/templates_MNI152NLin2009cAsym
             mkdir -p "$t" && : > "$t/Template_0_GS.nii.gz" && : > "$t/IBSR.nii.gz" &&
                 : > "$t/Neuromorphometrics.nii.gz" ;;
+        templates_volumes)
+            t=$dir/templates_MNI152NLin2009cAsym
+            mkdir -p "$t" && : > "$t/cat_wmh.nii.gz" ;;
         networks_onnx)
             mkdir -p "$dir/$set" || exit 1
             for n in brain_extraction_bbox brain_extraction segmentation; do
@@ -128,6 +131,13 @@ grep -q "no cat_angiogram.nii.gz" "$tmp/log" || fail "no word on the missing ves
 run && has "-vessels $tmp/data/.*cat_angiogram.nii.gz" || fail "the vessel atlas is not given"
 run --no-vessel && ! has "-vessels" && has "surface .*-no-vessel" || fail "--no-vessel"
 grep -q "cat_angiogram" "$tmp/log" && fail "the vessel atlas is missed without need"
+
+has "-wmh" && fail "lesions are looked for without --lesions"
+run --lesions || fail "--lesions: exit status $?"
+[ "$(cat "$SETS")" = "$templates templates_volumes" ] || fail "--lesions: other sets downloaded"
+has "-lesions $tmp/data/.*cat_wmh.nii.gz -wmh $tmp/out/mri/p4sub.nii" || fail "--lesions"
+run --no-surf && has "-atlas" && has "-vessels" && ! has " -lh" ||
+    fail "the label map depends on whether surfaces follow"
 
 run --networks || fail "--networks: exit status $?"
 [ "$(cat "$SETS")" = "networks_onnx onnxruntime" ] || fail "--networks: other sets downloaded"

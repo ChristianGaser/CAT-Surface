@@ -3432,6 +3432,47 @@ def test_segment_stages():
           _raises(lambda: cat_surf.vol_dura_rim(head, label[1:], vx), ValueError) and
           _raises(lambda: cat_surf.vol_noncortical_gm(label, nmm[1:], vx), ValueError) and
           _raises(lambda: cat_surf.vol_vessels(las, label, tube[1:], vx), ValueError))
+    spot = np.linalg.norm(grid - np.array([6.5, 0, 0])[:, None, None, None], axis=0) < 4
+    called_wm = np.where(r < 18, 3, label)
+    dark = np.where(spot, 0.7, called_wm / 3)
+    prob, signal, ml = cat_surf.vol_lesions(dark, called_wm, np.ones_like(label), vx)
+    check("vol_lesions finds a dark spot in white matter and nothing else",
+          prob[spot].mean() > 0.6 and not prob[~spot].any() and
+          np.isclose(ml, (prob > 0).sum() / 1000) and np.isnan(signal[r > 18]).all(), f"{ml} ml")
+    check("... but not where there are none",
+          not cat_surf.vol_lesions(dark, called_wm, np.ones_like(label), vx, exclude=spot)[0].any())
+
+
+def test_segment_chain():
+    section("vol_segment: arguments and callbacks (a whole run takes minutes)")
+    image = np.ones((20, 22, 18), np.float32)
+    templates = [np.full((9, 10, 9, 6), 1 / 6, np.float32)] * 5
+    affine = np.eye(4)
+    labels = np.zeros((9, 10, 9), np.uint8)
+    labels[:4], labels[4:] = 2, 41
+
+    steps = []
+
+    def stop(name):
+        steps.append(name)
+        raise KeyError(name)
+
+    def call(**options):
+        return cat_surf.vol_segment(image, affine, templates, affine, **options)
+
+    check("what the function called at every step raises ends the run and comes through",
+          _raises(lambda: call(atlas=(labels, affine), guard=(labels, affine),
+                               vessels=(labels, affine), lesions=(labels, affine), step=stop),
+                  KeyError) and steps == ["affine registration"], str(steps))
+    check("an atlas without its affine is refused",
+          _raises(lambda: call(atlas=labels), ValueError))
+    check("an atlas with one side only is refused",
+          _raises(lambda: call(atlas=(np.minimum(labels, 2), affine)), RuntimeError))
+    check("lesions without their atlas are refused", _raises(lambda: call(wmh=True), ValueError))
+    check("four templates are refused",
+          _raises(lambda: cat_surf.vol_segment(image, affine, templates[:4], affine), ValueError))
+    check("lesions without the guard atlas are refused",
+          _raises(lambda: call(atlas=(labels, affine), lesions=(labels, affine)), ValueError))
 
 
 def main():
@@ -3455,7 +3496,7 @@ def main():
                  test_las_partition_defaults, test_vol_las, test_vol_las_simple,
                  test_atlas_to_image, test_vol_partition,
                  test_vol_partition_resample, test_cli_vol_las,
-                 test_cli_vol_partition, test_segment_stages, test_surface_qa,
+                 test_cli_vol_partition, test_segment_stages, test_segment_chain, test_surface_qa,
                  test_surf_estimate_defaults, test_surf_estimate,
                  test_surf_estimate_options, test_cli_surf_estimate):
         try:

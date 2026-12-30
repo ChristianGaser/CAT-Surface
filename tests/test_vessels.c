@@ -187,32 +187,12 @@ test_input(void)
     brain_free(&b);
 }
 
-/** \brief The atlas is sampled where the deformation points to. */
-static void
-test_atlas_to_image(void)
-{
-    const int ad[3] = {3, 4, 5};
-    const double w2v[16] = {0.5, 0, 0, 1, 0, 0.5, 0, 1, 0, 0, -0.5, 2, 0, 0, 0, 1};
-    const float mm[3 * 4] = {0.0f, 1.0f, 2.0f, NAN, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 40.0f, 0.0f};
-    float atlas[60], out[4];
-    int i;
-
-    for (i = 0; i < 60; i++) /* linear, so that the interpolation is exact */
-        atlas[i] = (float)(i % 3 + 10 * (i / 3 % 4) + 100 * (i / 12));
-    CAT_VesselAtlasToImage(atlas, ad, w2v, mm, 4, out);
-    MU_ASSERT("at a voxel", fabs(out[0] - 211.0) < 1e-4);
-    MU_ASSERT("between voxels", fabs(out[1] - 166.5) < 1e-4);
-    MU_ASSERT("0 outside", out[2] == 0.0f);
-    MU_ASSERT("0 without a position", out[3] == 0.0f);
-}
-
 int main(void)
 {
     MU_RUN_TEST(test_artery_and_sinus);
     MU_RUN_TEST(test_unknown_to_the_atlas);
     MU_RUN_TEST(test_cortex_with_some_vessels);
     MU_RUN_TEST(test_input);
-    MU_RUN_TEST(test_atlas_to_image);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
 }

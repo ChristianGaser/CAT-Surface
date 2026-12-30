@@ -135,9 +135,10 @@ smoothed = cat_surf.smooth_heatkernel(vertices, faces, area, fwhm=20.0)
 | `vol_las` | Local adaptive segmentation: a bias-corrected T1 image mapped onto the label scale (CSF 1/3, GM 2/3, WM 1) through tissue levels that vary over the image, estimated from a label map; optionally the global mapping, the three level maps and the samples (`vol_las_defaults()` reports the C defaults) | `CAT_VolLas` |
 | `vol_las_simple` | The simplified LAS of CAT12 (`cat_main_LASsimple.m`) from three class maps, kept for comparison with CAT12 | `CAT_VolLas -simple` |
 | `vol_las_atlas_to_image` | CAT's atlas of major structures on the grid of an image, through an inverse deformation (for `vol_las(subcortical=1)`) | `CAT_VolLas -atlas -iy` |
-| `vol_partition` | Hemisphere partition of a label map for surface extraction, as T1Prep's `get_partition`: the other hemisphere, cerebellum and brainstem become CSF, deep nuclei and lateral ventricles white matter; optionally a map of what was done where (`vol_partition_defaults()` reports the C defaults) | `CAT_VolPartition` |
+| `vol_partition` | Hemisphere partition of a label map for surface extraction: the other hemisphere, cerebellum and brainstem become CSF, deep nuclei and lateral ventricles white matter; optionally a map of what was done where (`vol_partition_defaults()` reports the C defaults) | `CAT_VolPartition` |
 | `vol_partition_roles_aseg`, `vol_partition_roles_nmm` | The role of every voxel (`PARTITION_ROLES`) from an atlas in aseg numbering (IBSR) and, added to it, from the Neuromorphometrics atlas that guards cortex against the fill | `CAT_VolPartition <atlas>`, `-guard` |
 | `vol_partition_atlas_to_image` | An atlas in template space on the grid of the label map, through an inverse deformation | `CAT_VolPartition -iy` |
+| `vol_segment` | The whole segmentation in one call, as T1Prep runs it: from the image as it came to label map, fractions, normalised image, lesions, deformation and the maps of the hemispheres, with the unified segmentation or with networks that a function of yours evaluates; optionally the maps on its 0.5 mm grid | `CAT_VolSegment` |
 | `vol_segment_amap` | AMAP started from a label map with partial volumes and limited to its tissue | `CAT_VolSegment -amap` |
 | `vol_bias_from_label` | Bias field from the white matter of a label map | `CAT_VolSegment -models` |
 | `vol_brainnet_strip` | Skull-strip with deepbet's networks, which a function of yours evaluates | `CAT_VolSkullstrip` |
@@ -146,6 +147,7 @@ smoothed = cat_surf.smooth_heatkernel(vertices, faces, area, fwhm=20.0)
 | `vol_dura_rim` | The rim of dura a skull-strip leaves outside the CSF | `CAT_VolSegment -models` |
 | `vol_noncortical_gm` | Grey matter around the ventricles and in the brainstem that is a partial volume of white matter and CSF | `CAT_VolSegment -models` |
 | `vol_vessels` | Blood vessels labelled grey or white matter, with the vessel atlas of CAT-Templates | `CAT_VolSegment -vessels` |
+| `vol_lesions` | White matter hyperintensities: their probability, and the signal it is made of | `CAT_VolSegment -lesions` |
 | `vol_partition_resample` | A hemisphere map on isotropic voxels (0.5 mm for the surface tools), cropped to the hemisphere; returns the map and the lattice that gives its affine | `CAT_VolPartition -vox` |
 | `vol_blood_vessel_correction` | Blood vessel intensity correction | *(no CLI; the correction `CAT_VolThicknessPbt` applies unless `-no-bvc`)* |
 | `vol_thickness_pbt` | Cortical thickness via projection-based method; unlike the binary it does not apply the blood-vessel correction first (see `vol_blood_vessel_correction`) | `CAT_VolThicknessPbt` |
