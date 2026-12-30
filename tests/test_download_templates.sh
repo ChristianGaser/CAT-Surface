@@ -91,6 +91,18 @@ lib=$(find "$data/$rt" -name "*onnxruntime.*")
 grep -q "$lib\$" "$tmp/log" || fail "no word on where ONNX Runtime is"
 [ "$(find "$data/$rt" -type f | wc -l)" -eq 3 ] || fail "ONNX Runtime without its license or with more"
 
+# the sha256sum of macOS computes sums, but does not check a list from a pipe
+mkdir "$tmp/macos"
+cat > "$tmp/macos/sha256sum" <<END
+#!/bin/sh
+case " \$* " in *" -c "*) exit 1 ;; esac
+PATH=$PATH
+$(command -v sha256sum || echo "shasum -a 256") "\$@"
+END
+chmod +x "$tmp/macos/sha256sum"
+(PATH=$tmp/macos:$PATH; run --data-dir "$tmp/m") && cmp -s "$tmp/src/one/a b.txt" "$tmp/m/one/a b.txt" ||
+    fail "needs a sha256sum that checks a list from a pipe"
+
 run --list || fail "--list: exit status $?"
 for set in one two $net $rt; do
     grep -q " $set " "$tmp/log" || fail "--list without $set"

@@ -222,14 +222,18 @@ archive_field() # set, column
         '$1 == "archive" && $4 == name { print $col }' "$manifest"
 }
 
-# whether every file of the set is in the folder with its checksum
+# whether every file of the set is in the folder with its checksum.  Not with
+# "sha256sum -c": that of macOS does not check a list from a pipe
 is_complete() # set, folder
 {
-    local sums
-    sums=$(awk -F '\t' -v name="$1.tar.gz" \
-        '$1 == "file" && $4 == name { print $2 " *" $5 }' "$manifest")
-    [ -n "$sums" ] && [ -d "$2" ] &&
-        (cd "$2" && printf '%s\n' "$sums" | sha256 -c) >/dev/null 2>&1
+    local sum path
+    [ -d "$2" ] || return 1
+    while read -r sum path; do
+        [ -f "$2/$path" ] && [ "$(sha256_of "$2/$path")" = "$sum" ] || return 1
+    done <<END
+$(awk -F '\t' -v name="$1.tar.gz" \
+    '$1 == "file" && $4 == name { print $2 " " $5 }' "$manifest")
+END
 }
 
 get_set() # set

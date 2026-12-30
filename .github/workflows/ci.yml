@@ -52,6 +52,19 @@ jobs:
       - name: Smoke-test Python bindings
         run: python cat_surface_cython/tests/smoke_test.py
 
+  # The scripts with the tools of macOS, which are not those of Linux: bash 3.2,
+  # and commands of the same name that take other options.
+  scripts-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v3
+      - name: Tools
+        run: sw_vers && /bin/bash --version | head -1 && { command -v sha256sum shasum || true; }
+      - name: Test
+        run: cd tests && SCRIPTS_DIR=../scripts sh test_download_templates.sh
+      - name: Download the templates
+        run: scripts/CAT_DownloadTemplates --data-dir data atlases_volumes atlases_surfaces_32k
+
   # The unit tests again under AddressSanitizer and UndefinedBehaviorSanitizer,
   # with LeakSanitizer, which ASan enables on Linux: a leak in a tested path
   # fails the test, which matters because T1Prep runs libCAT in its own
