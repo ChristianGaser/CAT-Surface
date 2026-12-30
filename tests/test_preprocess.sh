@@ -141,6 +141,10 @@ run && has "-vessels $tmp/data/.*cat_angiogram.nii.gz" || fail "the vessel atlas
 [ "$(cat "$tmp/data/$mni/Template_0_GS.nii.gz")" = mine ] || fail "a template was replaced"
 [ "$(find "$tmp/data/$mni" -name "cat_angiogram*" | wc -l)" -eq 1 ] || fail "a copy of the vessel atlas is left"
 run && [ ! -e "$SETS" ] || fail "the vessel atlas is fetched again"
+# also if the default folder is given by its name
+rm "$tmp/data/$mni/cat_angiogram.nii.gz"
+(cd "$tmp" && run --data-dir ./data/) && has "-vessels $tmp/data/.*cat_angiogram.nii.gz" ||
+    fail "--data-dir with the default folder: the vessel atlas is not fetched"
 
 has "-wmh" && fail "lesions are looked for without --lesions"
 run --lesions || fail "--lesions: exit status $?"

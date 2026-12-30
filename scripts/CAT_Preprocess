@@ -261,6 +261,7 @@ Options:
                         [default: data/ beside this script's folder, filled by
                         CAT_DownloadTemplates when files are missing]. With
                         --networks also networks_onnx/ and onnxruntime/.
+                        Nothing is downloaded into another folder.
   -h, --help            Print this help and exit.
   --version             Print the version and exit.
 
@@ -621,6 +622,8 @@ find_data()
 
     [ $save_lesions -eq 0 ] || data_sets+=(templates_volumes)
 
+    # the default folder is filled and kept up to date, also if it was named
+    [ ! "$data_dir" -ef "${root_dir}/data" ] || data_dir=""
     if [ -z "$data_dir" ]; then
         default=1
         data_dir="${root_dir}/data"
