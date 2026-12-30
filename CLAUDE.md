@@ -3851,9 +3851,12 @@ rebuilt.
 The templates and atlases come from [CAT-Templates](https://github.com/ChristianGaser/CAT-Templates), which
 T1Prep uses too. `scripts/CAT_DownloadTemplates` pins a release of it (`templates_release`,
 `templates_sha256`) and fills `data/`; `find_data` calls it when the default folder lacks a file, or was filled by it
-(`data/templates.tsv` is there) and so has to match the pinned release. A folder given with
-`--data-dir` or filled by hand is never written to. To move to another release, publish it first,
-then change both pins; `tests/test_download_templates.sh` tests the script without the network.
+(`data/templates.tsv` is there) and so has to match the pinned release. A default folder filled by
+hand gets the vessel atlas if only that is missing (`get_vessel_atlas`), and no other file of it is
+replaced. `--data-dir` may name the default folder; any other folder given with it is never written
+to. To move to another release, publish it first, then change both pins;
+`tests/test_download_templates.sh` tests the script without the network, on macOS as well: do not
+check a list with `sha256sum -c` from a pipe, which did not work on a Mac with Apple's own.
 
 The same script gets the networks (`data/networks_onnx`) from a release of T1Prep, pinned the same way
 (`networks_release`, `networks_sha256`); T1Prep's `scripts/make_onnx_release.py` builds it and prints
