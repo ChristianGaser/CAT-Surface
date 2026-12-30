@@ -125,9 +125,10 @@ order of reading, checking and writing. Two known differences: an input name mus
 file itself (the binaries also find `t1.nii` for `t1`), and what the library prints with
 `verbose` goes to the C `stdout`, which `contextlib.redirect_stdout` does not capture. The
 smoke test reads the option tables of `Progs/CAT_VolLas.c` and `Progs/CAT_VolPartition.c`,
-so a new option of either tool fails it until the mirror has it. `CAT_VolSegment`,
-`CAT_SegmentAmap()`, `CAT_VolSkullstrip` and the `-las` options of `CAT_VolUnifiedSeg` have no
-binding yet.
+so a new option of either tool fails it until the mirror has it. `CAT_VolSegment` has the array
+function alone, `cat_surf.vol_segment`, which returns the report of the tool as `info`;
+`CAT_SegmentAmap()` is `vol_segment_amap` and `CAT_VolSkullstrip` is `vol_brainnet_strip`. The
+`-las` options of `CAT_VolUnifiedSeg` have no binding.
 
 The surface chain has both layers too (`cat_surf/_chain.pyx`): `cat_surf.surf_estimate`,
 `surf_estimate_defaults` (`amap=True`: the thickness correction of `-amap`),
@@ -3679,8 +3680,7 @@ hi` against the middle value): it held on macOS and on Linux aarch64 and failed 
 
 Not done: CAT12's cleanup after AMAP (`cat_main_clean_gwc1639`, `cat_main_cleanup`; the
 unified segmentation's cleanup acts before it here, and the limit keeps AMAP from adding
-tissue where that removed it), a Python binding of `CAT_Segment()` / `CAT_SegmentAmap()`,
-and any test on children or lesioned brains.
+tissue where that removed it), and any test on children or lesioned brains.
 
 ### Audit of the chain (December 2026)
 
@@ -4110,8 +4110,8 @@ order, `CAT_BrainNetStrip()`, the registration of the unfiltered head with
   voxels differ by more than 0.1, Dice 0.998 / 0.999.
 - `test_brainnet.c` (`test_chain`) runs the chain on a phantom with stand-in networks.
 
-**Two rules of T1Prep follow the networks** and not the unified segmentation, whose priors keep
-dura and ventricle walls out:
+**Two rules of T1Prep follow the segmentation**, the second only after the networks: the unified
+segmentation tells the walls of the ventricles from grey matter by its partial volume model.
 
 - `CAT_DuraRim()` (`dura`, `-no-dura`; also after the unified segmentation, whose label map is cut to
   the largest connected brain first): the skull-strip leaves one or two voxels of dura outside the
