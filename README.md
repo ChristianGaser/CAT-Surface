@@ -362,10 +362,10 @@ atlases that `CAT_Preprocess` reads (58 MB), the networks (109 MB) and Microsoft
 [ONNX Runtime](https://github.com/microsoft/onnxruntime) for the system (Linux 7 to
 8 MB, macOS 43 MB, Windows 78 MB), from the releases this version uses and checked
 against their SHA-256. `CAT_Preprocess` calls it by itself for its four sets, and with
-`--networks` for the other two. Call the script directly to use the networks with
+`--networks` for the other two; a `data/` folder of your own that only lacks the
+vessel atlas gets that file alone. Call the script directly to use the networks with
 the tools themselves, to prepare a machine without internet, to fill another folder,
-or to get further sets: A `data/` folder
-from before the vessel atlas (CAT-Templates 2027.01) gets that file alone.
+or to get further sets:
 
 ```bash
 scripts/CAT_DownloadTemplates                          # all of these

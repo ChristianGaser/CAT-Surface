@@ -12,7 +12,7 @@ SCRIPTS_DIR=${SCRIPTS_DIR:-../scripts}
 PROGS_DIR=${PROGS_DIR:-../Progs}
 command -v bash >/dev/null 2>&1 || exit 77
 
-tmp=$(mktemp -d) || exit 99
+tmp=$(mktemp -d) && tmp=$(cd "$tmp" && pwd -P) || exit 99 # macOS: /var is a link
 trap 'rm -rf "$tmp"' EXIT
 n_fail=0
 unset CAT_ONNXRUNTIME
