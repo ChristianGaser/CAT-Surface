@@ -148,6 +148,8 @@ smoothed = cat_surf.smooth_heatkernel(vertices, faces, area, fwhm=20.0)
 | `vol_noncortical_gm` | Grey matter around the ventricles and in the brainstem that is a partial volume of white matter and CSF | `CAT_VolSegment -models` |
 | `vol_vessels` | Blood vessels labelled grey or white matter, with the vessel atlas of CAT-Templates | `CAT_VolSegment -vessels` |
 | `vol_lesions` | White matter hyperintensities: their probability, and the signal it is made of | `CAT_VolSegment -lesions` |
+| `vol_image_qa` | Quality of an image, measured with its segmentation as CAT12 does: noise, bias field, contrast, resolution and Euler characteristic, each with a mark, and the ratings IQR and SIQR; `vol_segment` has it in `info["quality"]` | `CAT_VolSegment -report` |
+| `vol_region_volumes` | Volumes of grey matter, white matter and CSF in the regions of an atlas, with the names of its table | `CAT_VolSegment -regions` |
 | `vol_partition_resample` | A hemisphere map on isotropic voxels (0.5 mm for the surface tools), cropped to the hemisphere; returns the map and the lattice that gives its affine | `CAT_VolPartition -vox` |
 | `vol_blood_vessel_correction` | Blood vessel intensity correction | *(no CLI; the correction `CAT_VolThicknessPbt` applies unless `-no-bvc`)* |
 | `vol_thickness_pbt` | Cortical thickness via projection-based method; unlike the binary it does not apply the blood-vessel correction first (see `vol_blood_vessel_correction`) | `CAT_VolThicknessPbt` |

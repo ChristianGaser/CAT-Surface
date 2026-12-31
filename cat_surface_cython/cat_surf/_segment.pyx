@@ -15,10 +15,12 @@ import tempfile
 import numpy as np
 cimport numpy as cnp
 
+from libc.stdio cimport FILE, fclose, fopen
+from libc.stdlib cimport free
 from libc.string cimport memset
 
 cimport cat_surf._cat_funcs as C
-from cat_surf._vol import _label_volume, _matrix44, _real_volume, _voxel_size
+from cat_surf._vol import _label_volume, _matrix44, _positions, _real_volume, _voxel_size
 
 cnp.import_array()
 
@@ -587,6 +589,125 @@ class _Callbacks(_Networks):
         if step is not None and not callable(step):
             raise TypeError("step must be a function step(name)")
         self.step = step
+
+
+def vol_image_qa(volume, label, affine):
+    """
+    Measure the quality of an image with its segmentation (``CAT_ImageQA``), as
+    CAT12 does.  :func:`vol_segment` has the same in its ``info["quality"]``.
+
+    Parameters
+    ----------
+    volume : array_like, (X, Y, Z)
+        The image as it came, neither denoised nor bias-corrected.
+    label : array_like, (X, Y, Z)
+        Its label map: 0 background, 1 CSF, 2 GM, 3 WM.
+    affine : array_like, (4, 4)
+        Voxel-to-world matrix, as nibabel has it.
+
+    Returns
+    -------
+    dict
+        ``{"value": ..., "mark": ...}`` of the noise (``NCR``), the bias field
+        (``ICR``), the contrast (``contrastr``), the voxel size (``res_RMS``), the
+        effective resolution (``res_ECR``) and the Euler characteristic of white
+        matter (``FEC``), with marks from 1 (excellent) to 6 (very poor), and
+        ``{"value": ..., "grade": ...}`` of the ratings ``IQR`` and ``SIQR`` made of
+        them.  None: it could not be measured.
+    """
+    cdef int dims[3]
+    cdef double vx[3]
+    cdef double mat[16]
+    cdef int k, rc
+    cdef C.CAT_ImageQAResult res
+    cdef FILE *fp
+
+    vol, lab = _real_volume(volume, "volume"), _real_volume(label, "label")
+    if vol.shape != lab.shape:
+        raise ValueError(f"volume and label must be on one grid: {vol.shape} and {lab.shape}")
+    world = _matrix44(affine, "affine")
+    for k in range(16):
+        mat[k] = world[k]
+    for k in range(3):
+        dims[k] = vol.shape[k]
+        vx[k] = np.linalg.norm([mat[k], mat[4 + k], mat[8 + k]])
+    rc = C.CAT_ImageQA(<const float *>cnp.PyArray_DATA(vol),
+                       <const float *>cnp.PyArray_DATA(lab), dims, mat, vx, &res)
+    if rc:
+        raise ValueError("vol_image_qa: libCAT refused its arguments")
+    with tempfile.TemporaryDirectory() as folder:
+        report = os.path.join(folder, "quality.json")
+        fp = fopen(os.fsencode(report), "w")
+        if fp == NULL:
+            raise OSError(f"vol_image_qa: {report} could not be written")
+        C.CAT_ImageQAWriteJson(fp, &res)
+        fclose(fp)
+        with open(report, encoding="utf-8") as f:
+            return json.load(f)
+
+
+def vol_region_volumes(atlas, prob, iy, template_affine, double voxel_ml):
+    """
+    Volumes of grey matter, white matter and CSF in the regions of an atlas
+    (``CAT_RegionVolumes``).
+
+    Parameters
+    ----------
+    atlas : path
+        NIfTI file of the atlas in template space, labels 1 to 65535.  The names of
+        its regions come from the ``.csv`` file beside it, with columns ``ROIid``
+        and ``ROIname`` separated by ``;``.
+    prob : array_like, (X, Y, Z, 3), uint8
+        Fractions of GM, WM and CSF times 255: ``["grid"]["prob"]`` of
+        :func:`vol_segment`.
+    iy : array_like, (X, Y, Z, 3)
+        For every voxel the voxel of the templates it maps to: ``["grid"]["iy"]``.
+    template_affine : array_like, (4, 4)
+        Voxel-to-world matrix of the templates.
+    voxel_ml : float
+        Volume of a voxel of ``prob`` in ml of the image.
+
+    Returns
+    -------
+    list of dict
+        For every label of the atlas ``ROIid``, ``ROIname`` and the volumes in ml
+        ``gmv_cm3``, ``wmv_cm3``, ``csfv_cm3`` and ``region_cm3``, the region as a
+        whole.  Regions the table does not name are called ``Region_<id>``.
+
+    Raises
+    ------
+    OSError
+        The atlas cannot be read.
+    """
+    cdef double tmat[16]
+    cdef int k, found
+    cdef size_t n
+    cdef C.CAT_Region *region = NULL
+    cdef const unsigned char *p
+    cdef const float *y
+    cdef const char *name
+
+    fractions = np.asfortranarray(prob, dtype=np.uint8)
+    at = _positions(iy)
+    if fractions.shape != at.shape:
+        raise ValueError(f"prob and iy must be on one grid: {fractions.shape} and {at.shape}")
+    world = _matrix44(template_affine, "template_affine")
+    for k in range(16):
+        tmat[k] = world[k]
+    n = <size_t>at.shape[0] * <size_t>at.shape[1] * <size_t>at.shape[2]
+    path = os.fsencode(atlas)
+    name, p, y = path, <const unsigned char *>cnp.PyArray_DATA(fractions), <const float *>cnp.PyArray_DATA(at)
+    with nogil:
+        found = C.CAT_RegionVolumes(name, p, y, n, tmat, voxel_ml, &region)
+    if found < 0:
+        raise OSError(f"vol_region_volumes: {os.fsdecode(path)} could not be read")
+    try:
+        return [{"ROIid": region[k].id, "ROIname": region[k].name.decode("utf-8", "replace"),
+                 "gmv_cm3": region[k].gm, "wmv_cm3": region[k].wm,
+                 "csfv_cm3": region[k].csf, "region_cm3": region[k].all}
+                for k in range(found)]
+    finally:
+        free(region)
 
 
 cdef int _on_step(const char *name, void *ctx) noexcept with gil:

@@ -52,7 +52,7 @@ done
 echo "$args" >> "$CALLS"
 echo "{\"amap\": {\"done\": $amap}}" > "$report"
 END
-printf -- '-grid\n-models\n' > "$tmp/bin/CAT_VolSegment.help"
+printf -- '-regions\n-models\n' > "$tmp/bin/CAT_VolSegment.help"
 cat > "$tmp/bin/CAT_SurfEstimate" <<'END'
 #!/bin/sh
 [ "$1" = -help ] && { echo "-report"; exit 0; }
@@ -67,7 +67,8 @@ for set in "$@"; do
         shooting_templates)
             t=$dir/templates_MNI152NLin2009cAsym
             mkdir -p "$t" && : > "$t/Template_0_GS.nii.gz" && : > "$t/IBSR.nii.gz" &&
-                : > "$t/Neuromorphometrics.nii.gz" && : > "$t/cat_angiogram.nii.gz" ;;
+                : > "$t/Neuromorphometrics.nii.gz" && : > "$t/cat_angiogram.nii.gz" &&
+                : > "$t/CoBra.nii.gz" ;;
         templates_volumes)
             t=$dir/templates_MNI152NLin2009cAsym
             mkdir -p "$t" && : > "$t/cat_wmh.nii.gz" ;;
@@ -146,6 +147,14 @@ rm "$tmp/data/$mni/cat_angiogram.nii.gz"
 (cd "$tmp" && run --data-dir ./data/) && has "-vessels $tmp/data/.*cat_angiogram.nii.gz" ||
     fail "--data-dir with the default folder: the vessel atlas is not fetched"
 
+run && has "-region-atlases $tmp/data/$mni/Neuromorphometrics.nii.gz,$tmp/data/$mni/CoBra.nii.gz -regions $tmp/out/label/ROI_sub.json" ||
+    fail "regions of the default atlases"
+run --atlas "'cobra'" && has "-region-atlases $tmp/data/$mni/[Cc]o[Bb]ra.nii.gz -regions" ||
+    fail "an atlas as T1Prep writes it"
+run --no-atlas && ! has "-region" || fail "--no-atlas"
+run --fast && ! has "-region" || fail "--fast measures regions"
+run --atlas none-such && fail "an unknown atlas is accepted"
+
 has "-wmh" && fail "lesions are looked for without --lesions"
 run --lesions || fail "--lesions: exit status $?"
 [ "$(cat "$SETS")" = "$templates templates_volumes" ] || fail "--lesions: other sets downloaded"
@@ -197,7 +206,7 @@ if [ -x "$PROGS_DIR/CAT_VolSegment" ]; then
     grep -q "cannot run here.*could not be loaded" "$tmp/log" ||
         fail "the real CAT_VolSegment was not asked for the library"
 fi
-echo "-grid" > "$tmp/bin/CAT_VolSegment.help"
+echo "-regions" > "$tmp/bin/CAT_VolSegment.help"
 run --networks && fail "a binary without networks accepted"
 run || fail "a binary without networks refused for the unified segmentation"
 

@@ -133,9 +133,11 @@ from cat_surf._segment import (
     vol_brainnet_strip,
     vol_dura_rim,
     vol_noncortical_gm,
+    vol_image_qa,
     vol_lesions,
     vol_segment,
     vol_segment_amap,
+    vol_region_volumes,
     vol_vessels,
 )
 

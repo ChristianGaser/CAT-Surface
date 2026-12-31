@@ -18,6 +18,7 @@
 #include "CAT_UnifiedSeg.h"
 #include "CAT_Vessels.h"
 #include "CAT_Dura.h"
+#include "CAT_ImageQA.h"
 #include "CAT_Las.h"
 #include "CAT_Net.h"
 #include "CAT_Partition.h"
@@ -84,8 +85,8 @@ extern "C"
      * The names, in this order: "affine registration", "denoising" (with
      * denoise), "skull-stripping" (with net), "segmentation", "deformation"
      * (with net; else it is part of the segmentation), "local normalisation",
-     * "lesions", "blood vessels", "AMAP" and "hemispheres", as far as they
-     * run.  Without grid and denoise the registration is part of the
+     * "lesions", "blood vessels", "AMAP", "hemispheres" and "image quality",
+     * as far as they run.  Without grid and denoise the registration is part of the
      * segmentation, too.
      *
      * \param name (in) name of the step
@@ -344,12 +345,16 @@ extern "C"
         CAT_PartitionResult part;  /**< summary of the partition */
         CAT_SegmentHemi lh;        /**< left hemisphere map */
         CAT_SegmentHemi rh;        /**< right hemisphere map */
+        int quality_done;          /**< the quality of the image was measured,
+                                        with the output label */
+        CAT_ImageQAResult quality; /**< the measures and their marks */
         double time_useg;          /**< seconds, wall clock: unified
                                         segmentation */
         double time_dura;          /**< removal of the dura */
         double time_las;           /**< local normalisation */
         double time_amap;          /**< AMAP */
         double time_part;          /**< partition and resampling */
+        double time_quality;       /**< quality of the image */
         double time_total;         /**< all of it */
     } CAT_SegmentResult;
 
@@ -474,6 +479,8 @@ extern "C"
      *    map into the two hemisphere maps the surface tools start from, which
      *    CAT_PartitionReslice() puts on voxels of opts->vox mm along the axes
      *    of the image.
+     * 5. CAT_ImageQA() on the image as it came and the label map, if that output
+     *    is asked for: the quality of the image, with marks.
      *
      * Every output lies on the grid of the image (y and jac on that of the
      * templates), whatever the working grid.  The label map and the fractions

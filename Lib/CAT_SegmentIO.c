@@ -65,9 +65,13 @@ float *CAT_SegmentIORead(const char *file, int dims[3], int *nvol, nifti_image *
     return data;
 }
 
-/* Where the file name of a path starts. */
-static const char *
-io_file_part(const char *path)
+/**
+ * \brief Where the file name of a path starts, behind the last / or \.
+ *
+ * \param path (in) path of a file
+ * \return pointer into path
+ */
+const char *CAT_SegmentIOFilePart(const char *path)
 {
     const char *s = strrchr(path, '/'), *t = strrchr(path, '\\');
 
@@ -89,6 +93,46 @@ io_file_exists(const char *name)
 }
 
 /**
+ * \brief Take a list of NIfTI files, separated by commas, apart.
+ *
+ * A comma may also belong to a path: a name ends at the first comma that makes it the name
+ * of a NIfTI file.
+ *
+ * \param list  (in/out) the list; every name in it is ended by 0
+ * \param names (out)    the names, pointers into list
+ * \param max   (in)     most names that fit
+ * \return their number, 0 for an empty list; -1, with a message on stderr, if there are
+ *         more than max or one is no NIfTI file
+ */
+int CAT_SegmentIOSplitFiles(char *list, const char *names[], int max)
+{
+    int n;
+
+    for (n = 0; *list; n++)
+    {
+        char *end = list + strcspn(list, ","), comma;
+
+        for (; (comma = *end) != '\0'; end += 1 + strcspn(end + 1, ","))
+        {
+            *end = '\0';
+            if (io_file_exists(list) && is_nifti_file(list) >= 0)
+                break;
+            *end = comma;
+        }
+        if (n == max || (!comma && (!io_file_exists(list) || is_nifti_file(list) < 0)))
+        {
+            fprintf(stderr, (n == max) ? "Error: more than %d files.\n"
+                                       : "Error: no NIfTI file (%d. of the list): %s\n",
+                    (n == max) ? max : n + 1, list);
+            return -1;
+        }
+        names[n] = list;
+        list = comma ? end + 1 : end;
+    }
+    return n;
+}
+
+/**
  * \brief Name of the k-th template of the series a single name stands for.
  *
  * The last "_0_" of the file name becomes "_k_"; the folders of the path
@@ -106,7 +150,7 @@ char *CAT_SegmentIOTemplateName(const char *first, int k)
 
     if (!first || k < 0 || k > 9)
         return NULL;
-    q = io_file_part(first);
+    q = CAT_SegmentIOFilePart(first);
     while ((q = strstr(q, "_0_")) != NULL)
         p = q++;
     if (!p)
@@ -178,7 +222,7 @@ char *CAT_SegmentIOGsBeside(const char *first)
 
     if (!first)
         return NULL;
-    q = io_file_part(first);
+    q = CAT_SegmentIOFilePart(first);
     while ((q = strstr(q, "_GS_6class")) != NULL)
         p = q++;
     if (!p)

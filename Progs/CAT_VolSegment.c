@@ -21,7 +21,9 @@
 #include "CAT_NiftiLib.h"
 #include "CAT_ArgvCheck.h"
 #include "CAT_NetOnnx.h"
+#include "CAT_Regions.h"
 #include "CAT_Segment.h"
+#include "CAT_SegmentGrid.h"
 #include "CAT_SegmentIO.h"
 
 static CAT_SegmentOpts opts; /* set to the library defaults in main() */
@@ -40,11 +42,13 @@ static char *mwp2_file = NULL;
 static char *rp1_file = NULL;
 static char *rp2_file = NULL;
 static char *report_file = NULL;
+static char *regions_file = NULL;
 static char *params_file = NULL;
 static char *atlas_file = NULL;
 static char *guard_file = NULL;
 static char *vessel_file = NULL;
 static char *lesion_file = NULL;
+static char *region_atlases = NULL;
 static char *deform_tpl_file = NULL;
 static char *mask_file = NULL;
 static char *model_dir = NULL;
@@ -83,7 +87,10 @@ static ArgvInfo argTable[] = {
     {"-rp2", ARGV_STRING, (char *)1, (char *)&rp2_file,
      "The same for white matter (rp2_affine)."},
     {"-report", ARGV_STRING, (char *)1, (char *)&report_file,
-     "Summary as JSON: tissue volumes, what every stage did, run times."},
+     "Summary as JSON: tissue volumes, quality of the image with marks from 1 (best) to "
+     "6 (worst), what every stage did, run times."},
+    {"-regions", ARGV_STRING, (char *)1, (char *)&regions_file,
+     "Volumes of GM, WM and CSF in the regions of -region-atlases, as JSON."},
     {"-params", ARGV_STRING, (char *)1, (char *)&params_file,
      "Parameters of the unified segmentation as JSON, as CAT_VolUnifiedSeg -params."},
 
@@ -99,6 +106,9 @@ static ArgvInfo argTable[] = {
      "Lesion atlas (cat_wmh.nii.gz of CAT-Templates), for white matter hyperintensities: "
      "with -amap, which calls them grey matter, they stay white matter; -wmh writes "
      "them. It needs -atlas and -guard."},
+    {"-region-atlases", ARGV_STRING, (char *)1, (char *)&region_atlases,
+     "Label atlases for -regions, separated by commas. The names of the regions come from "
+     "the .csv file beside each (columns ROIid and ROIname)."},
     {"-deform-template", ARGV_STRING, (char *)1, (char *)&deform_tpl_file,
      "Template_0 of the deformation (a series by _0_, or all five,\n\t\t\tcomma-separated), GM and WM first.  Without it: the Template_*_GS\n\t\t\tseries next to a Template_*_GS_6class series, else the GM and WM of\n\t\t\tthe six-class templates."},
 
@@ -220,8 +230,9 @@ int main(int argc, char *argv[])
     float *src, *vessels = NULL, *lesions = NULL;
     unsigned char *mask = NULL;
     unsigned short *atlas = NULL, *guard = NULL;
+    const char *atlases[64]; /* of the regions */
     double mat[16], vox[3], ovox[3], tvox[3];
-    int dims[3], d2[3], k, ret, need_deform, need_warp, need_tissue, nvol = 1;
+    int dims[3], d2[3], k, ret, need_deform, need_warp, need_tissue, nvol = 1, n_atlas = 0;
     CAT_Net net = {NULL, NULL};
     size_t n, nt, i;
 
@@ -233,10 +244,11 @@ int main(int argc, char *argv[])
         setvbuf(stdout, NULL, _IOLBF, BUFSIZ);
     if (!label_file && !prob_file && !corrected_file && !las_file && !wmh_file && !lh_file &&
         !rh_file && !y_file && !iy_file && !mwp1_file && !mwp2_file && !rp1_file && !rp2_file &&
-        !report_file && !params_file)
+        !report_file && !regions_file && !params_file)
         cat_usage_error(argv[0], &usage,
                         "at least one output is required (-label, -prob, -corrected, -las, "
-                        "-wmh, -lh, -rh, -y, -iy, -mwp1, -mwp2, -rp1, -rp2, -report or -params)");
+                        "-wmh, -lh, -rh, -y, -iy, -mwp1, -mwp2, -rp1, -rp2, -report, -regions "
+                        "or -params)");
     need_warp = mwp1_file || mwp2_file;
     need_tissue = need_warp || rp1_file || rp2_file;
     if ((lh_file || rh_file) && !atlas_file)
@@ -271,6 +283,20 @@ int main(int argc, char *argv[])
                         "-params describes the unified segmentation, which -models replaces");
     if (model_dir && opts.grid != 0.5)
         cat_usage_error(argv[0], &usage, "-models needs -grid 0.5");
+    if (!regions_file != !region_atlases)
+        cat_usage_error(argv[0], &usage, "-regions and -region-atlases need each other");
+    if (regions_file && opts.grid == 0.0)
+        cat_usage_error(argv[0], &usage, "-regions needs a working grid (-grid)");
+    if (region_atlases)
+    {
+        n_atlas = CAT_SegmentIOSplitFiles(region_atlases, atlases,
+                                          (int)(sizeof(atlases) / sizeof(*atlases)));
+        if (n_atlas < 0)
+            exit(EXIT_FAILURE);
+        if (n_atlas == 0)
+            cat_usage_error(argv[0], &usage, "-region-atlases names no atlas");
+        opts.keep_grid = 1;
+    }
     if (no_las)
         opts.las.strength = 0.0;
 
@@ -279,7 +305,7 @@ int main(int argc, char *argv[])
         const char *const volumes[] = {label_file, prob_file, corrected_file, las_file, wmh_file,
                                        lh_file,    rh_file,   y_file,         iy_file,
                                        mwp1_file,  mwp2_file, rp1_file,       rp2_file};
-        const char *const others[] = {report_file, params_file};
+        const char *const others[] = {report_file, regions_file, params_file};
 
         for (k = 0; k < (int)(sizeof(volumes) / sizeof(volumes[0])); k++)
             if (volumes[k] && CAT_SegmentIOCheckOutput(volumes[k], 1))
@@ -321,7 +347,7 @@ int main(int argc, char *argv[])
     CAT_SegmentIODerivedHeader(hdr_tpl); /* the header of -y and the template-space maps */
     (void)CAT_SegmentIOVoxelSize(hdr_tpl, tvox);
     nt = (size_t)priors.tdims[0] * priors.tdims[1] * priors.tdims[2];
-    need_deform = y_file || iy_file || atlas_file || need_warp;
+    need_deform = y_file || iy_file || atlas_file || need_warp || regions_file;
     if (need_deform && opts.uniseg.deform)
     {
         char *beside = deform_tpl_file ? NULL : CAT_SegmentIOGsBeside(argv[2]);
@@ -399,7 +425,7 @@ int main(int argc, char *argv[])
     }
 
     memset(&out, 0, sizeof(out));
-    if (label_file) out.label = (float *)malloc(sizeof(float) * n);
+    if (label_file || report_file) out.label = (float *)malloc(sizeof(float) * n);
     if (prob_file || need_tissue) out.prob = (unsigned char *)malloc(3 * n);
     if (corrected_file) out.corrected = (float *)malloc(sizeof(float) * n);
     if (las_file) out.las = (float *)malloc(sizeof(float) * n);
@@ -407,7 +433,7 @@ int main(int argc, char *argv[])
     if (y_file || need_warp) out.y = (float *)malloc(sizeof(float) * 3 * nt);
     if (iy_file) out.iy = (float *)malloc(sizeof(float) * 3 * n);
     if (need_warp) out.jac = (float *)malloc(sizeof(float) * nt);
-    if ((label_file && !out.label) || ((prob_file || need_tissue) && !out.prob) ||
+    if (((label_file || report_file) && !out.label) || ((prob_file || need_tissue) && !out.prob) ||
         (corrected_file && !out.corrected) || (las_file && !out.las) || (wmh_file && !out.wmh) ||
         ((y_file || need_warp) && !out.y) || (iy_file && !out.iy) || (need_warp && !out.jac))
     {
@@ -523,6 +549,13 @@ int main(int argc, char *argv[])
         fprintf(stderr, "Error writing %s.\n", params_file);
         exit(EXIT_FAILURE);
     }
+
+    if (regions_file &&
+        CAT_RegionsWriteJson(regions_file, atlases, n_atlas, res.grid.prob, res.grid.iy,
+                             (size_t)res.grid.dims[0] * res.grid.dims[1] * res.grid.dims[2],
+                             priors.tmat,
+                             fabs(CAT_AffineDet(mat) / CAT_AffineDet(res.grid.from_image)) / 1000.0))
+        exit(EXIT_FAILURE);
 
     /* everything else is written by now */
     if ((lh_file || rh_file) && !res.part_done)

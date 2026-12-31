@@ -351,6 +351,22 @@ spm_smooth_vol(double *vol_d, float *vol_f, const int d[3], const double fwhm[3]
     for (i = 0; i < 3; i++) free(k[i]);
 }
 
+/**
+ * \brief Smooth a volume as spm_smooth(V, V, fwhm) does an array.
+ *
+ * The kernel is a Gaussian convolved with a triangle of two voxels (spm_smoothkern),
+ * cut at six standard deviations and one voxel long up to a width of 0.19.  Outside of
+ * the volume there are zeros, and voxels that are not finite count as 0.
+ *
+ * \param vol  (in/out) volume, x fastest
+ * \param dims (in)     {nx, ny, nz}
+ * \param fwhm (in)     full width at half maximum in voxels, per axis
+ */
+void CAT_SpmSmooth(float *vol, const int dims[3], const double fwhm[3])
+{
+    spm_smooth_vol(NULL, vol, dims, fwhm, cat_parallel_nthreads(dims[2]));
+}
+
 /* ======================================================================== */
 /* spm_slice_vol(V, A, dim, [1 NaN]): SLICE_1 of spm_vol_utils.c             */
 /* ======================================================================== */

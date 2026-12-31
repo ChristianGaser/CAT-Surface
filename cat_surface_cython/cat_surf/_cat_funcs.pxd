@@ -12,6 +12,8 @@ from cat_surf._nifti_types cimport nifti_image
 # ---------------------------------------------------------------------------
 # CAT_SurfaceIO.h — Surface and value I/O
 # ---------------------------------------------------------------------------
+from libc.stdio cimport FILE
+
 cdef extern from "CAT_SurfaceIO.h":
     Status input_graphics_any_format(char *filename,
                                      File_formats *fmt,
@@ -1324,6 +1326,26 @@ cdef extern from "CAT_UnifiedSeg.h":
     int CAT_UnifiedSegBias(const float *src, const float *label, const int *dims,
                            const double *vx, double biasfwhm, int n_threads,
                            float *corrected, float *bias)
+
+cdef extern from "CAT_ImageQA.h":
+    ctypedef struct CAT_ImageQAResult:
+        double iqr
+    int CAT_ImageQA(const float *image, const float *label, const int *dims,
+                    const double *mat, const double *voxelsize,
+                    CAT_ImageQAResult *res)
+    void CAT_ImageQAWriteJson(FILE *fp, const CAT_ImageQAResult *res)
+
+cdef extern from "CAT_Regions.h":
+    ctypedef struct CAT_Region:
+        int id
+        char *name
+        double gm
+        double wm
+        double csf
+        double all
+    int CAT_RegionVolumes(const char *file, const unsigned char *prob,
+                          const float *iy, size_t n, const double *tmat,
+                          double voxel_ml, CAT_Region **regions) nogil
 
 cdef extern from "CAT_Segment.h":
     ctypedef struct CAT_SegmentAmapOpts:

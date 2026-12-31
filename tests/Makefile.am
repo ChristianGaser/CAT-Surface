@@ -17,8 +17,8 @@ dist_check_SCRIPTS = test_cli_conventions.sh test_download_templates.sh test_pre
 AM_TESTS_ENVIRONMENT = PROGS_DIR='$(abs_top_builddir)/Progs'; export PROGS_DIR; \
     SCRIPTS_DIR='$(abs_top_srcdir)/scripts'; export SCRIPTS_DIR;
 
-check_PROGRAMS = test_math test_glmformula test_sheetness test_calc test_surfinfo test_pialprofile test_deform test_folding test_intersect test_annot test_morph test_resample test_nifti test_volaverage test_bspline test_volumereg test_volrealign test_bbreg test_sulc test_separate test_sphere_relax test_sphere_untangle test_sphere_flow test_demons test_readers test_hull test_spm_shoot test_cat12_utils test_volshoot test_unifiedseg test_ornlm test_las test_dura test_noncorticalgm test_vessels test_lesions test_partition test_segmentgrid test_brainnet test_labelbias test_segment test_amap test_pbt test_surfaceqa test_surfestimate
-TESTS = test_math test_glmformula test_sheetness test_calc test_surfinfo test_pialprofile test_deform test_folding test_intersect test_annot test_morph test_resample test_nifti test_volaverage test_bspline test_volumereg test_volrealign test_bbreg test_sulc test_separate test_sphere_relax test_sphere_untangle test_sphere_flow test_demons test_readers test_hull test_spm_shoot test_cat12_utils test_volshoot test_unifiedseg test_ornlm test_las test_dura test_noncorticalgm test_vessels test_lesions test_partition test_segmentgrid test_brainnet test_labelbias test_segment test_amap test_pbt test_surfaceqa test_surfestimate test_cli_conventions.sh test_download_templates.sh test_preprocess.sh
+check_PROGRAMS = test_math test_glmformula test_sheetness test_calc test_surfinfo test_pialprofile test_deform test_folding test_intersect test_annot test_morph test_resample test_nifti test_volaverage test_bspline test_volumereg test_volrealign test_bbreg test_sulc test_separate test_sphere_relax test_sphere_untangle test_sphere_flow test_demons test_readers test_hull test_spm_shoot test_cat12_utils test_volshoot test_unifiedseg test_ornlm test_las test_dura test_noncorticalgm test_vessels test_lesions test_imageqa test_regions test_partition test_segmentgrid test_brainnet test_labelbias test_segment test_amap test_pbt test_surfaceqa test_surfestimate
+TESTS = test_math test_glmformula test_sheetness test_calc test_surfinfo test_pialprofile test_deform test_folding test_intersect test_annot test_morph test_resample test_nifti test_volaverage test_bspline test_volumereg test_volrealign test_bbreg test_sulc test_separate test_sphere_relax test_sphere_untangle test_sphere_flow test_demons test_readers test_hull test_spm_shoot test_cat12_utils test_volshoot test_unifiedseg test_ornlm test_las test_dura test_noncorticalgm test_vessels test_lesions test_imageqa test_regions test_partition test_segmentgrid test_brainnet test_labelbias test_segment test_amap test_pbt test_surfaceqa test_surfestimate test_cli_conventions.sh test_download_templates.sh test_preprocess.sh
 
 test_math_SOURCES = test_math.c
 
@@ -155,6 +155,14 @@ test_noncorticalgm_LDADD = $(top_builddir)/libCAT.la -lm
 test_vessels_SOURCES = test_vessels.c
 
 test_vessels_LDADD = $(top_builddir)/libCAT.la -lm
+
+test_imageqa_SOURCES = test_imageqa.c
+
+test_imageqa_LDADD = $(top_builddir)/libCAT.la -lm
+
+test_regions_SOURCES = test_regions.c
+
+test_regions_LDADD = $(top_builddir)/libCAT.la -lm
 
 test_lesions_SOURCES = test_lesions.c
 

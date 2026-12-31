@@ -60,6 +60,7 @@ vessel=1                # blood vessels: out of the label map, and correction be
 pre_fwhm=2              # smoothing before marching cubes, mm
 median_filter=1         # median-filter passes of PBT and marching cubes
 nii_ext=nii             # extension of the volumes written: nii or nii.gz
+atlas_vol="Neuromorphometrics,CoBra"   # atlases for the volumes of regions
 atlas_surf="aparc_DK40.freesurfer,aparc_a2009s.freesurfer"
 debug=0                 # keep the PBT volumes
 
@@ -179,8 +180,8 @@ number of jobs is the smaller of half the cores and the memory divided by
 --min-memory; every job gets an equal share of the cores for its
 segmentation.
 
-Results go to mri/, surf/ and report/ in the output folder, named as T1Prep
-names them:
+Results go to mri/, surf/, label/ and report/ in the output folder, named as
+T1Prep names them:
 
   mri/p0<name>.nii           label map (CSF 1, GM 2, WM 3, partial volumes)
   mri/m<name>.nii            denoised and bias-corrected image, with --networks
@@ -194,7 +195,9 @@ names them:
   surf/lh.thickness.<name>   thickness (also pbt and area)
   surf/lh.<atlas>.<name>.annot
                              surface atlas
-  report/CATseg_<name>.json  volumes and what every stage did
+  label/ROI_<name>.json      volumes of the regions of atlases
+  report/CATseg_<name>.json  volumes, quality of the image and what every stage
+                             did
   report/CATsurf_lh_<name>.json
                              quality of the surfaces: Euler characteristic,
                              glued sulci, shape of the thickness distribution
@@ -242,6 +245,11 @@ Options:
                         the 3 of white matter in the label map, and AMAP does
                         not call them grey matter. Gets 20 MB more of templates.
   --hemi                Keep the hemisphere maps.
+  --atlas <list>        Atlases, comma-separated, from
+                        templates_MNI152NLin2009cAsym, in whose regions the
+                        volumes of GM, WM and CSF are measured.
+                        [default: ${atlas_vol}]
+  --no-atlas            No volumes of regions.
   --atlas-surf <list>   Surface atlases, comma-separated, from
                         atlases_surfaces_32k. [default: ${atlas_surf}]
   --no-atlas-surf       No surface atlases.
@@ -252,7 +260,8 @@ Options:
   --median-filter <n>   Median-filter passes against topology artefacts.
                         [default: ${median_filter}]
   --gz                  Write .nii.gz instead of .nii.
-  --fast                Same as --no-sphere-reg --no-pial-white --no-mwp.
+  --fast                Same as --no-sphere-reg --no-pial-white --no-mwp
+                        --no-atlas.
   --debug               Keep the PBT volumes (mri/lh.thickness.<name>.nii,
                         mri/lh.ppm.<name>.nii).
   --bin-dir <dir>       Binaries to use. [default: bin/<system> beside this
@@ -270,7 +279,8 @@ The data folder needs:
 
   templates_MNI152NLin2009cAsym/Template_[0-4]_GS.nii.gz   (six classes; or
       CAT12's Template_[0-4]_GS_6class.nii beside its Template_[0-4]_GS.nii)
-  templates_MNI152NLin2009cAsym/IBSR.nii.gz, Neuromorphometrics.nii.gz
+  templates_MNI152NLin2009cAsym/IBSR.nii.gz, Neuromorphometrics.nii.gz and
+      the atlases of --atlas, each with its table of regions (.csv)
   templates_MNI152NLin2009cAsym/cat_angiogram.nii.gz   (without it blood
       vessels labelled as brain tissue stay; the default folder gets it)
   templates_surfaces_32k/{lh,rh}.{central,sphere}.freesurfer.gii
@@ -320,7 +330,7 @@ parse_args()
         # options with a value
         case "$opt" in
             --out-dir|--outdir|--out|--multi|--min-memory|--min-mem|--threads|\
-            --atlas-surf|--pre-fwhm|--median-filter|--bin-dir|--data-dir)
+            --atlas|--atlas-surf|--pre-fwhm|--median-filter|--bin-dir|--data-dir)
                 if [ $has_val -eq 0 ]; then
                     [ $# -ge 2 ] || usage_error "option ${opt} needs a value"
                     val=$2
@@ -346,6 +356,8 @@ parse_args()
                 is_int "$val" && [ "$val" -ge 0 ] ||
                     usage_error "--threads needs 0 or a positive number, not '${val}'"
                 threads=$val ;;
+            --atlas) atlas_vol=$val ;;
+            --no-atlas) atlas_vol="" ;;
             --atlas-surf) atlas_surf=$val ;;
             --no-atlas-surf) atlas_surf="" ;;
             --pre-fwhm)
@@ -372,7 +384,7 @@ parse_args()
             --no-correct-folding) correct_folding=0 ;;
             --no-vessel|--no-vessels) vessel=0 ;;
             --gz) nii_ext=nii.gz ;;
-            --fast) estimate_spherereg=0; save_pial_white=0; save_mwp=0 ;;
+            --fast) estimate_spherereg=0; save_pial_white=0; save_mwp=0; atlas_vol="" ;;
             --debug) debug=1 ;;
             -h|-help|--help) help; exit 0 ;;
             -version|--version) print_version; exit 0 ;;
@@ -465,8 +477,8 @@ find_binaries()
     done
 
     # an older binary would segment on the grid of the image with other
-    # settings, which gives another thickness, or fail for want of -mwp1
-    [ $estimate_seg -eq 0 ] || need_option CAT_VolSegment -grid
+    # settings, which gives another thickness, or fail for want of -regions
+    [ $estimate_seg -eq 0 ] || need_option CAT_VolSegment -regions
     [ $networks -eq 0 ] || need_option CAT_VolSegment -models " for --networks"
     [ $estimate_surf -eq 0 ] || need_option CAT_SurfEstimate -report
     version=$(CAT_VolSegment -version 2>/dev/null || CAT_SurfEstimate -version 2>/dev/null)
@@ -506,6 +518,24 @@ find_nifti()
     return 1
 }
 
+# The atlas <name> of <folder>, whatever its case
+find_atlas()
+{
+    local f name
+    name=$(echo "$1" | tr '[:upper:]' '[:lower:]')
+    for f in "$2"/*.nii "$2"/*.nii.gz; do
+        [ "$(basename "${f%.nii*}" | tr '[:upper:]' '[:lower:]')" = "$name" ] &&
+            { echo "$f"; return 0; }
+    done
+    return 1
+}
+
+# A list a,b as words; T1Prep's format "'a','b'" is accepted as well
+words()
+{
+    echo "$1" | tr -d "' " | tr ',' ' '
+}
+
 # Sets the paths of the templates, atlases and networks this run reads, and in
 # missing and missing_networks those that are not there
 look_for_data()
@@ -532,6 +562,11 @@ look_for_data()
         [ $vessel -eq 0 ] || atlas_vessels=$(find_nifti "${tpl_dir}/cat_angiogram") || :
         [ $save_lesions -eq 0 ] || atlas_lesions=$(find_nifti "${tpl_dir}/cat_wmh") ||
             missing+=("${tpl_dir}/cat_wmh.nii.gz")
+        region_atlases=""
+        for atl in $(words "$atlas_vol"); do
+            f=$(find_atlas "$atl" "$tpl_dir") || missing+=("${tpl_dir}/${atl}.nii.gz")
+            region_atlases="${region_atlases:+${region_atlases},}${f}"
+        done
     fi
 
     atlases=()
@@ -542,8 +577,7 @@ look_for_data()
                 [ -f "$f" ] || missing+=("$f")
             done
         done
-        # T1Prep's format "'a','b'" is accepted as well as a,b
-        for atl in $(echo "$atlas_surf" | tr -d "' " | tr ',' ' '); do
+        for atl in $(words "$atlas_surf"); do
             atlases+=("$atl")
             for h in lh rh; do
                 f="${atlas_dir}/${h}.${atl}.annot"
@@ -943,6 +977,10 @@ process_image()
         fi
         if [ $save_lesions -eq 1 ]; then
             cmd+=(-lesions "$atlas_lesions" -wmh "${mri}/p4${name}.${nii_ext}")
+        fi
+        if [ -n "$region_atlases" ]; then
+            mkdir -p "${odir}/label" || { echo 1 > "${status_dir}/${i}"; return 1; }
+            cmd+=(-region-atlases "$region_atlases" -regions "${odir}/label/ROI_${name}.json")
         fi
         if [ $save_mwp -eq 1 ]; then
             cmd+=(-mwp1 "${mri}/mwp1${name}.${nii_ext}"

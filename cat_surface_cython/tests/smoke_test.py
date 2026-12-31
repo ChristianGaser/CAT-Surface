@@ -3442,6 +3442,35 @@ def test_segment_stages():
     check("... but not where there are none",
           not cat_surf.vol_lesions(dark, called_wm, np.ones_like(label), vx, exclude=spot)[0].any())
 
+    noise = np.random.default_rng(1).normal(0, 1, label.shape)
+    marks = [cat_surf.vol_image_qa(100 * label + sd * noise, label, np.eye(4)) for sd in (5, 25)]
+    check("vol_image_qa rates a noisy image worse",
+          marks[1]["NCR"]["mark"] > marks[0]["NCR"]["mark"] + 1 and
+          marks[1]["IQR"]["value"] > marks[0]["IQR"]["value"] and
+          marks[0]["res_RMS"] == {"value": 1.0, "mark": 2.0} and "grade" in marks[0]["SIQR"],
+          str(marks))
+    check("... and has no value where there is no brain",
+          cat_surf.vol_image_qa(image, 0 * label, np.eye(4))["NCR"] == {"value": None, "mark": None})
+    with tempfile.TemporaryDirectory() as folder:
+        atlas = os.path.join(folder, "halves.nii")
+        halves = np.ones(label.shape, np.uint8)
+        halves[label.shape[0] // 2:] = 3
+        _write_nifti(atlas, halves, np.eye(4))
+        with open(os.path.join(folder, "halves.csv"), "w") as f:
+            f.write("ROIid;ROIname\n3;Right half\n4;Nowhere\n")
+        prob = np.stack([label == 2, label == 3, label == 1], axis=-1).astype(np.uint8) * 255
+        iy = np.moveaxis(np.indices(label.shape, dtype=np.float32), 0, -1)
+        regions = cat_surf.vol_region_volumes(atlas, prob, iy, np.eye(4), 0.001)
+        check("vol_region_volumes lists every label once, by the table first",
+              [(r["ROIid"], r["ROIname"]) for r in regions] == [(3, "Right half"), (1, "Region_1")])
+        right = slice(label.shape[0] // 2, None)
+        check("... with the volumes of its tissues",
+              np.isclose(regions[0]["gmv_cm3"], (label[right] == 2).sum() / 1000) and
+              np.isclose(regions[0]["wmv_cm3"], (label[right] == 3).sum() / 1000) and
+              np.isclose(regions[1]["region_cm3"], (halves == 1).sum() / 1000), str(regions))
+        check("a missing atlas is an error",
+              _raises(lambda: cat_surf.vol_region_volumes(atlas + "x", prob, iy, np.eye(4), 1), OSError))
+
 
 def test_segment_chain():
     section("vol_segment: arguments and callbacks (a whole run takes minutes)")

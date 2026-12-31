@@ -294,9 +294,12 @@ processor from `bin/<system>` beside its own folder (`MacOS`, `MacOSIntel`,
 templates and atlases come from `data/` beside its folder, where it downloads
 them on the first run, or from `--data-dir`. It runs in the bash 3.2 of macOS,
 on Linux, and in Git Bash, MSYS2 or Cygwin on Windows. Besides the log and the
-volumes, `report/` gets the quality measures of the surfaces of each
-hemisphere: Euler characteristic, glued sulci, the shape of the thickness
-distribution and what became of the sphere.
+volumes, `report/` gets the quality of the image (noise, bias field, contrast and
+resolution with marks from 1 to 6 and the ratings IQR and SIQR, as in CAT12) and that of
+the surfaces of each hemisphere: Euler characteristic, glued sulci, the shape of the
+thickness distribution and what became of the sphere. `label/ROI_<name>.json` holds the
+volumes of grey matter, white matter and CSF in the regions of the atlases `--atlas`
+names.
 
 ```bash
 scripts/CAT_Preprocess --out-dir results --multi -1 sub-*.nii.gz

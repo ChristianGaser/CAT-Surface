@@ -990,8 +990,8 @@ test_chain(void)
               CAT_Segment(stored, d2, M2, NULL, &priors, NULL, &opts, &out, &res) == 0);
     MU_ASSERT("lesions", res.lesions_done && res.lesions_ml > 0.0);
     /* affine, skull-stripping, segmentation, deformation, local normalisation,
-       lesions, AMAP, hemispheres */
-    MU_ASSERT("steps", strcmp(steps.seen, "assdllAh") == 0);
+       lesions, AMAP, hemispheres, image quality */
+    MU_ASSERT("steps", strcmp(steps.seen, "assdllAhi") == 0);
     MU_ASSERT("maps of the grid", res.grid.label && res.grid.prob && res.grid.iy);
     for (v = 0, ml[0] = 0.0; v < (size_t)CAT_BRAINNET_NX * CAT_BRAINNET_NY * CAT_BRAINNET_NZ; v++)
         ml[0] += res.grid.prob[v] / 255.0;

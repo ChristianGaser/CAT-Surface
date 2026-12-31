@@ -1615,6 +1615,24 @@ done:
     return ret;
 }
 
+/* The quality of the image as it came, from its label map. */
+static int
+rate_image(const float *src, const float *label, const int dims[3], const double mat[16],
+           const double vox[3], int verbose, CAT_SegmentResult *res)
+{
+    const double t = wall_time();
+
+    if (CAT_ImageQA(src, label, dims, mat, vox, &res->quality))
+        return 1;
+    res->quality_done = 1;
+    res->time_quality = wall_time() - t;
+    res->time_total += res->time_quality;
+    if (verbose)
+        printf("Image quality: IQR %.2f, SIQR %.2f (1 best, 6 worst): %.1f s\n", res->quality.iqr,
+               res->quality.siqr, res->time_quality);
+    return 0;
+}
+
 /**
  * \brief Segment a T1-weighted image: unified segmentation, local
  *        normalisation, AMAP and the partition into hemispheres.
@@ -1723,6 +1741,14 @@ int CAT_Segment(const float *src, const int dims[3], const double mat[16],
     if (!k && o.verbose)
         printf("Final segmentation: CSF %.1f  GM %.1f  WM %.1f ml\n", res->volume[0],
                res->volume[1], res->volume[2]);
+    if (!k && out->label)
+    {
+        k = begin(&o, "image quality");
+        if (!k)
+            k = rate_image(src, out->label, dims, mat, vox, o.verbose, res);
+        if (k)
+            CAT_SegmentResultFree(res);
+    }
     return k;
 }
 
@@ -2023,9 +2049,14 @@ int CAT_SegmentWriteJson(const char *file, const CAT_SegmentResult *res,
                 res->part.euler[0], res->part.euler[1], res->lh.dims[0], res->lh.dims[1],
                 res->lh.dims[2], res->rh.dims[0], res->rh.dims[1], res->rh.dims[2]);
     }
-    fprintf(fp, "},\n  \"seconds\": {\"unified_seg\": %.2f, \"dura\": %.2f, \"las\": %.2f, "
-                "\"amap\": %.2f, \"partition\": %.2f, \"total\": %.2f}\n}\n",
+    fprintf(fp, "},\n  \"quality\": ");
+    if (res->quality_done)
+        CAT_ImageQAWriteJson(fp, &res->quality);
+    else
+        fprintf(fp, "{}");
+    fprintf(fp, ",\n  \"seconds\": {\"unified_seg\": %.2f, \"dura\": %.2f, \"las\": %.2f, "
+                "\"amap\": %.2f, \"partition\": %.2f, \"quality\": %.2f, \"total\": %.2f}\n}\n",
             res->time_useg, res->time_dura, res->time_las, res->time_amap, res->time_part,
-            res->time_total);
+            res->time_quality, res->time_total);
     return fclose(fp) ? 1 : 0;
 }

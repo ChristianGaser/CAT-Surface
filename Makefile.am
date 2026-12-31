@@ -376,6 +376,8 @@ noinst_HEADERS = \
     Include/CAT_NoncorticalGm.h \
     Include/CAT_Lesions.h \
     Include/CAT_Vessels.h \
+    Include/CAT_ImageQA.h \
+    Include/CAT_Regions.h \
     Include/CAT_MarchingCubes.h \
     Include/CAT_SafeAlloc.h \
     Include/CAT_ArgvCheck.h \
@@ -498,6 +500,8 @@ libCAT_la_SOURCES = \
     Lib/CAT_NoncorticalGm.c \
     Lib/CAT_Lesions.c \
     Lib/CAT_Vessels.c \
+    Lib/CAT_ImageQA.c \
+    Lib/CAT_Regions.c \
     Lib/CAT_Sanlm.c \
     Lib/CAT_Ornlm.c \
     Lib/CAT_OrnlmAdaptive.c \

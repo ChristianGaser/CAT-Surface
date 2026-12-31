@@ -3179,7 +3179,8 @@ segmentation, LAS, AMAP on the LAS image, partition into hemisphere maps; before
 veins at the skull are taken out of the label map (below). It is a thin wrapper around
 `CAT_Segment()`, and its options are deliberately few: the outputs (`-label`, `-prob`,
 `-corrected`, `-las`, `-wmh`, `-lh`, `-rh`, `-y`, `-iy`, `-mwp1`, `-mwp2`, `-rp1`, `-rp2`, `-report`,
-`-params`), the atlases (`-atlas`, `-guard`, `-vessels`, `-lesions`, `-deform-template`), `-no-dura`, `-no-las`,
+`-regions`, `-params`), the atlases (`-atlas`, `-guard`, `-vessels`, `-lesions`, `-region-atlases`,
+`-deform-template`), `-no-dura`, `-no-las`,
 `-amap`, `-skullstripped`, `-no-sanlm`, `-mask`, `-grid`, `-vox`, `-threads`, `-verbose`. The
 unified segmentation runs with T1Prep's settings and on T1Prep's working grid (next section),
 the other stages with their library defaults; whoever needs another setting chains the single
@@ -3187,8 +3188,39 @@ tools.
 
 **T1Prep runs this function and no copy of it** (after 0.10.0, `cat_surf.vol_segment`), so a stage
 is changed here and nowhere else. T1Prep hands in its networks as a callback (`CAT_Net`), gets a
-callback at every step for its progress bar (`CAT_SegmentOpts::step`), and reads volumes of atlas
-regions and warped maps from the working grid (`keep_grid`, `CAT_SegmentResult::grid`).
+callback at every step for its progress bar (`CAT_SegmentOpts::step`), and takes the volumes of
+atlas regions (`CAT_RegionVolumes()`) and warped maps from the working grid (`keep_grid`,
+`CAT_SegmentResult::grid`).
+
+**The quality of the image** (`CAT_ImageQA()`, `Include/CAT_ImageQA.h`) is the last step, wherever the
+label map is an output; `-report` has it under `"quality"`. It follows CAT26's default,
+`cat_vol_qa201901x.m`, step by step, and its marks are those `upate_rating()` of `cat_vol_qa.m` sets
+for that version, so nothing here is calibrated. The reference was the MATLAB code itself, run in
+Octave with CAT12's mex files and SPM's kernel. On 26 images (3 T, 7 T, MP2RAGE, the phantom with
+noise up to 25 %, 2.5 mm slices) the marks differ by at most 0.02 (NCR), 0.04 (ICR), 0.02 (contrast),
+0.003 (res_ECR), 0.17 (FEC), and IQR by 0.02 and SIQR by 0.12. What matters for that:
+
+- `CAT_SpmSmooth()` and not `smooth3()`: SPM's kernel is convolved with a triangle, and the noise
+  depends on it.
+- Voxels without any slope count as missing in the resolution (`steepness()`), as
+  `cat_vol_localstat` leaves out zeros.
+- The bias field is estimated on the voxels of the image, before they are brought to 1 mm.
+- FEC is not reproduced to the digit: it counts handles, and one voxel changes it. On purpose it
+  lacks a jump of `cat_main_gintnorm.m`, which maps voxels brighter than twice white matter from 2
+  down to 0.28 (`numel(T3th)/isc/6`); bright vessels at 7 T are the only ones there.
+- IQR and SIQR are missing when one of their measures is; CAT12 then rates by the voxel size alone.
+- The noise is the lower one of white matter and CSF. CAT12 writes a mixture weighted by volume,
+  but compares mm^3 with a limit of 200 that looks like ml, so CSF always has the full weight.
+
+**The regions** (`CAT_RegionVolumes()`, `-regions` with `-region-atlases`) are read from the working
+grid, so `-grid 0` has none. The volumes are those of T1Prep's former Python code to rounding, for all
+17 atlases of CAT-Templates. The table beside an atlas is read as it comes out of Excel or R too
+(quotes, byte order mark). A comma may stand in the path of an atlas (`CAT_SegmentIOSplitFiles()`),
+since `CAT_Preprocess` hands in the paths of its data folder.
+
+T1Prep up to 0.10.1 had a version of the quality measures in Python with a plain Gaussian, without FEC
+and with limits of its own: its NCR was 21 to 42 % higher on these images, and its marks cannot be
+compared with these.
 
 `Lib/CAT_Segment.c` has three layers: `segment_two_pass()` (registration, filter, skull-strip in RAS
 order), `segment_on_grid()` (image to the working grid, results back) and `segment_image()`, which

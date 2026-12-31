@@ -876,6 +876,8 @@ test_chain(void)
     /* the report */
     MU_ASSERT("the report is written",
               CAT_SegmentWriteJson("test_segment_report.json", &ares, &o, "a \"phantom\"") == 0);
+    MU_ASSERT("the quality of the image is rated with the label map",
+              ares.quality_done && ares.quality.iqr > 0.0 && ares.time_quality > 0.0);
     fp = fopen("test_segment_report.json", "r");
     MU_ASSERT("... to the file", fp != NULL);
     if (fp)

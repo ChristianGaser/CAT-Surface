@@ -47,6 +47,28 @@ extern "C"
     float *CAT_SegmentIORead(const char *file, int dims[3], int *nvol, nifti_image **hdr);
 
     /**
+     * \brief Where the file name of a path starts, behind the last / or \.
+     *
+     * \param path (in) path of a file
+     * \return pointer into path
+     */
+    const char *CAT_SegmentIOFilePart(const char *path);
+
+    /**
+     * \brief Take a list of NIfTI files, separated by commas, apart.
+     *
+     * A comma may also belong to a path: a name ends at the first comma that
+     * makes it the name of a NIfTI file.
+     *
+     * \param list  (in/out) the list; every name in it is ended by 0
+     * \param names (out)    the names, pointers into list
+     * \param max   (in)     most names that fit
+     * \return their number, 0 for an empty list; -1, with a message on
+     *         stderr, if there are more than max or one is no NIfTI file
+     */
+    int CAT_SegmentIOSplitFiles(char *list, const char *names[], int max);
+
+    /**
      * \brief Name of the k-th template of the series a single name stands
      *        for.
      *

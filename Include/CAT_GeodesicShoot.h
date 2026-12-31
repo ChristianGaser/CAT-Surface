@@ -328,4 +328,17 @@ int CAT_VolShoot(const float *const cls[], int n_cls, const int dims[3],
                  const float *lesion, const CAT_VolShootOpts *opts,
                  float *y, float *iy, float *jac, CAT_VolShootInfo *info);
 
+/**
+ * \brief Smooth a volume as spm_smooth(V, V, fwhm) does an array.
+ *
+ * The kernel is a Gaussian convolved with a triangle of two voxels (spm_smoothkern),
+ * cut at six standard deviations and one voxel long up to a width of 0.19.  Outside of
+ * the volume there are zeros, and voxels that are not finite count as 0.
+ *
+ * \param vol  (in/out) volume, x fastest
+ * \param dims (in)     {nx, ny, nz}
+ * \param fwhm (in)     full width at half maximum in voxels, per axis
+ */
+void CAT_SpmSmooth(float *vol, const int dims[3], const double fwhm[3]);
+
 #endif
