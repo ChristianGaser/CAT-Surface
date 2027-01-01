@@ -80,7 +80,9 @@ static ArgvInfo argTable[] = {
 
     {"-downsample", ARGV_FLOAT, (char *)1, (char *)&downsample,
      "Downsample PPM and GMT image to defined resolution since we do not need that 0.5mm\n\
-    spatial resolution for the subsequent steps. Set to '0' to disable downsampling."},
+    spatial resolution for the subsequent steps. The voxel size written is the exact\n\
+    sampling distance, a little below the resolution given. Set to '0' to disable\n\
+    downsampling."},
 
     {"-median-filter", ARGV_INT, (char *)TRUE, (char *)&n_median_filter,
      "Specify the number of iterations for weighted local median filtering of the\n\
@@ -492,22 +494,26 @@ int main(int argc, char *argv[])
         for (i = 0; i < 3; i++)
         {
             s[i] = 1.2;
-            voxelsize_reduced[i] = downsample;
-            samp[i] = voxelsize_reduced[i] / voxelsize[i];
+            samp[i] = downsample / voxelsize[i];
         }
 
-        /*  Define grid dimensions */
+        /*  Define grid dimensions; subsample3() divides the volume evenly, so the
+            header gets the step it takes and not the one asked for */
         for (i = 0; i < 3; i++)
+        {
             dims_reduced[i] = (int)ceil((dims[i] - 1) / ((double)samp[i])) + 1;
+            samp[i] = (double)dims[i] / (double)dims_reduced[i];
+            voxelsize_reduced[i] = voxelsize[i] * samp[i];
+        }
 
         out_ptr_reduced->nvox = dims_reduced[0] * dims_reduced[1] * dims_reduced[2];
 
-        /* Correct affine matrix */
+        /* Correct affine matrix: column j is the step along voxel axis j */
         for (i = 0; i < 3; i++)
         {
             for (j = 0; j < 3; j++)
             {
-                out_ptr_reduced->sto_xyz.m[i][j] = out_ptr->sto_xyz.m[i][j] * samp[i];
+                out_ptr_reduced->sto_xyz.m[i][j] = out_ptr->sto_xyz.m[i][j] * samp[j];
             }
         }
         out_ptr_reduced->sto_ijk = nifti_mat44_inverse(out_ptr_reduced->sto_xyz);
