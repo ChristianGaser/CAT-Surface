@@ -127,6 +127,8 @@ from cat_surf._chain import (
 from cat_surf._vol import (
     _nifti_read_float,
     _nifti_check_output,
+    _nifti_gs_beside,
+    _nifti_series_names,
     _las_options,
 )
 
@@ -1166,6 +1168,9 @@ def vol_shoot(gm_file, wm_file, template_files, y_file=None, iy_file=None,
               hydro=True, hotspot=True, n_threads=None, verbose=False):
     """Mirror of ``CAT_VolShoot``, with SPM-format deformation output.
 
+    The files are those the binary writes, voxels and header; only the slope
+    of the Jacobian is 1 and not 0, which means the same.
+
     *template_files* is either the ``Template_0`` path containing ``_0_``
     (the other four names are derived from it) or a sequence of five paths in
     coarse-to-fine order.  Deformation fields are written in SPM's 5-D layout
@@ -1194,60 +1199,43 @@ def vol_shoot(gm_file, wm_file, template_files, y_file=None, iy_file=None,
         The in-memory result from :func:`cat_surf.vol_shoot`, with paths for
         any files written.
     """
-    import nibabel as nib
-
     if not any((y_file, iy_file, jac_file)):
         raise ValueError("at least one of y_file, iy_file or jac_file is required")
+    template_files = _series_names(template_files, "template_files")
+    _check_outputs(y_file, iy_file, jac_file)
 
-    if isinstance(template_files, (str, os.PathLike)):
-        first = os.fspath(template_files)
-        marker = first.rfind("_0_")
-        if marker < 0:
-            raise ValueError("a single template path must contain '_0_'")
-        template_files = [first[:marker + 1] + str(k) + first[marker + 2:]
-                          for k in range(5)]
-    else:
-        template_files = list(template_files)
-        if len(template_files) != 5:
-            raise ValueError("template_files must contain five paths")
-
-    gm_img, wm_img = nib.load(gm_file), nib.load(wm_file)
-    gm = gm_img.get_fdata(dtype=np.float32)
-    wm = wm_img.get_fdata(dtype=np.float32)
-    template_imgs = [nib.load(path) for path in template_files]
-    templates = [img.get_fdata(dtype=np.float32) for img in template_imgs]
-
+    gm, hdr = _nifti_read_float(gm_file)
+    wm, other = _nifti_read_float(wm_file)
+    _require_grid(hdr, other, gm_file, wm_file)
+    templates, headers = zip(*map(_nifti_read_float, template_files))
+    thdr = headers[0]
     lesion = None
     if lesion_file is not None:
-        lesion = nib.load(lesion_file).get_fdata(dtype=np.float32)
+        lesion, other = _nifti_read_float(lesion_file)
+        _require_grid(hdr, other, gm_file, lesion_file)
+        lesion = lesion[..., 0]
     if isinstance(affine, (str, os.PathLike)):
         affine = np.loadtxt(affine)
 
     res = _vol_shoot(
-        gm, wm, templates, gm_img.affine, template_imgs[0].affine,
+        gm[..., 0], wm[..., 0], templates, hdr.vox2world, thdr.vox2world,
         affine=affine, reg_vx=reg_vx, lesion=lesion, regstr=regstr,
         nits=nits, lowres=lowres, reg_scale=reg_scale, hydro=hydro,
         hotspot=hotspot, n_threads=n_threads, verbose=verbose,
         inverse=iy_file is not None,
     )
 
-    def write_deformation(path, field, grid_img, coord_affine):
-        mm = np.einsum("ij,...j->...i", coord_affine[:3, :3], field)
-        mm += coord_affine[:3, 3]
-        image = nib.Nifti1Image(mm[..., np.newaxis, :], grid_img.affine,
-                                grid_img.header.copy())
-        image.header.set_data_dtype(np.float32)
-        image.header.set_intent("vector")
-        nib.save(image, path)
-
+    # the headers of the outputs from here on
+    hdr.derived()
+    thdr.derived()
     if y_file is not None:
-        write_deformation(y_file, res["y"], template_imgs[0], gm_img.affine)
+        thdr.write_deformation(y_file, res["y"], hdr.vox2world)
         res["y_file"] = y_file
     if iy_file is not None:
-        write_deformation(iy_file, res["iy"], gm_img, template_imgs[0].affine)
+        hdr.write_deformation(iy_file, res["iy"], thdr.vox2world)
         res["iy_file"] = iy_file
     if jac_file is not None:
-        _save_volume_like(jac_file, res["jac"], template_imgs[0], dtype=np.float32)
+        thdr.write(jac_file, res["jac"])
         res["jac_file"] = jac_file
     return res
 
@@ -1275,7 +1263,8 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
 
     Unified segmentation of an image into the six classes of a shooting
     template series (GM, WM, CSF, bone, soft tissue, air), with the templates
-    deformed onto the image by geodesic shooting.
+    deformed onto the image by geodesic shooting.  The files are those the
+    binary writes, voxels and header.
 
     *template_files* is either the ``Template_0`` path containing ``_0_``
     (the other four names are derived from it) or a sequence of five paths in
@@ -1331,65 +1320,41 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
         The in-memory result from :func:`cat_surf.vol_unified_seg`, with
         paths for any files written.
     """
-    import json
-    import nibabel as nib
-
-    outputs = (prob_file, label_file, pve_file, corrected_file, bias_file,
-               y_file, iy_file, jac_file, params_file)
-    if not any(outputs):
+    volumes = (prob_file, label_file, pve_file, corrected_file, bias_file,
+               y_file, iy_file, jac_file)
+    if not any(volumes) and not params_file:
         raise ValueError("at least one output file is required")
+    template_files = _series_names(template_files, "template_files")
+    _check_outputs(*volumes)
+    if params_file is not None:
+        _check_output(params_file)
 
-    if isinstance(template_files, (str, os.PathLike)):
-        first = os.fspath(template_files)
-        marker = first.rfind("_0_")
-        if marker < 0:
-            raise ValueError("a single template path must contain '_0_'")
-        template_files = [first[:marker + 1] + str(k) + first[marker + 2:]
-                          for k in range(5)]
-    else:
-        template_files = list(template_files)
-        if len(template_files) != 5:
-            raise ValueError("template_files must contain five paths")
+    src, hdr = _nifti_read_float(image_file)
+    src = _first_volume(src, image_file)
+    templates, thdr = _read_series(template_files, 6, 6)
 
     deform_templates = None
-    deform_on = deform is None or bool(deform)
-    if deform_on and (y_file or iy_file or jac_file or resegment):
+    if (deform is None or deform) and (y_file or iy_file or jac_file or resegment):
         if deform_template_files is None:
-            gs = os.fspath(template_files[0])
-            if "_GS_6class" in gs:
-                gs = gs.replace("_GS_6class", "_GS")
-                if os.path.exists(gs):
-                    deform_template_files = gs
+            deform_template_files = _nifti_gs_beside(template_files[0])
         if deform_template_files is None:
             warnings.warn("no Template_*_GS beside the templates: the deformation "
                           "uses the GM and WM of the six-class series, which "
                           "deform less like CAT's (deform_template_files)")
         else:
-            if isinstance(deform_template_files, (str, os.PathLike)):
-                first = os.fspath(deform_template_files)
-                marker = first.rfind("_0_")
-                if marker < 0:
-                    raise ValueError("a single deformation template path must contain '_0_'")
-                deform_template_files = [first[:marker + 1] + str(k) + first[marker + 2:]
-                                         for k in range(5)]
-            elif len(deform_template_files) != 5:
-                raise ValueError("deform_template_files must contain five paths")
-            deform_templates = [nib.load(p).get_fdata(dtype=np.float32)
-                                for p in deform_template_files]
+            deform_templates, _ = _read_series(
+                _series_names(deform_template_files, "deform_template_files"), 2, hdr=thdr)
 
-    img = nib.load(image_file)
-    src = img.get_fdata(dtype=np.float32)
-    template_imgs = [nib.load(path) for path in template_files]
-    templates = [t.get_fdata(dtype=np.float32) for t in template_imgs]
     mask = None
     if mask_file is not None:
-        mask = nib.load(mask_file).get_fdata(dtype=np.float32)
-        mask = (mask != 0) & np.isfinite(mask)
+        mask, other = _nifti_read_float(mask_file)
+        _require_grid(hdr, other, image_file, mask_file)
+        mask = mask[..., 0] != 0
     if isinstance(affine, (str, os.PathLike)):
         affine = np.loadtxt(affine)
 
     res = _vol_unified_seg(
-        src, templates, img.affine, template_imgs[0].affine, mask=mask,
+        src, templates, hdr.vox2world, thdr.vox2world, mask=mask,
         affine=affine, affine_mode=affine_mode, affreg=affreg, ngaus=ngaus,
         samp=samp, bias_model=bias_model, biasfwhm=biasfwhm, biasreg=biasreg,
         bias_levels=bias_levels,
@@ -1410,54 +1375,33 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
         bias=bias_file is not None,
         deformation=y_file is not None or jac_file is not None,
         inverse=iy_file is not None,
+        _report=(params_file, image_file, template_files[0]) if params_file else None,
     )
 
-    def write_bytes(path, data):
-        header = img.header.copy()
-        header.set_data_dtype(np.uint8)
-        image = nib.Nifti1Image(data, img.affine, header)
-        image.header.set_slope_inter(1.0 / 255.0, 0.0)
-        nib.save(image, path)
-
-    def write_deformation(path, field, grid_img, coord_affine):
-        mm = np.einsum("ij,...j->...i", coord_affine[:3, :3], field)
-        mm += coord_affine[:3, 3]
-        image = nib.Nifti1Image(mm[..., np.newaxis, :], grid_img.affine,
-                                grid_img.header.copy())
-        image.header.set_data_dtype(np.float32)
-        image.header.set_intent("vector")
-        nib.save(image, path)
-
+    # in the order of the binary; the headers of the outputs from here on
+    hdr.derived()
+    thdr.derived()
     if prob_file is not None:
-        write_bytes(prob_file, res["prob"])
+        hdr.write_bytes(prob_file, res["prob"])
         res["prob_file"] = prob_file
     if pve_file is not None:
-        write_bytes(pve_file, res["fractions"])
+        hdr.write_bytes(pve_file, res["fractions"])
         res["pve_file"] = pve_file
     for key, path in (("label", label_file), ("corrected", corrected_file),
                       ("bias", bias_file)):
         if path is not None:
-            _save_volume_like(path, res[key], img, dtype=np.float32)
+            hdr.write(path, res[key])
             res[key + "_file"] = path
     if y_file is not None:
-        write_deformation(y_file, res["y"], template_imgs[0], img.affine)
+        thdr.write_deformation(y_file, res["y"], hdr.vox2world)
         res["y_file"] = y_file
     if iy_file is not None:
-        write_deformation(iy_file, res["iy"], img, template_imgs[0].affine)
+        hdr.write_deformation(iy_file, res["iy"], thdr.vox2world)
         res["iy_file"] = iy_file
     if jac_file is not None:
-        _save_volume_like(jac_file, res["jac"], template_imgs[0], dtype=np.float32)
+        thdr.write(jac_file, res["jac"])
         res["jac_file"] = jac_file
     if params_file is not None:
-        params = dict(res["params"], image=os.fspath(image_file),
-                      template=os.fspath(template_files[0]))
-        params["affine"] = np.asarray(params["affine"]).tolist()
-        if params["bias_coef"] is not None:
-            coef = np.asarray(params["bias_coef"])
-            params["bias_dims"] = list(coef.shape)
-            params["bias_coef"] = coef.ravel(order="F").tolist()
-        with open(params_file, "w") as fp:
-            json.dump(params, fp, indent=2)
         res["params_file"] = params_file
     return res
 
@@ -1465,7 +1409,8 @@ def vol_unified_seg(image_file, template_files, prob_file=None, label_file=None,
 # ---------------------------------------------------------------------------
 # CAT_VolLas and CAT_VolPartition
 #
-# These two read and write through libCAT's own NIfTI reader and writer
+# These two, and CAT_VolShoot and CAT_VolUnifiedSeg above, read and write
+# through libCAT's own NIfTI reader and writer
 # (cat_surf._vol._nifti_read_float) instead of nibabel, so that the files
 # are those of the binaries: voxels as the reader returns them (scaled in
 # single precision, non-finite values as 0) and the header as the writer
@@ -1499,6 +1444,39 @@ def _require_grid(hdr, other, image_file, path):
         raise ValueError(f"{image_file} and {path} have the same dimensions "
                          "but lie on different grids (orientation or "
                          "position).")
+
+
+def _series_names(files, what):
+    """The five templates of a series: all of them, or Template_0."""
+    if isinstance(files, (str, os.PathLike)):
+        names = _nifti_series_names(files)
+        if names is None:
+            raise ValueError(f"{what}: a single path must contain '_0_' in its "
+                             "file name")
+        return names
+    files = list(files)
+    if len(files) != 5:
+        raise ValueError(f"{what} must contain five paths")
+    return files
+
+
+def _read_series(files, nmin, nmax=None, hdr=None):
+    """The templates of a series and the header of the first, checked as the
+    binaries check them (``CAT_SegmentIOReadSeries()``): from ``nmin`` to
+    ``nmax`` volumes each, on one grid, that of ``hdr`` if it is given."""
+    templates = []
+    for path in files:
+        data, other = _nifti_read_float(path)
+        if data.shape[3] < nmin or (nmax and data.shape[3] > nmax):
+            raise ValueError(f"{path} holds {data.shape[3]} volumes, not "
+                             f"{'' if nmax else 'at least '}{nmin}.")
+        if hdr is None:
+            hdr = other
+        if (other.shape != hdr.shape or
+                np.abs(other.vox2world - hdr.vox2world).max() > 1e-3):
+            raise ValueError(f"{path} is not on the grid of the templates.")
+        templates.append(data)
+    return templates, hdr
 
 
 def _read_positions(iy_file, hdr, image_file):
@@ -2003,6 +1981,7 @@ __all__ = [
     "vol_smooth",
     "vol_calc",
     "vol_thickness_pbt",
+    "vol_realign",
     "vol_shoot",
     "vol_unified_seg",
     "vol_las",
