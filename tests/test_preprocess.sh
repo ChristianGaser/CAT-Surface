@@ -162,6 +162,25 @@ has "-lesions $tmp/data/.*cat_wmh.nii.gz -wmh $tmp/out/mri/p4sub.nii" || fail "-
 run --no-surf && has "-atlas" && has "-vessels" && ! has " -lh" ||
     fail "the label map depends on whether surfaces follow"
 
+# without the segmentation its options are named, and the atlas of the lesions is not fetched
+run --hemi || fail "--hemi: exit status $?"
+: > "$tmp/data/templates.tsv" # with its manifest the folder is held against the release
+run --no-seg --lesions --rp --atlas CoBra --threads 2 || fail "--no-seg: exit status $?"
+has "surface" && ! has "-report .*CATseg" || fail "--no-seg segments"
+grep -q "without effect.*: --lesions --rp --atlas --threads$" "$tmp/log" ||
+    fail "--no-seg: options without effect are not named"
+[ "$(cat "$SETS")" = "$templates" ] || fail "--no-seg --lesions downloads their atlas"
+rm "$tmp/data/templates.tsv"
+run --no-seg --fast && ! grep -q "without effect" "$tmp/log" || fail "--no-seg warns without need"
+
+for v in 0 0.0 .0 0. 00 -1; do
+    run --min-memory $v && fail "--min-memory $v accepted"
+    grep -q "min-memory needs a positive number" "$tmp/log" || fail "--min-memory $v: another error"
+done
+for v in 0.5 10 6.0; do
+    run --min-memory $v || fail "--min-memory $v refused"
+done
+
 run --networks || fail "--networks: exit status $?"
 [ "$(cat "$SETS")" = "networks_onnx onnxruntime" ] || fail "--networks: other sets downloaded"
 has "-models $tmp/data/networks_onnx -onnxruntime $tmp/data/onnxruntime/" ||
