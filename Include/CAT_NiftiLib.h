@@ -118,7 +118,8 @@ int check_nifti_writable(const nifti_image *nii_ptr);
  * \brief Write double-precision volume data to NIfTI file with type conversion.
  *
  * The file always holds a single 3D volume, also when the template header comes
- * from a 4D file.
+ * from a 4D file.  Values beyond the range of an integer type are written as its
+ * limit.
  *
  * \param output_filename (in) path to output .nii/.nii.gz file
  * \param image           (in) linear array of voxel values (size dim[0]*dim[1]*dim[2])
@@ -136,7 +137,8 @@ int write_nifti_double(const char *output_filename, double image[],
  * \brief Write single-precision volume data to NIfTI file with type conversion.
  *
  * The file always holds a single 3D volume, also when the template header comes
- * from a 4D file.
+ * from a 4D file.  Values beyond the range of an integer type are written as its
+ * limit.
  *
  * \param output_filename (in) path to output .nii/.nii.gz file
  * \param image           (in) linear array of float voxel values

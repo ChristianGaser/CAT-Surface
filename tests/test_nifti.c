@@ -766,6 +766,71 @@ test_writers_keep_the_name(void)
     remove("/tmp/test_nifti_name.img");
 }
 
+/**
+ * \brief Images scaled to an integer type come back as they were.
+ *
+ * The slope of the header is single precision, so with 32 and 64 bit the largest
+ * value of an image was converted to one beyond the range of the type and came
+ * back as the smallest.  An image of one value was divided by a slope of 0.
+ */
+static void
+test_scaled_integers(void)
+{
+    static const int types[] = {DT_UINT8, DT_INT8, DT_UINT16, DT_INT16,
+                                DT_UINT32, DT_INT32, DT_INT64};
+    const char *file = "test_nifti_int.nii";
+    int dims[3] = {NX, NY, NZ};
+    double vox[3] = {1.0, 1.0, 1.0}, img[NVOX], top, worst;
+    float fimg[NVOX], *back;
+    nifti_image *nim;
+    int t, k, i, w, ok;
+
+    for (t = 0; t < (int)(sizeof(types) / sizeof(types[0])); t++)
+    {
+        worst = 0.0;
+        /* k = 0: every voxel is 5; otherwise a ramp from -top to top */
+        for (k = 0; k < 20; k++)
+            for (w = 0; w < 2; w++)
+            {
+                top = 100.0 + 37.123 * k;
+                for (i = 0; i < NVOX; i++)
+                {
+                    fimg[i] = k == 0 ? 5.0f : (float)(top * (2.0 * i / (NVOX - 1) - 1.0));
+                    img[i] = fimg[i];
+                }
+                ok = w ? write_nifti_double(file, img, types[t], 0.0, dims, vox, NULL)
+                       : write_nifti_float(file, fimg, types[t], 0.0, dims, vox, NULL);
+                back = NULL;
+                nim = ok ? read_nifti_float(file, &back, 0) : NULL;
+                MU_ASSERT("a scaled integer image is written and read", nim != NULL);
+                if (!nim)
+                    continue;
+                for (i = 0; i < NVOX; i++)
+                    if (fabs(back[i] - fimg[i]) / top > worst)
+                        worst = fabs(back[i] - fimg[i]) / top;
+                nifti_image_free(nim);
+                free(back);
+            }
+        if (worst > 0.005)
+            printf("  data type %d: error %g of the range\n", types[t], worst);
+        MU_ASSERT("no voxel leaves the range of the type", worst <= 0.005);
+    }
+
+    /* without scaling the limit of the type is written */
+    for (i = 0; i < NVOX; i++)
+        fimg[i] = i % 2 ? 300.0f : -3.0f;
+    back = NULL;
+    nim = NULL;
+    if (write_nifti_float(file, fimg, DT_UINT8, 1.0, dims, vox, NULL))
+        nim = read_nifti_float(file, &back, 0);
+    MU_ASSERT("values beyond uint8 are limited to it",
+              nim != NULL && back[0] == 0.0f && back[1] == 255.0f);
+    if (nim)
+        nifti_image_free(nim);
+    free(back);
+    remove(file);
+}
+
 int main(void)
 {
     MU_RUN_TEST(test_reads_the_file_asked_for);
@@ -778,6 +843,7 @@ int main(void)
     MU_RUN_TEST(test_writes_long_paths);
     MU_RUN_TEST(test_refuses_truncated_files);
     MU_RUN_TEST(test_writers_keep_the_name);
+    MU_RUN_TEST(test_scaled_integers);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
 }

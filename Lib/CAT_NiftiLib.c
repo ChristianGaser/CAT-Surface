@@ -483,12 +483,31 @@ int check_nifti_writable(const nifti_image *nii_ptr)
 }
 
 /**
+ * \brief The value nearest to val that an integer data type can hold.
+ *
+ * Converting a value beyond the range is undefined, and the largest value of
+ * an image scaled to 32 or 64 bit ends there: the single-precision slope of the
+ * header is rounded, so the brightest voxel used to come back as the darkest.
+ *
+ * \param val   (in) value about to be converted
+ * \param range (in) smallest and largest value of the data type
+ * \return val limited to range (NaN is passed on)
+ */
+static double clamp_to_range(double val, const double range[2])
+{
+    if (val < range[0])
+        return range[0];
+    return (val > range[1]) ? range[1] : val;
+}
+
+/**
  * \brief Write double-precision volume data to NIfTI file with type conversion.
  *
  * Exports a 3D volume array (stored as linear double array) to NIfTI format.
  * Converts from double precision to specified output datatype (int8, int16, int32,
  * float32, float64, etc.) with optional slope-based scaling. Automatically scales
- * data range to fit target datatype. If no input header provided, initializes
+ * data range to fit target datatype. Values beyond the range of an integer type
+ * are written as its limit. If no input header provided, initializes
  * default header with given dimensions and voxel sizes. The file always holds a
  * single 3D volume, also when the template header comes from a 4D file.
  *
@@ -613,7 +632,7 @@ int write_nifti_double(const char *output_filename, double image[], int data_typ
         break;
     case DT_INT64:
         dt_range[0] = -9223372036854775808.0;
-        dt_range[1] = 9223372036854775807.0;
+        dt_range[1] = 9223372036854774784.0; /* the largest double below 2^63 */
         break;
     }
 
@@ -623,6 +642,12 @@ int write_nifti_double(const char *output_filename, double image[], int data_typ
         nii_ptr->scl_slope = ((img_range[1] - img_range[0]) /
                               (dt_range[1] - dt_range[0]));
         nii_ptr->scl_inter = img_range[0] - (dt_range[0] * nii_ptr->scl_slope);
+        /* an image of one value has no range: every voxel is stored as 0 */
+        if (img_range[0] == img_range[1])
+        {
+            nii_ptr->scl_slope = 1.0;
+            nii_ptr->scl_inter = img_range[0];
+        }
     }
 
     nii_ptr->datatype = data_type;
@@ -643,7 +668,7 @@ int write_nifti_double(const char *output_filename, double image[], int data_typ
                 val = (double)(image[i] - (float)nii_ptr->scl_inter) / (float)nii_ptr->scl_slope;
             else
                 val = (double)image[i];
-            ((unsigned char *)nii_ptr->data)[i] = round(val);
+            ((unsigned char *)nii_ptr->data)[i] = round(clamp_to_range(val, dt_range));
         }
         break;
     case DT_INT8:
@@ -661,7 +686,7 @@ int write_nifti_double(const char *output_filename, double image[], int data_typ
                 val = (double)(image[i] - (float)nii_ptr->scl_inter) / (float)nii_ptr->scl_slope;
             else
                 val = (double)image[i];
-            ((signed char *)nii_ptr->data)[i] = round(val);
+            ((signed char *)nii_ptr->data)[i] = round(clamp_to_range(val, dt_range));
         }
         break;
     case DT_UINT16:
@@ -679,7 +704,7 @@ int write_nifti_double(const char *output_filename, double image[], int data_typ
                 val = (double)(image[i] - (float)nii_ptr->scl_inter) / (float)nii_ptr->scl_slope;
             else
                 val = (double)image[i];
-            ((unsigned short *)nii_ptr->data)[i] = round(val);
+            ((unsigned short *)nii_ptr->data)[i] = round(clamp_to_range(val, dt_range));
         }
         break;
     case DT_INT16:
@@ -697,7 +722,7 @@ int write_nifti_double(const char *output_filename, double image[], int data_typ
                 val = (double)(image[i] - (float)nii_ptr->scl_inter) / (float)nii_ptr->scl_slope;
             else
                 val = (double)image[i];
-            ((signed short *)nii_ptr->data)[i] = round(val);
+            ((signed short *)nii_ptr->data)[i] = round(clamp_to_range(val, dt_range));
         }
         break;
     case DT_UINT32:
@@ -715,7 +740,7 @@ int write_nifti_double(const char *output_filename, double image[], int data_typ
                 val = (double)(image[i] - (float)nii_ptr->scl_inter) / (float)nii_ptr->scl_slope;
             else
                 val = (double)image[i];
-            ((unsigned int *)nii_ptr->data)[i] = round(val);
+            ((unsigned int *)nii_ptr->data)[i] = round(clamp_to_range(val, dt_range));
         }
         break;
     case DT_INT32:
@@ -733,7 +758,7 @@ int write_nifti_double(const char *output_filename, double image[], int data_typ
                 val = (double)(image[i] - (float)nii_ptr->scl_inter) / (float)nii_ptr->scl_slope;
             else
                 val = (double)image[i];
-            ((signed int *)nii_ptr->data)[i] = round(val);
+            ((signed int *)nii_ptr->data)[i] = round(clamp_to_range(val, dt_range));
         }
         break;
     case DT_INT64:
@@ -751,7 +776,7 @@ int write_nifti_double(const char *output_filename, double image[], int data_typ
                 val = (double)(image[i] - (float)nii_ptr->scl_inter) / (float)nii_ptr->scl_slope;
             else
                 val = (double)image[i];
-            ((long long *)nii_ptr->data)[i] = round(val);
+            ((long long *)nii_ptr->data)[i] = round(clamp_to_range(val, dt_range));
         }
         break;
     case DT_FLOAT32:
@@ -947,7 +972,7 @@ static int write_nifti_float_volumes(const char *output_filename, float image[],
         break;
     case DT_INT64:
         dt_range[0] = -9223372036854775808.0;
-        dt_range[1] = 9223372036854775807.0;
+        dt_range[1] = 9223372036854774784.0; /* the largest double below 2^63 */
         break;
     }
 
@@ -956,6 +981,12 @@ static int write_nifti_float_volumes(const char *output_filename, float image[],
     {
         nii_ptr->scl_slope = ((img_range[1] - img_range[0]) / (dt_range[1] - dt_range[0]));
         nii_ptr->scl_inter = img_range[0] - (dt_range[0] * nii_ptr->scl_slope);
+        /* an image of one value has no range: every voxel is stored as 0 */
+        if (img_range[0] == img_range[1])
+        {
+            nii_ptr->scl_slope = 1.0;
+            nii_ptr->scl_inter = img_range[0];
+        }
     }
 
     nii_ptr->datatype = data_type;
@@ -976,7 +1007,7 @@ static int write_nifti_float_volumes(const char *output_filename, float image[],
                 val = (double)(image[i] - (float)nii_ptr->scl_inter) / (float)nii_ptr->scl_slope;
             else
                 val = (double)image[i];
-            ((unsigned char *)nii_ptr->data)[i] = round(val);
+            ((unsigned char *)nii_ptr->data)[i] = round(clamp_to_range(val, dt_range));
         }
         break;
     case DT_INT8:
@@ -994,7 +1025,7 @@ static int write_nifti_float_volumes(const char *output_filename, float image[],
                 val = (double)(image[i] - (float)nii_ptr->scl_inter) / (float)nii_ptr->scl_slope;
             else
                 val = (double)image[i];
-            ((signed char *)nii_ptr->data)[i] = round(val);
+            ((signed char *)nii_ptr->data)[i] = round(clamp_to_range(val, dt_range));
         }
         break;
     case DT_UINT16:
@@ -1012,7 +1043,7 @@ static int write_nifti_float_volumes(const char *output_filename, float image[],
                 val = (double)(image[i] - (float)nii_ptr->scl_inter) / (float)nii_ptr->scl_slope;
             else
                 val = (double)image[i];
-            ((unsigned short *)nii_ptr->data)[i] = round(val);
+            ((unsigned short *)nii_ptr->data)[i] = round(clamp_to_range(val, dt_range));
         }
         break;
     case DT_INT16:
@@ -1030,7 +1061,7 @@ static int write_nifti_float_volumes(const char *output_filename, float image[],
                 val = (double)(image[i] - (float)nii_ptr->scl_inter) / (float)nii_ptr->scl_slope;
             else
                 val = (double)image[i];
-            ((signed short *)nii_ptr->data)[i] = round(val);
+            ((signed short *)nii_ptr->data)[i] = round(clamp_to_range(val, dt_range));
         }
         break;
     case DT_UINT32:
@@ -1048,7 +1079,7 @@ static int write_nifti_float_volumes(const char *output_filename, float image[],
                 val = (double)(image[i] - (float)nii_ptr->scl_inter) / (float)nii_ptr->scl_slope;
             else
                 val = (double)image[i];
-            ((unsigned int *)nii_ptr->data)[i] = round(val);
+            ((unsigned int *)nii_ptr->data)[i] = round(clamp_to_range(val, dt_range));
         }
         break;
     case DT_INT32:
@@ -1066,7 +1097,7 @@ static int write_nifti_float_volumes(const char *output_filename, float image[],
                 val = (double)(image[i] - (float)nii_ptr->scl_inter) / (float)nii_ptr->scl_slope;
             else
                 val = (double)image[i];
-            ((signed int *)nii_ptr->data)[i] = round(val);
+            ((signed int *)nii_ptr->data)[i] = round(clamp_to_range(val, dt_range));
         }
         break;
     case DT_INT64:
@@ -1084,7 +1115,7 @@ static int write_nifti_float_volumes(const char *output_filename, float image[],
                 val = (double)(image[i] - (float)nii_ptr->scl_inter) / (float)nii_ptr->scl_slope;
             else
                 val = (double)image[i];
-            ((long long *)nii_ptr->data)[i] = round(val);
+            ((long long *)nii_ptr->data)[i] = round(clamp_to_range(val, dt_range));
         }
         break;
     case DT_FLOAT32:
@@ -1140,7 +1171,8 @@ static int write_nifti_float_volumes(const char *output_filename, float image[],
  * Exports a 3D volume array (stored as linear float array) to NIfTI format.
  * Converts from float to specified output datatype. Similar to write_nifti_double
  * but accepts input as single-precision floats. Useful when source data is already
- * float and double conversion overhead should be avoided. The file always holds a
+ * float and double conversion overhead should be avoided. Values beyond the range
+ * of an integer type are written as its limit. The file always holds a
  * single 3D volume, also when the template header comes from a 4D file.
  *
  * \param output_filename (in) path to output .nii/.nii.gz file
