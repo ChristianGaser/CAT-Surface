@@ -1,5 +1,6 @@
 #include "minunit.h"
 #include "CAT_Calc.h"
+#include "CAT_Math.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -360,6 +361,27 @@ static void test_null_arguments(void)
     MU_ASSERT("evaluating NULL yields NaN", isnan(CAT_CalcEval(NULL, NULL)));
 }
 
+/* Pairs that are left out must not count as values either: 600 zeros before 400
+   pairs turned a correlation of -1 into a positive one. */
+static void
+test_corrcoef_excludes_zeros(void)
+{
+    double x[1000], y[1000];
+    int i;
+
+    for (i = 0; i < 1000; i++)
+    {
+        x[i] = i < 600 ? 0.0 : i;
+        y[i] = i < 600 ? 0.0 : 5000.0 - 2.0 * i;
+    }
+    MU_ASSERT("excluded pairs do not change the correlation",
+              fabs(get_corrcoef(x, y, 1000, 1, DT_FLOAT64) + 1.0) < 1e-9);
+    MU_ASSERT("... which is that of the other pairs",
+              fabs(get_corrcoef(x + 600, y + 600, 400, 0, DT_FLOAT64) + 1.0) < 1e-9);
+    MU_ASSERT("with them it is another one",
+              get_corrcoef(x, y, 1000, 0, DT_FLOAT64) > 0.5);
+}
+
 int main(void)
 {
     MU_RUN_TEST(test_arithmetic);
@@ -377,6 +399,7 @@ int main(void)
     MU_RUN_TEST(test_parse_errors);
     MU_RUN_TEST(test_error_message_is_useful);
     MU_RUN_TEST(test_null_arguments);
+    MU_RUN_TEST(test_corrcoef_excludes_zeros);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
 }
