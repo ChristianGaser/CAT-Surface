@@ -400,6 +400,7 @@ int CAT_VolSheetness(const float *src, float *sheetness, float *normal,
         if (!own_normal)
         {
             free(work);
+            free(sgn);
             return -2;
         }
         normal = own_normal;

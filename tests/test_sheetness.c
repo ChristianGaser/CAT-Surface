@@ -9,6 +9,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#ifdef __linux__
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 #define N 24
 #define IDX(x, y, z) ((x) + (y) * N + (z) * N * N)
@@ -1080,6 +1084,50 @@ static void test_oriented_median_matches_reference(void)
     free(mask);
 }
 
+/** \brief Without memory for the normals everything else is released.
+ *
+ * The address space is limited, so that the working copy and the signs of
+ * 400^3 voxels fit and the normals do not, until the limit is lifted again.
+ * Linux only, and not under a sanitizer, which reserves terabytes. */
+static void
+test_sheetness_out_of_memory(void)
+{
+#ifdef __linux__
+    const size_t n = (size_t)400 * 400 * 400;
+    int dims[3] = {400, 400, 400}, k, rc = 0;
+    double vx[3] = {1.0, 1.0, 1.0};
+    float none = 0.0f; /* nothing is read or written before the memory is there */
+    CAT_SheetnessOpts opts;
+    struct rlimit old, lim;
+    unsigned long pages = 0;
+    FILE *fp = fopen("/proc/self/statm", "r");
+    void *p;
+
+    if (fp)
+    {
+        if (fscanf(fp, "%lu", &pages) != 1)
+            pages = 0;
+        fclose(fp);
+    }
+    if (!pages || pages > (1UL << 24) || getrlimit(RLIMIT_AS, &old))
+        return;
+    lim = old;
+    lim.rlim_cur = (rlim_t)pages * sysconf(_SC_PAGESIZE) + 8 * n;
+    if (setrlimit(RLIMIT_AS, &lim))
+        return;
+    CAT_SheetnessOptionsInit(&opts);
+    opts.signed_response = 1;
+    opts.skeletonize = 1;
+    for (k = 0; k < 5; k++)
+        rc += CAT_VolSheetness(&none, &none, NULL, NULL, dims, vx, &opts);
+    p = malloc(5 * n); /* as much as each of the calls had */
+    setrlimit(RLIMIT_AS, &old);
+    MU_ASSERT("sheetness without memory for the normals fails", rc == 5 * -2);
+    MU_ASSERT("... and releases the rest", p != NULL);
+    free(p);
+#endif
+}
+
 int main(void)
 {
     MU_RUN_TEST(test_eigen_diagonal);
@@ -1089,6 +1137,7 @@ int main(void)
     MU_RUN_TEST(test_sheetness_normalize);
     MU_RUN_TEST(test_sheetness_skeleton);
     MU_RUN_TEST(test_sheetness_signed);
+    MU_RUN_TEST(test_sheetness_out_of_memory);
     MU_RUN_TEST(test_sulcal_barrier);
     MU_RUN_TEST(test_barrier_reference);
     MU_RUN_TEST(test_oriented_median_preserves_sheet);
