@@ -504,7 +504,7 @@ int main(int argc, char *argv[])
                     value = 0.0;
                 if (map_func == F_MULTI) {
                     values2d[i][j] = (value < frange[0]) ? frange[0] : value;
-                    values2d[i][j] = (value > frange[1]) ? frange[1] : value;
+                    values2d[i][j] = (value > frange[1]) ? frange[1] : values2d[i][j];
                 }
 
                 val_array[j] = value;
@@ -557,15 +557,6 @@ int main(int argc, char *argv[])
             for (j = 0; j < n_labels; j++)
                 fprintf(fp, ",%g", roi_values[j]);
             fprintf(fp, "\n");
-        }
-
-        /* read source and target sphere and annotation file if defined */
-        if (sphere_src_file && sphere_trg_file && annot_file)
-        {
-
-            if (output_values_any_format(output_values_file, n_labels,
-                             roi_values, TYPE_DOUBLE) != OK)
-                exit(EXIT_FAILURE);
         }
         else if (map_func == F_MULTI)
         {
@@ -647,7 +638,12 @@ int main(int argc, char *argv[])
         if (atable)
             free(atable);
         free(roi_values);
-        fclose(fp);
+        i = ferror(fp);
+        if (fclose(fp) != 0 || i)
+        {
+            fprintf(stderr, "Cannot write %s.\n", output_values_file);
+            exit(EXIT_FAILURE);
+        }
     }
 
     free(values);
