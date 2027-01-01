@@ -5976,6 +5976,7 @@ unified_seg(const float *src, const int dims[3], const double mat[16],
         for (k = 0; k < (int)(sizeof(val) / sizeof(val[0])); k++)
             if (!isfinite(val[k])) return 1;
     }
+    if (!(S.o.shoot.lowres > 0)) return 1;
     /* one refinement per shooting level after the first */
     if (S.o.bias_levels < 0 || S.o.bias_levels >= NLEV) return 1;
     if (S.o.skullstripped < -1 || S.o.skullstripped > 1) return 1;

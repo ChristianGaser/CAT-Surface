@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "CAT_GeodesicShoot.h"
+#include "spm_shoot.h"
 
 /*
  * Geodesic shooting on an analytic phantom.
@@ -858,13 +859,32 @@ test_invalid(void)
         }
         o.nits = 64;
     }
+    {
+        /* it divided by the resolution of the first level, whatever that was */
+        const double lowres[] = {0.0, -2.5, NAN, INFINITY, 1e-9, 1e4};
+        float a = 0.0f;
+        const float *cls[2] = {&a, &a}, *t[CAT_SHOOT_NTEMPLATES] = {&a, &a, &a, &a, &a};
+        int k;
+        for (k = 0; k < (int)(sizeof(lowres) / sizeof(lowres[0])); k++)
+        {
+            o.lowres = lowres[k];
+            MU_ASSERT("invalid: a coarsest resolution without a grid",
+                      CAT_VolShoot(cls, 2, dims, M, NULL, t, dims, M, 1.5, NULL, &o, y, NULL,
+                                   NULL, NULL) == 1);
+        }
+        o.lowres = 2.5;
+    }
     o.regstr = 2.0;
     {
         float a = 0.0f;
         const float *cls[2] = {&a, &a}, *t[CAT_SHOOT_NTEMPLATES] = {&a, &a, &a, &a, &a};
+        const int threads = spm_shoot_get_threads();
+        o.n_threads = threads + 2;
         MU_ASSERT("invalid: regstr 2 is not supported",
                   CAT_VolShoot(cls, 2, dims, M, NULL, t, dims, M, 1.5, NULL, &o, y, NULL,
                                NULL, NULL) == 1);
+        MU_ASSERT("invalid: the threads of the primitives are as before",
+                  spm_shoot_get_threads() == threads);
     }
 }
 

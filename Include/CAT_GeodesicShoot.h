@@ -49,7 +49,8 @@ typedef struct
                           every level at the template resolution */
     int nits;        /**< maximum number of Gauss-Newton iterations (64) */
     double ll1th;    /**< base of the level-switch threshold (0.001) */
-    double lowres;   /**< coarsest registration resolution in mm (2.5) */
+    double lowres;   /**< coarsest registration resolution in mm (2.5), above 0;
+                          not used with regstr 4 */
     double reg_scale; /**< factor on CAT's regularisation (0.5; CAT: 1);
                            smaller values allow more local deformation */
     int hydro;       /**< separate very large ventricles as their own class,

@@ -17,6 +17,7 @@
  * Copyright Christian Gaser, University of Jena.
  */
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2112,7 +2113,8 @@ shoot_run(const float *const cls[], int n_cls, const int dims[3],
     nii2spm(tmat, tmpM);
     if (affine) memcpy(Aff, affine, sizeof(Aff));
     else m4_eye(Aff);
-    if (m4_inv(M0, iM0) || m4_inv(Aff, iAff)) return 1;
+    ret = 1; /* until the grids are known to be valid */
+    if (m4_inv(M0, iM0) || m4_inv(Aff, iAff)) goto done;
 
     /* regsetup */
     tmpres = fabs(tmpM[0]);
@@ -2133,7 +2135,7 @@ shoot_run(const float *const cls[], int n_cls, const int dims[3],
         ll1th = 0.0010 + 0.10 * (1 - opts.regstr);
     }
     else
-        return 1;
+        goto done;
 
     /* tmpbb, getmm and the per-level matrices of run_Shooting */
     {
@@ -2169,7 +2171,7 @@ shoot_run(const float *const cls[], int n_cls, const int dims[3],
     }
     {
         double itmpM[16];
-        if (m4_inv(tmpM, itmpM)) return 1;
+        if (m4_inv(tmpM, itmpM)) goto done;
         for (c = 0; c < 8; c++)
             for (i = 0; i < 4; i++)
                 vxtpm[i][c] = itmpM[i * 4 + 0] * mmtmp[0][c] + itmpM[i * 4 + 1] * mmtmp[1][c] +
@@ -2187,17 +2189,22 @@ shoot_run(const float *const cls[], int n_cls, const int dims[3],
     {
         size_t nl;
         for (j = 0; j < 3; j++)
-            L[i].rd[j] = (int)floor(tdims[j] * tmpres / regres / resfac[i]);
+        {
+            /* no grid: opts.lowres is not above 0, or beyond the templates */
+            const double size = floor(tdims[j] * tmpres / regres / resfac[i]);
+            if (!(size >= 1.0 && size <= SHRT_MAX)) goto done;
+            L[i].rd[j] = (int)size;
+        }
         L[i].res = resfac[i] * regres;
         L[i].rred = (regres / resfac[i]) / vx_vol;
         voxel_corners(L[i].rd, vx3rr);
         if (mrdivide48(vxtpm, vx3rr, L[i].Mads) || mrdivide48(Q, vx3rr, L[i].Mrregs))
-            return 1;
+            goto done;
         if (i == 0) m4_eye(L[i].Mys);
         else
         {
             double iprev[16];
-            if (m4_inv(L[i - 1].Mads, iprev)) return 1;
+            if (m4_inv(L[i - 1].Mads, iprev)) goto done;
             m4_mul(L[i].Mads, iprev, L[i].Mys);
         }
         nl = (size_t)L[i].rd[0] * L[i].rd[1] * L[i].rd[2];
@@ -2206,14 +2213,23 @@ shoot_run(const float *const cls[], int n_cls, const int dims[3],
     }
     if (L[NLEV - 1].rd[0] != tdims[0] || L[NLEV - 1].rd[1] != tdims[1] ||
         L[NLEV - 1].rd[2] != tdims[2])
-        return 1;
+        goto done;
+    ret = 0;
 
     /* the schedule of the regularisation and of the Euler steps */
+    nits = (opts.regstr != 4) ? opts.nits : 24;
+    sched = (double *)malloc(sizeof(double) * ((size_t)nits + 1));
+    eul_its = (int *)malloc(sizeof(int) * (size_t)nits);
+    tmpl_no = (int *)malloc(sizeof(int) * ((size_t)nits + 1));
+    if (!sched || !eul_its || !tmpl_no)
+    {
+        ret = 2;
+        goto done;
+    }
     if (opts.regstr != 4)
     {
         int onits = 24, nn;
         double lam = 0.25, inter = 32, smin, smax, sch[24], step;
-        nits = opts.nits;
         for (i = 0; i < onits; i++) sch[i] = (inter - 1) * exp(-lam * i) + 1;
         smin = sch[onits - 1];
         smax = sch[0];
@@ -2221,7 +2237,6 @@ shoot_run(const float *const cls[], int n_cls, const int dims[3],
         /* interp1(sched, 1:(numel-1)/(nits-1):numel) */
         step = (double)(onits - 1) / (nits - 1);
         nn = (int)floor((onits - 1) / step + 1e-10) + 1;
-        sched = (double *)malloc(sizeof(double) * (nn + 1));
         for (i = 0; i < nn; i++)
         {
             /* linear interpolation of sch at the 1-based position xi */
@@ -2232,26 +2247,20 @@ shoot_run(const float *const cls[], int n_cls, const int dims[3],
             else
                 sched[i] = sch[lo - 1] + (sch[lo] - sch[lo - 1]) * (xi - lo);
         }
-        eul_its = (int *)malloc(sizeof(int) * nits);
         for (i = 0; i < nits; i++)
             eul_its[i] = (int)round(i * (8 - 0.5001) / (nits - 1) + 1);
         nits = nn - 1;
-        tmpl_no = (int *)malloc(sizeof(int) * (nits + 1));
         for (i = 0; i < nits; i++)
             tmpl_no[i] = (int)floor((double)i / (nits - 1) * (NLEV - 0.51)) + 1;
     }
     else
     {
         double s_end;
-        nits = 24;
-        sched = (double *)malloc(sizeof(double) * (nits + 1));
         for (i = 0; i <= nits; i++) sched[i] = (32 - 1) * exp(-0.5 * i) + 1;
         s_end = sched[nits];
         for (i = 0; i <= nits; i++) sched[i] /= s_end;
-        eul_its = (int *)malloc(sizeof(int) * nits);
         for (i = 0; i < nits; i++)
             eul_its[i] = (int)round(i * (8 - 0.5001) / (nits - 1) + 1);
-        tmpl_no = (int *)malloc(sizeof(int) * (nits + 1));
         for (i = 0; i < nits; i++)
             tmpl_no[i] = (int)round((double)i / (nits - 1) * (NLEV - 0.51)) + 1;
     }

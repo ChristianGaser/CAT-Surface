@@ -1035,6 +1035,11 @@ test_invalid(void)
               CAT_UnifiedSeg(img, dims, M, t, tdims, Mt, NULL, NULL, &o, prob, NULL, NULL, NULL, NULL,
                              NULL, NULL, NULL, NULL) == 1);
     phantom_options(&o);
+    o.shoot.lowres = 0.0;
+    MU_ASSERT("a shooting without a coarsest resolution is refused",
+              CAT_UnifiedSeg(img, dims, M, t, tdims, Mt, NULL, NULL, &o, prob, NULL, NULL, NULL, NULL,
+                             NULL, NULL, NULL, NULL) == 1);
+    phantom_options(&o);
     o.affreg = 99;
     MU_ASSERT("an unknown regularisation of the affine is refused",
               CAT_UnifiedSeg(img, dims, M, t, tdims, Mt, NULL, NULL, &o, prob, NULL, NULL, NULL, NULL,
