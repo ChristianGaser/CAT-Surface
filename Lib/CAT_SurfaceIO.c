@@ -312,6 +312,20 @@ fopen_reported(const char *path, const char *mode)
     return fp;
 }
 
+/* fclose() of a file that was written: ERROR if anything of it could not be
+   stored.  A full disk often shows only here, when the buffer is written. */
+static Status
+close_written(FILE *fp, const char *path)
+{
+    int failed = ferror(fp);
+
+    if (fclose(fp) != 0)
+        failed = 1;
+    if (failed)
+        fprintf(stderr, "Cannot write %s.\n", path);
+    return failed ? ERROR : OK;
+}
+
 /* Every face index must name one of the mesh's points.  The readers call
    this before compute_polygon_normals(), which dereferences them, so one bad
    index in a file is an error instead of an out-of-bounds read. */
@@ -825,8 +839,7 @@ int output_oogl(char *file, File_formats format, int n_objects,
         fprintf(fp, "\n");
     }
     fprintf(fp, "\n");
-    fclose(fp);
-    return (OK);
+    return (close_written(fp, file));
 }
 
 /**
@@ -1224,8 +1237,11 @@ int output_gifti(char *fname, File_formats format, int n_objects,
         }
     }
 
-    if (fdat)
-        fclose(fdat);
+    if (fdat && close_written(fdat, dat_fname) != OK)
+    {
+        gifti_free_image(image);
+        return (ERROR);
+    }
 
     /* ------------------------------------------------------------ */
     /* GIFTI compliance check                                       */
@@ -1234,8 +1250,6 @@ int output_gifti(char *fname, File_formats format, int n_objects,
     if (valid == 0)
     {
         fprintf(stderr, "output_gifti: GIFTI file %s is invalid!\n", out_name);
-        if (fdat)
-            fclose(fdat);
         gifti_free_image(image);
         return (ERROR);
     }
@@ -1448,8 +1462,11 @@ int output_gifti_curv(char *fname, int nvertices, double *data)
             free(shape->data);
             shape->data = NULL;
         }
-        if (fdat)
-            fclose(fdat);
+        if (fdat && close_written(fdat, dat_fname) != OK)
+        {
+            gifti_free_image(image);
+            return -1;
+        }
 
         if (gifti_write_image(image, out_name, 0))
         {
@@ -2215,7 +2232,7 @@ int input_gifti_mesh_and_texture(char *file, File_formats *format,
  * \param format      (in) unused; FreeSurfer surfaces are always binary
  * \param n_objects   (in) number of objects in object_list (only the first is written)
  * \param object_list (in) objects; the first must be POLYGONS
- * \return OK on success
+ * \return OK on success; ERROR on write failure
  */
 int output_freesurfer(char *file, File_formats format, int n_objects,
                       object_struct *object_list[])
@@ -2252,8 +2269,7 @@ int output_freesurfer(char *file, File_formats format, int n_objects,
         for (n = 0; n < 3; n++)
             fwriteInt(polygons->indices[POINT_INDEX(polygons->end_indices, i, n)], fp);
 
-    fclose(fp);
-    return (OK);
+    return (close_written(fp, file));
 }
 
 /**
@@ -2262,7 +2278,7 @@ int output_freesurfer(char *file, File_formats format, int n_objects,
  * \param fname     (in) output file name
  * \param nvertices (in) number of values
  * \param data      (in) values, stored as float
- * \return OK on success
+ * \return OK on success; ERROR on write failure
  */
 int output_freesurfer_curv(char *fname, int nvertices, double *data)
 {
@@ -2282,9 +2298,8 @@ int output_freesurfer_curv(char *fname, int nvertices, double *data)
         f = data[k];
         fwriteFloat(f, fp);
     }
-    fclose(fp);
 
-    return (OK);
+    return (close_written(fp, fname));
 }
 
 /**
@@ -2414,13 +2429,15 @@ int input_freesurfer(char *file, File_formats *format, int *n_objects,
  * \param file         (in)  path to FreeSurfer curv file
  * \param vnum         (out) number of vertices
  * \param input_values (out) allocated array of per-vertex data
- * \return OK on success; ERROR on file read failure
+ * \return OK on success; ERROR on file read failure, also for a file that holds
+ *         fewer values than its header says
  */
 int input_freesurfer_curv(char *file, int *vnum, double **input_values)
 {
     FILE *fp;
-    int i, magic, fnum, vals_per_vertex;
-    double value;
+    int i, magic, n, vals_per_vertex;
+    long size, pos;
+    double *values;
 
     *vnum = 0;
 
@@ -2434,28 +2451,46 @@ int input_freesurfer_curv(char *file, int *vnum, double **input_values)
     if (magic != NEW_VERSION_MAGIC_NUMBER)
     {
         fprintf(stderr, "MAGIC_NUMBER %d not yet prepared.\n", magic);
+        fclose(fp);
         return (ERROR);
     }
-    else
+
+    /* read # of vertices and faces */
+    n = freadInt(fp);
+    (void)freadInt(fp);
+    vals_per_vertex = freadInt(fp);
+    if (vals_per_vertex != 1)
     {
-        /* read # of vertices and faces */
-        *vnum = freadInt(fp);
-        fnum = freadInt(fp);
-        vals_per_vertex = freadInt(fp);
-        if (vals_per_vertex != 1)
-        {
-            fprintf(stderr, "Only one value per vertex allowed.\n");
-            return (ERROR);
-        }
-        ALLOC(*input_values, *vnum);
-        for (i = 0; i < *vnum; i++)
-        {
-            value = freadFloat(fp);
-            (*input_values)[i] = value;
-        }
+        fprintf(stderr, "Only one value per vertex allowed.\n");
+        fclose(fp);
+        return (ERROR);
     }
 
+    /* 4 bytes per vertex follow the header */
+    size = file_size(fp);
+    pos = ftell(fp);
+    if (n <= 0 || (size >= 0 && pos >= 0 && 4.0 * n > (double)(size - pos)))
+    {
+        fprintf(stderr, "input_freesurfer_curv: %s declares %d values, "
+                        "which the file does not hold.\n",
+                file, n);
+        fclose(fp);
+        return (ERROR);
+    }
+    ALLOC(values, n);
+    for (i = 0; i < n; i++)
+        values[i] = freadFloat(fp);
+    if (feof(fp) || ferror(fp))
+    {
+        fprintf(stderr, "input_freesurfer_curv: %s is truncated.\n", file);
+        FREE(values);
+        fclose(fp);
+        return (ERROR);
+    }
     fclose(fp);
+
+    *vnum = n;
+    *input_values = values;
     return (OK);
 }
 
@@ -2704,7 +2739,7 @@ output_values_any_format(const char *file, int n_values, void *values, int flag)
                 fprintf(fp, "%d\n", r[i]);
         }
 
-        fclose(fp);
+        status = close_written(fp, file);
     }
     else if (filename_extension_matches((char *)file, "gii") ||
              filename_extension_matches((char *)file, "dat"))
@@ -3043,7 +3078,5 @@ int write_annotation_table(char *file, int n_array, int *array, int n_labels, AT
         fwriteInt(0, fp);
     }
 
-    fclose(fp);
-
-    return (OK);
+    return (close_written(fp, file));
 }

@@ -2,6 +2,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #include "CAT_SurfaceIO.h"
 
@@ -208,11 +211,152 @@ test_annotation(void)
     remove(file);
 }
 
+/** \brief Write a FreeSurfer curvature file that declares n_values and holds n_write. */
+static void
+write_curv(const char *file, int n_values, int n_write)
+{
+    unsigned char magic[3] = {0xff, 0xff, 0xff};
+    FILE *fp = fopen(file, "wb");
+    int i;
+
+    fwrite(magic, 1, 3, fp);
+    put_int(fp, n_values);
+    put_int(fp, 0);
+    put_int(fp, 1);
+    for (i = 0; i < n_write; i++)
+        put_float(fp, (float)(i + 1));
+    fclose(fp);
+}
+
+static void
+test_freesurfer_curv(void)
+{
+    const char *file = "test_readers_curv.thickness";
+    double *values = NULL;
+    int n = -7;
+
+    write_curv(file, 100, 100);
+    MU_ASSERT("a complete curvature file is read",
+              input_values_any_format((char *)file, &n, &values) == OK &&
+              n == 100 && values[0] == 1.0 && values[99] == 100.0);
+    free(values);
+
+    values = NULL;
+    write_curv(file, 100, 40);
+    MU_ASSERT("fewer values than declared are an error, not zeros",
+              input_values_any_format((char *)file, &n, &values) == ERROR);
+    MU_ASSERT("... and nothing is returned", n == 0 && values == NULL);
+    write_curv(file, -3, 40);
+    MU_ASSERT("a negative count is an error",
+              input_values_any_format((char *)file, &n, &values) == ERROR && n == 0);
+    write_curv(file, 2147483647, 40);
+    MU_ASSERT("a count the file cannot hold is an error",
+              input_values_any_format((char *)file, &n, &values) == ERROR && n == 0);
+    remove(file);
+}
+
+/** \brief A new tetrahedron mesh; n_faces 0 leaves it without faces. */
+static object_struct *
+new_tetrahedron(int n_faces)
+{
+    static const float v[4][3] = {{0, 0, 0}, {10, 0, 0}, {0, 10, 0}, {0, 0, 10}};
+    static const int f[4][3] = {{0, 2, 1}, {0, 1, 3}, {0, 3, 2}, {1, 2, 3}};
+    object_struct *object = create_object(POLYGONS);
+    polygons_struct *p = get_polygons_ptr(object);
+    int i, j;
+
+    initialize_polygons(p, WHITE, NULL);
+    p->n_points = 4;
+    p->n_items = n_faces;
+    ALLOC(p->points, 4);
+    ALLOC(p->normals, 4);
+    ALLOC(p->end_indices, 4);
+    ALLOC(p->indices, 12);
+    for (i = 0; i < 4; i++)
+    {
+        fill_Point(p->points[i], v[i][0], v[i][1], v[i][2]);
+        fill_Vector(p->normals[i], 0.0, 0.0, 1.0);
+        p->end_indices[i] = 3 * (i + 1);
+        for (j = 0; j < 3; j++)
+            p->indices[3 * i + j] = f[i][j];
+    }
+    return object;
+}
+
+/**
+ * \brief A mesh GIFTI does not allow is refused once the .dat file is closed.
+ *
+ * The .dat file was closed a second time on that path.
+ */
+static void
+test_gifti_external_data(void)
+{
+    object_struct *object = new_tetrahedron(4);
+
+    MU_ASSERT("a mesh is written with external data",
+              output_graphics_any_format("test_readers_ext.dat", ASCII_FORMAT, 1,
+                                         &object, NULL) == OK);
+    delete_object(object);
+    object = new_tetrahedron(0);
+    MU_ASSERT("a mesh without faces is an error",
+              output_graphics_any_format("test_readers_ext.dat", ASCII_FORMAT, 1,
+                                         &object, NULL) != OK);
+    get_polygons_ptr(object)->n_items = 4; /* or its arrays are not released */
+    delete_object(object);
+    remove("test_readers_ext.dat");
+    remove("test_readers_ext.gii");
+}
+
+/** \brief The writers return an error if the disk is full. */
+static void
+test_full_disk(void)
+{
+#if !defined(_WIN32)
+    static const char *const surfaces[] = {"test_readers_full.off", "test_readers_full"};
+    static const char *const values[] = {"test_readers_full.txt", "test_readers_full"};
+    const char *annot = "test_readers_full.annot";
+    object_struct *object;
+    double v[4] = {1, 2, 3, 4};
+    int label[4] = {1, 1, 1, 1}, i;
+
+    /* Linux has a device that is always full; macOS has none */
+    if (access("/dev/full", W_OK) != 0)
+    {
+        printf("  no /dev/full, skipped\n");
+        return;
+    }
+    object = new_tetrahedron(4);
+    for (i = 0; i < 2; i++)
+    {
+        remove(surfaces[i]);
+        MU_ASSERT("link to the full device", symlink("/dev/full", surfaces[i]) == 0);
+        MU_ASSERT("a surface that does not fit is an error",
+                  output_graphics_any_format((char *)surfaces[i], ASCII_FORMAT, 1,
+                                             &object, NULL) == ERROR);
+        remove(surfaces[i]);
+        remove(values[i]);
+        MU_ASSERT("link to the full device", symlink("/dev/full", values[i]) == 0);
+        MU_ASSERT("values that do not fit are an error",
+                  output_values_any_format(values[i], 4, v, TYPE_DOUBLE) == ERROR);
+        remove(values[i]);
+    }
+    remove(annot);
+    MU_ASSERT("link to the full device", symlink("/dev/full", annot) == 0);
+    MU_ASSERT("an annotation that does not fit is an error",
+              write_annotation_table((char *)annot, 4, label, 0, NULL) == ERROR);
+    remove(annot);
+    delete_object(object);
+#endif
+}
+
 int main(void)
 {
     MU_RUN_TEST(test_freesurfer_surface);
     MU_RUN_TEST(test_off_surface);
     MU_RUN_TEST(test_annotation);
+    MU_RUN_TEST(test_freesurfer_curv);
+    MU_RUN_TEST(test_gifti_external_data);
+    MU_RUN_TEST(test_full_disk);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
 }
