@@ -15,7 +15,10 @@ Usage
     CAT_BUILD_DIR=/path/to/CAT-Surface pip install ./cat_surface_cython
     python cat_surface_cython/tests/smoke_test.py
 """
+import importlib
+import json
 import os
+import pkgutil
 import sys
 import tempfile
 import traceback
@@ -60,7 +63,7 @@ def test_api_surface():
     # Importing the package pulls in every extension module; name them
     # explicitly so a failure says which one broke.
     for mod in ("_io", "_surf", "_vol", "_convert", "_volume", "_bbreg",
-                "_vol2surf", "_spherical_demon", "_chain"):
+                "_vol2surf", "_spherical_demon", "_chain", "_segment"):
         try:
             __import__(f"cat_surf.{mod}")
             ok = True
@@ -68,6 +71,23 @@ def test_api_surface():
             ok = False
             print(f"       {exc}")
         check(f"cat_surf.{mod} imports", ok)
+
+    # What an extension module defines without an underscore is public, and a
+    # name that __all__ lacks is found by nobody.  _convert and _volume are
+    # only there for the others.
+    def defined(module):
+        return {n for n, o in vars(module).items()
+                if not n.startswith("_") and callable(o) and o.__module__ == module.__name__}
+
+    public = set()
+    for info in pkgutil.iter_modules(cat_surf.__path__):
+        if info.name not in ("cli", "_convert", "_volume"):
+            public |= defined(importlib.import_module(f"cat_surf.{info.name}"))
+    missing = sorted((public | defined(cat_surf)) - set(cat_surf.__all__))
+    check("every public name of the extension modules is in cat_surf.__all__",
+          len(public) > 50 and not missing, str(missing))
+    missing = sorted(defined(cli) - set(cli.__all__))
+    check("every mirror is in cat_surf.cli.__all__", not missing, str(missing))
 
 
 # ---------------------------------------------------------------------------
@@ -1086,13 +1106,13 @@ def test_vol_shoot():
           np.array_equal(results[0]["y"], results[1]["y"], equal_nan=True) and
           np.array_equal(results[0]["iy"], results[1]["iy"], equal_nan=True))
 
-    for nits in (1, 2):
+    for bad in (dict(nits=1), dict(nits=2), dict(lowres=0.0)):
         try:
             cat_surf.vol_shoot(gm, wm, [template] * 5, mat, template_mat,
-                               affine=affine, nits=nits, n_threads=1)
-            check(f"nits={nits} is rejected", False)
+                               affine=affine, n_threads=1, **bad)
+            check(f"{bad} is rejected", False)
         except ValueError:
-            check(f"nits={nits} is rejected", True)
+            check(f"{bad} is rejected", True)
 
 
 # ---------------------------------------------------------------------------
@@ -1411,18 +1431,19 @@ def test_vol_unified_seg():
         raised = True
     check("an image without data is a RuntimeError", raised)
 
-    try:
-        import nibabel as nib
-    except ImportError:
-        print("  SKIP nibabel not installed: file-based mirror not tested")
-        return
+    # the mirror of CAT_VolUnifiedSeg, with the files the binary writes
     with tempfile.TemporaryDirectory() as tmp:
+        # a folder with the name of the series is none of it
+        folder = os.path.join(tmp, "study_0_GS_6class")
+        os.mkdir(folder)
         img_file = os.path.join(tmp, "image.nii")
-        nib.save(nib.Nifti1Image(image, mat), img_file)
-        tpl_files = []
+        _write_nifti_nd(img_file, image, mat)
+        tpl_files = [os.path.join(folder, f"Template_{k}_GS_6class.nii") for k in range(5)]
         for k, t in enumerate(templates):
-            tpl_files.append(os.path.join(tmp, f"Template_{k}_GS.nii"))
-            nib.save(nib.Nifti1Image(t, mat), tpl_files[-1])
+            _write_nifti_nd(tpl_files[k], t, mat)
+            # CAT's series beside it: other templates, so another deformation
+            _write_nifti_nd(os.path.join(folder, f"Template_{k}_GS.nii"),
+                            templates[max(k - 1, 0)][..., :2], mat)
         out = {n: os.path.join(tmp, n + ".nii") for n in
                ("prob", "label", "pve", "corrected", "y", "iy", "jac")}
         params_file = os.path.join(tmp, "seg8.json")
@@ -1430,27 +1451,63 @@ def test_vol_unified_seg():
             img_file, tpl_files[0], prob_file=out["prob"], label_file=out["label"],
             pve_file=out["pve"], corrected_file=out["corrected"], y_file=out["y"],
             iy_file=out["iy"], jac_file=out["jac"], params_file=params_file, **kw)
-        pf = nib.load(out["prob"])
+        pf = _read_nifti(out["prob"])
         check("the mirror writes the class maps of the array API",
-              np.array_equal(np.asarray(pf.dataobj.get_unscaled()), prob) and
-              abs(pf.dataobj.slope - 1.0 / 255.0) < 1e-9)
+              np.array_equal(pf["data"], prob) and
+              abs(pf["scaling"][0] - 1.0 / 255.0) < 1e-9)
         check("the mirror writes the label map of the array API",
-              np.array_equal(nib.load(out["label"]).get_fdata(dtype=np.float32),
-                             res["label"]))
-        check("the mirror writes deformations in SPM's layout",
-              nib.load(out["y"]).shape == shape + (1, 3) and
-              nib.load(out["iy"]).shape == shape + (1, 3))
-        import json
-        with open(params_file) as fp:
+              np.array_equal(_read_nifti(out["label"])["data"], res["label"]))
+        gs = [templates[max(k - 1, 0)][..., :2] for k in range(5)]
+        ref = cat_surf.vol_shoot(gm, wm, gs, mat, mat, affine=p["affine"],
+                                 regstr=0.5, reg_scale=1.0, n_threads=2)
+        y = _read_nifti(out["y"])["data"]
+        check("the mirror writes the deformation in mm in SPM's layout, onto "
+              "CAT's templates beside the six-class ones",
+              y.shape == shape + (1, 3) and
+              np.allclose(y[..., 0, :], ref["y"] * np.diag(mat)[:3] + mat[:3, 3], atol=1e-3) and
+              not np.allclose(ref["y"], res["y"], atol=1e-3) and
+              _read_nifti(out["iy"])["data"].shape == shape + (1, 3))
+        with open(params_file, encoding="utf-8") as fp:
             js = json.load(fp)
-        check("the mirror writes the parameters as JSON",
-              js["mn"] == p["mn"] and js["bias_dims"] == list(p["bias_coef"].shape))
-        try:
-            cli.vol_unified_seg(img_file, tpl_files)
-            raised = False
-        except ValueError:
-            raised = True
-        check("the mirror needs an output, as the binary does", raised)
+        check("the mirror writes the parameters as -params does: classes from 1 on",
+              js["tool"] == "CAT_VolUnifiedSeg" and js["lkp"] == [1, 2, 3, 4, 5, 6] and
+              np.allclose(js["mn"], p["mn"], rtol=1e-8) and
+              js["bias"]["dims"] == list(p["bias_coef"].shape) and
+              js["pve"]["done"] is True and js["image"] == img_file and
+              js["template"] == tpl_files[0])
+
+        def refused(error, **options):
+            return _raises(lambda: cli.vol_unified_seg(img_file, tpl_files, **options), error)
+
+        check("the mirror needs an output, as the binary does", refused(ValueError))
+        flipped = os.path.join(tmp, "flipped.nii")
+        other = mat.copy()
+        other[0] *= -1
+        _write_nifti_nd(flipped, np.ones(shape, np.uint8), other)
+        check("the mirror refuses a mask on another grid, as the binary does",
+              refused(ValueError, label_file=out["label"], mask_file=flipped))
+        check("the mirror tests its outputs before the work",
+              refused(OSError, label_file=os.path.join(tmp, "missing", "l.nii")) and
+              refused(OSError, params_file=os.path.join(tmp, "missing", "p.json")))
+
+        # CAT_VolShoot checks its files in the same way
+        names = {"gm": gm, "wm": wm}
+        for n, v in names.items():
+            names[n] = os.path.join(tmp, n + ".nii")
+            _write_nifti_nd(names[n], v, mat)
+        gs_first = os.path.join(folder, "Template_0_GS.nii")
+        cli.vol_shoot(names["gm"], names["wm"], gs_first, y_file=out["y"],
+                      affine=p["affine"], regstr=0.5, reg_scale=1.0, n_threads=2)
+        check("the mirror of CAT_VolShoot writes the same deformation",
+              np.allclose(_read_nifti(out["y"])["data"], y, atol=1e-3))
+        check("... and refuses maps on another grid, and a missing folder",
+              _raises(lambda: cli.vol_shoot(names["gm"], flipped, gs_first, y_file=out["y"]),
+                      ValueError) and
+              _raises(lambda: cli.vol_shoot(names["gm"], names["wm"], gs_first, y_file=out["y"],
+                                            lesion_file=flipped), ValueError) and
+              _raises(lambda: cli.vol_shoot(names["gm"], names["wm"], gs_first,
+                                            y_file=os.path.join(tmp, "missing", "y.nii")),
+                      OSError))
 
 
 # ---------------------------------------------------------------------------
@@ -1566,6 +1623,65 @@ def test_bbreg_contrast_direction():
           f"{err[0]:.3f} mm, cost {c_auto:.3f} / {c_bold:.3f}")
 
 
+def test_bbreg_per_vertex_lengths():
+    section("BBR takes one mask and thickness value per vertex")
+
+    import tempfile
+
+    v, f = _icosphere(3, 20.0)
+    surf = (np.ascontiguousarray(v, dtype=np.float64),
+            np.ascontiguousarray(f, dtype=np.int32))
+    short = np.ones(len(v) - 1, dtype=np.float32)
+    affine = np.diag([2.0, 2.0, 2.0, 1.0])
+    affine[:3, 3] = -31.0
+    with tempfile.TemporaryDirectory() as tmp:
+        vol = os.path.join(tmp, "vol.nii")
+        _write_nifti(vol, np.random.default_rng(0).random((32, 32, 32)), affine)
+        # the C code read on behind the end of a shorter array
+        for h in ("lh", "rh"):
+            for name, call, key in (
+                    ("bbreg", cat_surf.bbreg, "mask"),
+                    ("bbreg", cat_surf.bbreg, "thickness"),
+                    ("bbreg_detect_contrast", cat_surf.bbreg_detect_contrast, "mask")):
+                try:
+                    call(vol, **{f"{h}_surface": surf, f"{h}_{key}": short})
+                    raised = False
+                except ValueError as exc:
+                    raised = f"{h}_{key}" in str(exc)
+                check(f"{name}: a short {h}_{key} is an error", raised)
+
+
+# ---------------------------------------------------------------------------
+# Equi-volume layers: between spheres of 14 mm (pial) and 6 mm (white) the
+# middle layer lies at 11.25 mm for an area that changes linearly with the
+# depth.  It came out at 8.76 mm, on the other side of the middle.
+# ---------------------------------------------------------------------------
+def test_vol2surf_equivolume():
+    section("equi-volume sampling of vol2surf")
+
+    v, f = _icosphere(4, 10.0)
+    c = v[f]
+    if np.einsum("ij,ij->i", c[:, 0], np.cross(c[:, 1], c[:, 2])).sum() < 0:
+        f = f[:, ::-1].copy()
+    n, voxel = 80, 0.5
+    affine = np.diag([voxel, voxel, voxel, 1.0])
+    affine[:3, 3] = -0.5 * (n - 1) * voxel
+    ax = (np.arange(n) - 0.5 * (n - 1)) * voxel
+    x, y, z = np.meshgrid(ax, ax, ax, indexing="ij")
+    radius = np.sqrt(x ** 2 + y ** 2 + z ** 2)
+    pial, white = 14.0 ** 2, 6.0 ** 2
+    for at in (-0.5, -0.25, 0.0, 0.25, 0.5):
+        values, _ = cat_surf.vol2surf((radius, affine), v, f,
+                                      thickness=np.full(len(v), 8.0),
+                                      grid_start=at, grid_end=at, grid_steps=1,
+                                      map_func="avg", equivolume=True)
+        depth = (np.sqrt((at + 0.5) * white ** 2 + (0.5 - at) * pial ** 2)
+                 - pial) / (white - pial)
+        expected = 14.0 - 8.0 * depth
+        check(f"layer at {at:+.2f}", abs(values.mean() - expected) < 0.1,
+              f"{values.mean():.2f} instead of {expected:.2f} mm")
+
+
 # ---------------------------------------------------------------------------
 # resample_annot writes what the extension says.  It used to write the binary
 # FreeSurfer format whatever the name, so T1Prep's *.label.gii parcellations
@@ -1666,6 +1782,20 @@ def test_missing_files_raise():
             check(f"{name} raises OSError", False, "returned normally")
         except OSError:
             check(f"{name} raises OSError", True)
+
+
+def test_pbt_without_white_matter_raises():
+    section("PBT without white matter raises instead of ending the interpreter")
+    # one voxel passes the first check and is removed by the median filter
+    g = np.indices((24, 24, 24)) - 12
+    label = np.where((g ** 2).sum(0) < 64, 2.0, 1.0).astype(np.float32)
+    label[12, 12, 12] = 3.0
+    try:
+        cat_surf.vol_thickness_pbt(label, (0.5, 0.5, 0.5))
+        raised = False
+    except RuntimeError:
+        raised = True
+    check("vol_thickness_pbt raises RuntimeError", raised)
 
 
 def test_amap_rejects_bad_labels():
@@ -3519,8 +3649,10 @@ def main():
                  test_vol_shoot_affine, test_vol_unified_seg,
                  test_bbreg_defaults,
                  test_bbreg_contrast_direction,
+                 test_bbreg_per_vertex_lengths, test_vol2surf_equivolume,
                  test_resample_annot_formats, test_sanlm_repeatable, test_ornlm,
                  test_amap_rejects_bad_labels, test_missing_files_raise,
+                 test_pbt_without_white_matter_raises,
                  test_hull_and_normalized_area,
                  test_las_partition_defaults, test_vol_las, test_vol_las_simple,
                  test_atlas_to_image, test_vol_partition,
