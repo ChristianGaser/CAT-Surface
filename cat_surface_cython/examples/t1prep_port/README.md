@@ -1,5 +1,9 @@
 # T1Prep `surface_estimation` port
 
+> **History.** The port went into T1Prep as `src/t1prep/surface_estimation.py`, and T1Prep
+> has since handed the whole chain to `cat_surf.cli.surf_estimate`. The two files listed
+> below are not in this repository, and the steps describe T1Prep as it was before.
+
 Python port of the bash `surface_estimation()` function from
 [T1Prep/scripts/T1Prep](https://github.com/ChristianGaser/T1Prep/blob/main/scripts/T1Prep),
 using the `cat_surf` in-process wrappers instead of subprocesses to the

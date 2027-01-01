@@ -32,7 +32,7 @@ Backend for the [CAT12](https://github.com/ChristianGaser/cat12) SPM toolbox.
 
 - **Language:** C99
 - **Build system:** GNU Autotools (Autoconf / Automake / Libtool)
-- **Only external dependency:** FFTW3
+- **External dependencies:** none; FFTW3 and the other libraries are bundled in `3rdparty/`
 
 ## Build & test
 
@@ -59,7 +59,8 @@ codespell --config .codespellrc
 
 CI runs the build, `make check` and the binding smoke test on Ubuntu 22.04 via
 `.github/workflows/ci.yml`. It does **not** run codespell — that stays a local
-pre-PR step.
+pre-PR step. What lives in a tool and not in `Lib/` is tested by `tests/test_tools.c`, which
+runs the tools on phantoms.
 
 ## Directory layout
 
@@ -91,11 +92,10 @@ Spherical registration is Spherical Demons:
 
 The DARTEL back-end was deprecated: `CAT_SurfWarp`, `CAT_SurfApplyWarp`,
 `CAT_SurfApplyWarpValues`, `CAT_SurfWarpDartel.[ch]` and the sphere solver
-(`3rdparty/dartel/diffeosphere.c`, `optimizersphere.c`) now live in `deprecated/`, and
-`cat_surf.surf_warp` / `cat_surf.cli.surf_warp` are gone. What remains of DARTEL is
-`3rdparty/dartel/diffeopoly.c`: Spherical Demons uses its `init_dartel_poly()`, so four
-small helpers (`pow2`, `dotprod`, `addscaled`, `norm`) were moved into it from the
-deprecated files.
+(`diffeosphere.c`, `optimizersphere.c`) now live in `deprecated/`, and
+`cat_surf.surf_warp` / `cat_surf.cli.surf_warp` are gone. Nothing of DARTEL is left in
+`3rdparty/`: the sphere sample points Spherical Demons took from `init_dartel_poly()` are
+made in `Lib/CAT_WarpDemons.c` (`struct sphere_steps`).
 
 Defaults live in the C source of truth (`Include/CAT_WarpDemons.h` +
 `CAT_WarpDemonsDefaults`); the Cython signature/docstring and the docs must match it.
@@ -125,7 +125,11 @@ order of reading, checking and writing. Two known differences: an input name mus
 file itself (the binaries also find `t1.nii` for `t1`), and what the library prints with
 `verbose` goes to the C `stdout`, which `contextlib.redirect_stdout` does not capture. The
 smoke test reads the option tables of `Progs/CAT_VolLas.c` and `Progs/CAT_VolPartition.c`,
-so a new option of either tool fails it until the mirror has it. `CAT_VolSegment` has the array
+so a new option of either tool fails it until the mirror has it. `cli.vol_unified_seg` and
+`cli.vol_shoot` go through the same functions. Up to cat-surf 1.2.12 they used nibabel, took a
+flipped mask or map, and `params_file` was another JSON than that of `-params` (classes counted
+from 0, other keys). `cat_surf.__all__` has to hold every public name of the extension modules;
+the smoke test compares them. `CAT_VolSegment` has the array
 function alone, `cat_surf.vol_segment`, which returns the report of the tool as `info`;
 `CAT_SegmentAmap()` is `vol_segment_amap` and `CAT_VolSkullstrip` is `vol_brainnet_strip`. The
 `-las` options of `CAT_VolUnifiedSeg` have no binding.
@@ -257,14 +261,16 @@ patch medians -- all unimodal). A stricter `q` cannot replace the gate: at `q = 
 it, 27-47% of the band is still capped, because `min(dist_CSF, dist_medial)` turns every
 medial voxel into CSF for everything around it.
 
-**Choosing the factor against the pial-white distance.** T1Prep uses 1.3, below the library
-default of 1.5. Scored against Tfs on 8 hemispheres (precision: share of the removed thickness
-lying where the unbarriered PBT exceeds Tfs by > 0.5 mm; recall: share of an excess > 1 mm that
-is removed), 1.3 has the same precision as 1.5 (45-47% vs 45-46%), better recall (48-49% vs
-35-38%) and puts the mean PBT within 0.02-0.03 mm of the mean Tfs (1.5: 0.04-0.05; no barrier:
-0.13-0.14). Tfs is not independent of PBT -- the pial search starts at central + half the PBT
-thickness -- so this was checked against two references, surfaces built from gate-1.3 PBT
-(0.7.4) and from gate-1.5 PBT (0.7.1); the ranking is the same. Tfs is not ground truth either.
+**Choosing the factor against the pial-white distance.** The surface chain, and so T1Prep, uses
+1.2, or 1.5 for a label map that AMAP refined (see *The level after the change*); the library
+default is 1.5, and T1Prep used 1.3 when this was measured. Scored against Tfs on 8 hemispheres
+(precision: share of the removed thickness lying where the unbarriered PBT exceeds Tfs by more
+than 0.5 mm; recall: share of an excess > 1 mm that is removed), 1.3 has the same precision as
+1.5 (45-47% vs 45-46%), better recall (48-49% vs 35-38%) and puts the mean PBT within 0.02-0.03
+mm of the mean Tfs (1.5: 0.04-0.05; no barrier: 0.13-0.14). Tfs is not independent of PBT -- the
+pial search starts at central + half the PBT thickness -- so this was checked against two
+references, surfaces built from gate-1.3 PBT (0.7.4) and from gate-1.5 PBT (0.7.1); the ranking
+is the same. Tfs is not ground truth either.
 
 Lower factors do not improve on it (shared reference, same 8 hemispheres, precision / recall /
 thickness removed where Tfs agrees / mean PBT - mean Tfs):
@@ -763,8 +769,8 @@ the volume, so the raw level depends on whatever the strongest structure in that
 which is why fixed thresholds used to need a per-dataset gain of 20 or more before anything
 happened. The anchor removes that, and every threshold is now read as a fraction of it:
 
-- `CAT_PpmSulciOpts::thresh` = **0.3** — full effect at twice
-  that, 0.60, which is where the p99 of the reference response sits (raw 0.20 / p99.9 0.33).
+- `CAT_PpmSulciOpts::thresh` = **0.3**: the effect grows linearly from there to a response of 1.
+  At 0.60, where the p99 of the reference response sits (raw 0.20 / p99.9 0.33), it is 43%.
 - `CAT_ORIENTED_MEDIAN_CUTOFF` = **0.10**, i.e. preservation from 0.20. Lowered from the
   0.30 that the same derivation gives, because on real data the median needs to protect
   well below the p99 level to be useful.
@@ -869,7 +875,7 @@ mean distance of a vertex to its neighbour centroid; central surface 0.084):
 | label MAE vs 1.5 | 0.173 | 0.184 | **0.189** | 0.192 | 0.196 | 0.201 |
 | vertices in CSF (< 1.25) | 0.13% | 0.52% | **0.67%** | 0.78% | 0.92% | 1.10% |
 
-The white surface needs nothing extra: `surf_deform_dual` already ends with 10 of these iterations.
+The white surface needs nothing extra: `surf_deform_dual` already ends with 2 of these iterations.
 
 **The label map, not the T1.** The bias- and LAS-corrected T1 is linear in the label scale
 (3*T1: CSF 1.0, GM 2.0, WM 3.0) but opens only ~10% of the glued sulci, and its grey-matter spread
@@ -1002,6 +1008,14 @@ smoothing the accumulated displacement, this reduces the error: on HR075 lh the 
 `-giter` (gradient refinement) was removed, from the Python binding (`gradient_iterations`) too:
 it searched for the slope sample nearest to the vertex, which is the vertex itself, so it did
 not move the surfaces.
+
+## Mapping volumes onto surfaces (`CAT_Vol2Surf`)
+
+**`-equivolume` was mirrored up to cat-surf 1.2.12**, in the binding too. Eq. 10 of Waehnert et al.
+(2014) counts from the white surface, the sampling grid from the pial one (negative is outwards),
+and the two areas were not swapped. On a shell of 6 to 14 mm the middle layer came out at 8.76 mm
+instead of 11.25, so every `-equivolume` result between the two surfaces changes;
+`CAT_SurfCentral2Pial -equivolume` was right. `tests/test_tools.c` and the smoke test check it.
 
 ## Performance (the T1Prep path)
 
@@ -2600,7 +2614,8 @@ setting (`deform_shoot`: `regstr` 0.5, `reg_scale` 1) and the affine matrix of t
 The coupled registration still deforms the priors of the segmentation, so class maps, label and
 fractions are bit-identical either way (`test_two_stage_deformation`); `-deform 0`
 (`deform=False`) returns the coupled deformation as before. The CLI and `cat_surf.cli` take the
-`Template_*_GS` series beside a `Template_*_GS_6class` series (`-deform-template` to name one);
+`Template_*_GS` series beside a `Template_*_GS_6class` series, whether that is given by one name
+or by five (`-deform-template` to name one);
 the array API and `CAT_UnifiedSeg()` use the GM and WM of the six-class templates unless
 `deform_templates` / `CAT_UnifiedSegEx()` is given them -- which is worse, see below. It runs
 only when a deformation is asked for and adds about 13 s at 0.75 mm (HR075, six threads:
@@ -3241,13 +3256,15 @@ in a file. `tests/test_segment.c` asserts the same for the library calls on the 
 of `tests/useg_phantom.h` (shared with `test_unifiedseg.c`).
 
 The file helpers the segmentation tools share are in `Lib/CAT_SegmentIO.c`, and all four
-tools (`CAT_VolSegment`, `CAT_VolUnifiedSeg`, `CAT_VolLas`, `CAT_VolPartition`) and the two
+tools (`CAT_VolSegment`, `CAT_VolUnifiedSeg`, `CAT_VolLas`, `CAT_VolPartition`) and the
 Python mirrors go through them: a template series from one name, a list or all names
 (`CAT_SegmentIOReadSeries()`), the atlas, an inverse deformation with its voxels without a
 position (`CAT_SegmentIOReadInverseDeformation()`), whether two files share a grid
 (`CAT_SegmentIOSameGrid()`), the voxel size, the header of a derived image, the test of every
 output name before any work (`CAT_SegmentIOCheckOutput()`), the `-vox` header and the
-deformation file. `CAT_VolShoot` still has a series reader of its own.
+deformation file. `CAT_VolShoot` uses them too, but has a series reader of its own, which
+derives levels that are missing. `tests/test_segment_files.sh` runs it and `CAT_VolUnifiedSeg` on
+small files.
 
 One segmentation takes 140-280 s with 4-5 threads on the MacBook Air M5 while other jobs run, and
 up to 6.2 GB, whatever the image: every stage runs on the 0.5 mm working grid (no timing on an idle
@@ -3953,7 +3970,9 @@ Things that are easy to break:
   kilobytes. Into a pipe or a file the script prints lines without a bar.
 - Exit status 2 of `CAT_SurfEstimate` (no spherical map) is a warning, not a failure; the
   hemisphere maps are removed after the surfaces unless `--hemi` is given or the surfaces failed
-  (then they are kept for a rerun with `--no-seg`).
+  (then they are kept for a rerun with `--no-seg`). In that rerun `--atlas`, `--lesions`, `--rp` and
+  `--threads` have no effect: the script names them and goes on, so that the command line before
+  still works with `--no-seg` added; only `--networks` is refused.
 
 Tested with stub binaries (shell scripts that create the outputs and sleep) for the pool limit,
 the summary, `--gz`/`--rp`/`--debug` and interrupts in both phases, under bash 3.2 and 5.2 on

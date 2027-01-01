@@ -9,7 +9,7 @@ Most CAT-Surface functionality is implemented as a single static/shared library 
 
 This file is written for coding agents working in this repository: it explains the layout, build system, and the most important dependencies between directories/files.
 
-**2. Build the tools:**
+**Build the tools:**
 
 ```bash
 ./autogen.sh       # Generate the configure script
@@ -28,7 +28,8 @@ CAT-Surface/
 │   ├── nifti/                  # NIfTI IO
 │   ├── gifticlib/              # GIFTI IO
 │   ├── zlib/, expat/           # Bundled compression/XML deps
-│   ├── dartel/, s2kit10/       # SPM dartel registration, spherical harmonics
+│   ├── fftw/, s2kit10/         # Fourier transform, spherical harmonics
+│   ├── spm_shoot/              # SPM's geodesic shooting primitives
 │   ├── nii2mesh/               # Mesh simplification (quadric decimation)
 │   ├── onnxruntime/            # Header of ONNX Runtime's C API (opened at run time)
 │   ├── genus0/                 # Topology correction
@@ -105,7 +106,7 @@ The Cython package exposes libCAT to Python in three layers that must stay consi
   ignored by `.gitignore` and produced from the `.pyx` at build time. Cython is in
   `pyproject.toml`'s `build-system.requires`, so every PEP 517 build (pip, cibuildwheel)
   has it; `setup.py` errors with an actionable message otherwise. Never commit them:
-  they were ~25% of the repo's tracked bytes, and `setup.py build_ext` rewrites all nine
+  they were ~25% of the repo's tracked bytes, and `setup.py build_ext` rewrites all ten
   whenever the local Cython version differs, producing huge unrelated diffs.
 - **Source of truth for defaults** is the C side. For spherical registration the
   option struct and `CAT_WarpDemonsDefaults` in `Include/CAT_WarpDemons.h` /
@@ -146,16 +147,10 @@ binding boundary: `tests/test_sheetness.c` (C, via `make check`) and
 
 ### Tuning the response
 
-The response is gated by a threshold in every consumer, and the one in
-`CAT_VolOrientedMedian()` is hard: a neighbour is admitted unless
-`1 - s*(dhat.n)^2 > 0.5` fails, which for `(dhat.n)^2 <= 1` cannot happen while
-`s <= 0.5`. A map that peaks at 0.5 therefore leaves the oriented median
-**bit-identical** to the isotropic one — not weakened, unchanged. On a 3x3x3
-neighbourhood the useful operating point is narrower still: a one-voxel-thick
-sheet has only 9 of 27 neighbours in its own plane, and the 8 edge neighbours at
-`(dhat.n)^2 = 1/2` drop out only at `s = 1`, so the median returns the sheet
-value only once the response saturates. Anything below that admits enough
-off-plane neighbours to outvote the sheet.
+The response is gated by a threshold in every consumer. The one in
+`CAT_VolOrientedMedian()` is hard: a neighbour is dropped once `s*(dhat.n)^2` reaches the
+cutoff (0.10). A map that stays below the cutoff therefore leaves the oriented median
+**bit-identical** to the isotropic one: not weakened, unchanged.
 
 What usually keeps the response low is the automatic noise scale `c`: it is half
 the largest Hessian norm anywhere in the volume, so the noise factor at a voxel
@@ -193,7 +188,7 @@ Three knobs on the response side, in order of preference:
 | --- | --- | --- |
 | `-c` | `CAT_VolSheetness` only | lowers the noise scale; the principled fix, but needs the intensity units |
 | `-strength` / `-sheet-strength` / `-sulci-sheet-strength` | every tool (`oriented_strength` in the PBT library options) | gain on the map, clamped to `[0,1]`; blunt but unit-free |
-| `-sigma-min` / `-sigma-max` | every tool | must bracket the voxel size; the defaults are for 0.5 mm data |
+| `-sigma-min` / `-sigma-max` | `CAT_VolSheetness` only (library options elsewhere) | must bracket the voxel size; the defaults are for 0.5 mm data |
 
 The gain is `CAT_SheetnessOpts::gain`, applied inside `CAT_VolSheetness()` after
 the maximum over scales. It is linear and fixes zero, so it cannot break the
@@ -275,7 +270,7 @@ When adding or changing a CLI tool:
   - **Paragraph descriptions** explain the algorithm and edge cases
   - **\param** tags document all parameters with direction indicators: (in), (out), or (in/out)
   - **\return** explains return values and error conditions
-  - Examples: [CAT_Vol.c morphological operations](Lib/CAT_Vol.c#L1388-L1410), [CAT_Math.c type conversions](Lib/CAT_Math.c#L95-L108)
+  - Examples: `dist_close_float()` in [CAT_Vol.c](Lib/CAT_Vol.c), `convert_input_type()` in [CAT_Math.c](Lib/CAT_Math.c)
 - **Library-first architecture:** place all non-trivial logic in `Lib/` library modules, not in `Progs/` CLI wrappers. CLI tools should only handle argument parsing, I/O, and calls to library functions.
 - **No OpenMP:** parallel loops use the pthreads helper `cat_parallel_run()` (`Include/CAT_Vol.h`). OpenMP was removed in June 2026 because its runtime clashed with PyTorch's in T1Prep and complicated the wheel, Windows and conda builds; rewrite OpenMP loops in ported code instead of keeping the pragmas.
 

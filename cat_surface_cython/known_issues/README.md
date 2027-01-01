@@ -1,13 +1,18 @@
 # Known issues — cat_surf Python bindings
 
-Open bugs that don't block T1Prep but should be investigated. Each issue
-has a self-contained repro script in this directory.
+Bugs that were investigated here. Each issue has a self-contained repro script
+in this directory. None is open.
 
 | Issue                                                        | Script                 | Status |
 | ------------------------------------------------------------ | ---------------------- | ------ |
-| `get_area_normalized` SIGABRT after long surface-op sequence | `smoke_test_repro.py`  | open   |
+| `get_area_normalized` SIGABRT after long surface-op sequence | `smoke_test_repro.py`  | fixed  |
 
 ## get_area_normalized aborts after long surface-op sequence
+
+**Fixed in 16f2ac08 (2026-10-26).** `get_area_of_points_normalized_to_sphere()` freed the
+address of a local pointer; whether that aborted depended on the heap. `tests/smoke_test.py`
+(`test_hull_and_normalized_area`) checks it. The rest of this page is the report as it was
+written before.
 
 ### Symptom
 
