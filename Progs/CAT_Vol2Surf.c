@@ -478,12 +478,14 @@ int main(int argc, char *argv[])
                         /* check that inner and outer surface area are not equal */
                         if ((area_outer[i] - area_inner[i]) != 0)
                         {
-                            /* get relative position inside cortical band */
+                            /* get relative position inside cortical band,
+                               0 at the pial and 1 at the white surface */
                             pos = length_array[j] + 0.5;
 
-                            /* eq. 10 from Waehnert et al. 2014 */
-                            pos = (1.0 / (area_outer[i] - area_inner[i])) *
-                                (sqrt((pos * area_outer[i] * area_outer[i]) + ((1.0 - pos) * area_inner[i] * area_inner[i])) - area_inner[i]);
+                            /* eq. 10 from Waehnert et al. 2014, which counts
+                               from the other side: inner and outer are swapped */
+                            pos = (1.0 / (area_inner[i] - area_outer[i])) *
+                                (sqrt((pos * area_inner[i] * area_inner[i]) + ((1.0 - pos) * area_outer[i] * area_outer[i])) - area_outer[i]);
 
                             /* subtract offset of 0.5 that was added to pos */
                             pos = (pos - 0.5) * thickness[i];
