@@ -36,9 +36,10 @@
  * \param fwhm Smoothing kernel size in mm (FWHM along cortex)
  * \param extend Extension outside cortical band in mm (0 = strict GM only)
  * \param datatype NIfTI datatype of input data
+ * \return 0 on success, -1 if seg has no WM or no CSF voxel
  */
-void smooth_within_cortex(void *data, float *seg, int dims[3], double voxelsize[3],
-                          double fwhm, double extend, int datatype);
+int smooth_within_cortex(void *data, float *seg, int dims[3], double voxelsize[3],
+                         double fwhm, double extend, int datatype);
 
 /**
  * \brief Float version of layer smoothing
@@ -51,9 +52,10 @@ void smooth_within_cortex(void *data, float *seg, int dims[3], double voxelsize[
  * \param voxelsize Voxel size in mm [x, y, z]
  * \param fwhm Smoothing kernel size in mm (FWHM along cortex)
  * \param extend Extension outside cortical band in mm
+ * \return 0 on success, -1 if seg has no WM or no CSF voxel (data is unchanged)
  */
-void smooth_within_cortex_float(float *data, float *seg, int dims[3], double voxelsize[3],
-                                double fwhm, double extend);
+int smooth_within_cortex_float(float *data, float *seg, int dims[3], double voxelsize[3],
+                               double fwhm, double extend);
 
 /**
  * \brief Compute cortical depth field (Laplace-like)
@@ -70,8 +72,9 @@ void smooth_within_cortex_float(float *data, float *seg, int dims[3], double vox
  * \param dims Volume dimensions [x, y, z]
  * \param voxelsize Voxel size in mm [x, y, z]
  * \param extend Extension outside cortical band in mm
+ * \return 0 on success, -1 if seg has no WM or no CSF voxel
  */
-void compute_cortical_depth(float *seg, float *depth, float *dist_WM_out, float *dist_CSF_out,
-                            int dims[3], double voxelsize[3], double extend);
+int compute_cortical_depth(float *seg, float *depth, float *dist_WM_out, float *dist_CSF_out,
+                           int dims[3], double voxelsize[3], double extend);
 
 #endif /* _CAT_VOL_LAYER_SMOOTH_H_ */

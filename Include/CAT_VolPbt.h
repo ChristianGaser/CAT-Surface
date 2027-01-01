@@ -62,8 +62,8 @@ extern "C"
     /**
      * \brief Blood-vessel correction for float PVE label maps.
      *
-     * Implements blood-vessel correction on PVE labels in [0..3] using downcut growing,
-     * ring-constrained median inpainting, and class-aware value clamping.
+     * Implements blood-vessel correction on PVE labels in [0..3] using downcut growing
+     * and median inpainting from the tissue around a vessel.
      *
      * \param Yp0              (in/out) float PVE label map
      * \param dims             (in)     dimensions {nx, ny, nz}
@@ -162,7 +162,8 @@ extern "C"
      *
      * This function estimates the projection-based thickness of segmented structures
      * in a 3D volume, typically used in medical imaging for brain tissue analysis.
-     * It requires PVE label images and distance maps for WM and CSF.
+     * It requires PVE label images and distance maps for WM and CSF, and at least
+     * one WM and one CSF voxel in the rounded labels.
      *
      * @param SEG      Label image with rounded labels for CSF (1), GM (2), and WM (3); not changed.
      * @param WMD      White Matter distance map.
@@ -170,8 +171,9 @@ extern "C"
      * @param GMT      Output thickness image.
      * @param dims     Array containing the dimensions of the volume [nx, ny, nz].
      * @param voxelsize Array containing the size of each voxel in mm [dx, dy, dz].
+     * @return 0 on success, -1 if GMT is NULL or SEG has no WM or no CSF voxel
      */
-    void projection_based_thickness(float *SEG, float *WMD, float *CSFD, float *GMT, int dims[3], double *voxelsize);
+    int projection_based_thickness(float *SEG, float *WMD, float *CSFD, float *GMT, int dims[3], double *voxelsize);
 
     /**
      * Build a smooth "gyri/sulci mask" (gyri ≈ 0, sulci ≈ 1).
