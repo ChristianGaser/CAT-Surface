@@ -233,7 +233,7 @@ require_grid(const nifti_image *hdr, nifti_image *other, const char *name, const
 int
 main(int argc, char *argv[])
 {
-    const float *cls[2], *tpl[CAT_SHOOT_NTEMPLATES];
+    const float *cls[2] = {NULL, NULL}, *tpl[CAT_SHOOT_NTEMPLATES];
     float *lesion = NULL, *y, *iy = NULL, *jac = NULL;
     nifti_image *hdr_in = NULL, *hdr_tpl = NULL, *hdr;
     double mat[16], tmat[16], Aff[16];
@@ -384,5 +384,20 @@ main(int argc, char *argv[])
         if (!write_nifti_float(jac_file, jac, DT_FLOAT32, 0.0, tdims, vox, hdr_tpl))
             exit(EXIT_FAILURE);
     }
+
+    for (k = 0; k < CAT_SHOOT_NTEMPLATES; k++)
+    {
+        free((void *)tpl[k]);
+        free((void *)ich.tpl[k]);
+    }
+    free((void *)cls[0]);
+    free((void *)cls[1]);
+    free((void *)ich.img);
+    free(lesion);
+    free(y);
+    free(iy);
+    free(jac);
+    nifti_image_free(hdr_in);
+    nifti_image_free(hdr_tpl);
     return EXIT_SUCCESS;
 }

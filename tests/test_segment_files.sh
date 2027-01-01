@@ -89,6 +89,11 @@ for f in y.nii iy.nii jac.nii; do
         fail "$f has the display range of its input"
 done
 
+# a label image on templates coarser than -lowres, whose first grids are finer
+# than that of the templates (the sanitizer job sees what lies beyond a buffer)
+run CAT_VolShoot -nits 5 -y y.nii -iy iy.nii -jac jac.nii -lesion wm.nii -label gm.nii study_0_x/Final.nii ||
+    fail "a label image on coarse templates"
+
 # outputs are tested before the work
 for option in -y -iy -jac; do
     run CAT_VolShoot $option missing/x.nii gm.nii wm.nii study_0_x/Final.nii &&

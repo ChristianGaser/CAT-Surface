@@ -1768,6 +1768,9 @@ ich_level(Intensity *I, const CAT_VolShootIntensity *ich, const float *tpl, int 
     if (!ich || !ich->img || !tpl) return 0;
     I->n = (size_t)Lv->rd[0] * Lv->rd[1] * Lv->rd[2];
     I->lambda = -1.0;
+    /* fbuf takes the registration grid too, which is finer than the template
+     * where opts.lowres is below the template's voxel size */
+    if (I->n > nb) nb = I->n;
     dbuf = (double *)malloc(sizeof(double) * nb);
     fbuf = (float *)malloc(sizeof(float) * nb);
     if (!dbuf || !fbuf)
