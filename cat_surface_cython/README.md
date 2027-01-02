@@ -276,9 +276,12 @@ Things to know:
   resampled map. `CAT_VolPartition -vox` writes the same matrix in single
   precision.
 
-The file-based mirrors `cat_surf.cli.vol_las` and `cat_surf.cli.vol_partition`
-read and write through libCAT's own NIfTI code, so their files are those of the
-binaries byte for byte, header included, and they need no nibabel.
+The file-based mirrors `cat_surf.cli.vol_las`, `vol_partition`, `vol_shoot` and
+`vol_unified_seg` read and write through libCAT's own NIfTI code, so their files
+are those of the binaries byte for byte, header included, and they need no
+nibabel (one field differs: the slope of `-jac` of `CAT_VolShoot` is 0, that of
+the mirror 1, both without scaling). `params_file` of `vol_unified_seg` is the
+JSON that `-params` writes.
 
 ### Volume input convention
 

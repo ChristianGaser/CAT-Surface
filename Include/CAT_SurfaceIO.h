@@ -227,7 +227,7 @@ int output_oogl(char *file, File_formats format, int n_objects,
  * \param format      (in) unused; FreeSurfer surfaces are always binary
  * \param n_objects   (in) number of objects in object_list (only the first is written)
  * \param object_list (in) objects; the first must be POLYGONS
- * \return OK on success
+ * \return OK on success; ERROR on write failure
  */
 int output_freesurfer(char *file, File_formats format, int n_objects,
                       object_struct *object_list[]);
@@ -237,7 +237,7 @@ int output_freesurfer(char *file, File_formats format, int n_objects,
  * \param fname     (in) output file name
  * \param nvertices (in) number of values
  * \param data      (in) values, stored as float
- * \return OK on success
+ * \return OK on success; ERROR on write failure
  */
 int output_freesurfer_curv(char *fname, int nvertices, double *data);
 /**
@@ -257,7 +257,8 @@ int input_freesurfer(char *file, File_formats *format, int *n_objects,
  * \param file         (in)  path to FreeSurfer curv file
  * \param vnum         (out) number of vertices
  * \param input_values (out) allocated array of per-vertex data
- * \return OK on success; ERROR on file read failure
+ * \return OK on success; ERROR on file read failure, also for a file that holds
+ *         fewer values than its header says
  */
 int input_freesurfer_curv(char *file, int *vnum, double **input_values);
 /**

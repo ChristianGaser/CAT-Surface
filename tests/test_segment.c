@@ -1384,6 +1384,10 @@ test_io_names(void)
     MU_ASSERT("the CAT series beside a six-class one", s && !strcmp(s, "test_segment_0_GS.nii"));
     free(s);
     remove("test_segment_0_GS.nii");
+    touch_file("test_segment_GS.nii", "x");
+    MU_ASSERT("a name without _0_ stands for no series",
+              CAT_SegmentIOGsBeside("test_segment_GS_6class.nii") == NULL);
+    remove("test_segment_GS.nii");
 }
 
 /** \brief A header of nx x ny x nz voxels of vox mm with an sform that starts at x0. */

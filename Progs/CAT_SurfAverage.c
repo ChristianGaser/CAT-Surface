@@ -35,7 +35,6 @@ static const CAT_Usage usage = { synopsis, description, argTable };
 int
 main(int argc, char *argv[])
 {
-    Status       status;
     char       *infile;
     int        i, n_objects;
     File_formats   format;
@@ -107,8 +106,9 @@ main(int argc, char *argv[])
         if (get_object_type(out_object) == POLYGONS)
             compute_polygon_normals(get_polygons_ptr(out_object));
 
-        status = output_graphics_any_format(outfile, ASCII_FORMAT,
-                      1, &out_object, NULL);
+        if (output_graphics_any_format(outfile, ASCII_FORMAT,
+                      1, &out_object, NULL) != OK)
+            exit(EXIT_FAILURE);
     }
     
     if (rms_file != NULL) {

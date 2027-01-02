@@ -328,6 +328,7 @@ int main(int argc, char *argv[])
     double m_best[16]; /* surface(T1)→EPI; internal optimizer direction */
     double m_inv[16];  /* EPI→surface(T1); standard output / header direction */
     double final_cost;
+    int status = EXIT_SUCCESS; /* EXIT_FAILURE if -output-volume cannot be written */
 
     CAT_SurfData surfs[2];
     int n_surfs = 0;
@@ -378,10 +379,18 @@ int main(int argc, char *argv[])
             exit(EXIT_FAILURE);
 
         if (lh_label_file)
+        {
             lh_label = load_scalars(lh_label_file, lh_poly->n_points, "lh-label");
+            if (!lh_label)
+                exit(EXIT_FAILURE);
+        }
 
         if (lh_thick_file)
+        {
             lh_thick = load_scalars(lh_thick_file, lh_poly->n_points, "lh-thickness");
+            if (!lh_thick)
+                exit(EXIT_FAILURE);
+        }
 
         surfs[n_surfs].surface = lh_poly;
         surfs[n_surfs].cortex_mask = lh_label;
@@ -399,10 +408,18 @@ int main(int argc, char *argv[])
             exit(EXIT_FAILURE);
 
         if (rh_label_file)
+        {
             rh_label = load_scalars(rh_label_file, rh_poly->n_points, "rh-label");
+            if (!rh_label)
+                exit(EXIT_FAILURE);
+        }
 
         if (rh_thick_file)
+        {
             rh_thick = load_scalars(rh_thick_file, rh_poly->n_points, "rh-thickness");
+            if (!rh_thick)
+                exit(EXIT_FAILURE);
+        }
 
         surfs[n_surfs].surface = rh_poly;
         surfs[n_surfs].cortex_mask = rh_label;
@@ -657,15 +674,18 @@ int main(int argc, char *argv[])
                     printf("Coregistered volume written to: %s\n",
                            output_volume_file);
                 else
+                {
                     fprintf(stderr, "Error writing output volume: %s\n",
                             output_volume_file);
+                    status = EXIT_FAILURE;
+                }
             }
 
             free(vol3d);
             free(vol);
             nii_ptr->data = NULL;
             nifti_image_free(nii_ptr);
-            return EXIT_SUCCESS;
+            return status;
         }
     }
     else if (!no_vol_reg && n_surfs == 0)
@@ -898,8 +918,11 @@ int main(int argc, char *argv[])
                                  vox, nii_ptr))
             printf("Coregistered volume written to: %s\n", output_volume_file);
         else
+        {
             fprintf(stderr, "Error writing output volume: %s\n",
                     output_volume_file);
+            status = EXIT_FAILURE;
+        }
     }
 
     free(vol3d);
@@ -914,5 +937,5 @@ int main(int argc, char *argv[])
         free(lh_thick);
     if (rh_thick)
         free(rh_thick);
-    return EXIT_SUCCESS;
+    return status;
 }

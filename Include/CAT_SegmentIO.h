@@ -111,7 +111,8 @@ extern "C"
      *
      * \param first (in) name of template 0 of the six-class series
      * \return the name (free() it), or NULL if the file name holds no
-     *         "_GS_6class" or the file cannot be opened
+     *         "_GS_6class" or no "_0_", without which it names no series, or
+     *         the file cannot be opened
      */
     char *CAT_SegmentIOGsBeside(const char *first);
 

@@ -166,7 +166,7 @@ static ArgvInfo argTable[] = {
     {"-deform", ARGV_INT, (char *)1, (char *)&opts.deform,
      "1: -y, -iy and -jac come from a second registration, CAT's shooting\n\t\t\t(-deform-regstr, -deform-reg-scale) of the GM and WM of the label map;\n\t\t\t0: from the registration of the segmentation itself, which matches six\n\t\t\tclasses and is less regular."},
     {"-deform-template", ARGV_STRING, (char *)1, (char *)&deform_tpl_file,
-     "Template_0 of the second registration (a series by _0_, or all five,\n\t\t\tcomma-separated), GM and WM first; default: the Template_*_GS series\n\t\t\tnext to a Template_*_GS_6class series, else the GM and WM of the\n\t\t\tsix-class templates."},
+     "Template_0 of the second registration (a series by _0_, or all five,\n\t\t\tcomma-separated), GM and WM first; default: the Template_*_GS series\n\t\t\tnext to a Template_*_GS_6class series (one name of it given, or all\n\t\t\tfive), else the GM and WM of the six-class templates."},
     {"-deform-regstr", ARGV_FLOAT, (char *)1, (char *)&opts.deform_shoot.regstr,
      "Second registration: 1 runs every scheduled iteration."},
     {"-deform-reg-scale", ARGV_FLOAT, (char *)1, (char *)&opts.deform_shoot.reg_scale,
@@ -326,7 +326,7 @@ main(int argc, char *argv[])
     if (opts.deform && (y_file || iy_file || jac_file || opts.resegment))
     {
         if (deform_tpl_file) dfirst = deform_tpl_file;
-        else if (argc == 3) dfirst = CAT_SegmentIOGsBeside(argv[2]);
+        else dfirst = CAT_SegmentIOGsBeside(argv[2]);
         if (!dfirst)
             fprintf(stderr, "Note: no Template_*_GS beside the templates: the deformation uses "
                             "the GM and WM of the six-class series, which deform less like "

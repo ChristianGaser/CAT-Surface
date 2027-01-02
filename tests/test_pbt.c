@@ -181,11 +181,81 @@ test_outside_is_csf(void)
     free(lab);
 }
 
+/* A label map without thickness is an error, not the end of the process: T1Prep
+   runs PBT in its own.  The single white matter voxel passes the first check and
+   is removed by the median filter of the distance estimation. */
+static void
+test_no_white_matter(void)
+{
+    int d[3] = {24, 24, 24}, i, x, y, z;
+    const int n = d[0] * d[1] * d[2];
+    double vx[3] = {VOXEL, VOXEL, VOXEL};
+    float *lab = (float *)malloc(sizeof(float) * (size_t)n);
+    float *gmt = (float *)malloc(sizeof(float) * (size_t)n);
+    float *ppm = (float *)malloc(sizeof(float) * (size_t)n);
+    CAT_PbtOptions opts;
+
+    MU_ASSERT("alloc", lab && gmt && ppm);
+    if (lab && gmt && ppm)
+    {
+        for (i = 0; i < n; i++)
+        {
+            x = i % d[0] - 12;
+            y = (i / d[0]) % d[1] - 12;
+            z = i / (d[0] * d[1]) - 12;
+            lab[i] = x * x + y * y + z * z < 64 ? 2.0f : 1.0f;
+        }
+        lab[12 + d[0] * (12 + d[1] * 12)] = 3.0f;
+        CAT_PbtOptionsInit(&opts);
+        MU_ASSERT("PBT returns an error",
+                  CAT_VolComputePbt(lab, gmt, ppm, NULL, NULL, d, vx, &opts) != 0);
+        for (i = 0; i < n; i++)
+            lab[i] = 2.0f;
+        MU_ASSERT("and so does the projection",
+                  projection_based_thickness(lab, ppm, ppm, gmt, d, vx) == -1);
+        MU_ASSERT("also without an output",
+                  projection_based_thickness(lab, ppm, ppm, NULL, d, vx) == -1);
+    }
+    free(lab);
+    free(gmt);
+    free(ppm);
+}
+
+/* The regional gate is released when there is no collision to apply it to.  Only
+   LeakSanitizer sees that it was not (the sanitizers job of ci.yml). */
+static void
+test_regional_gate_without_collision(void)
+{
+    int d[3] = {40, 40, 40};
+    const int n = d[0] * d[1] * d[2];
+    double vx[3] = {VOXEL, VOXEL, VOXEL};
+    float *lab = shell(d, 9.0, 0.0);
+    float *gmt = (float *)malloc(sizeof(float) * (size_t)n);
+    float *ppm = (float *)malloc(sizeof(float) * (size_t)n);
+    CAT_PbtOptions opts;
+
+    MU_ASSERT("alloc", lab && gmt && ppm);
+    if (lab && gmt && ppm)
+    {
+        CAT_PbtOptionsInit(&opts);
+        opts.sulcal_barrier = 1;
+        opts.barrier_local = 10.0;
+        opts.barrier_q = 0.0;
+        MU_ASSERT("PBT runs without a collision",
+                  CAT_VolComputePbt(lab, gmt, ppm, NULL, NULL, d, vx, &opts) == 0);
+    }
+    free(lab);
+    free(gmt);
+    free(ppm);
+}
+
 int main(void)
 {
     MU_RUN_TEST(test_padding);
     MU_RUN_TEST(test_outside_is_csf);
     MU_RUN_TEST(test_known_thickness);
+    MU_RUN_TEST(test_no_white_matter);
+    MU_RUN_TEST(test_regional_gate_without_collision);
     printf("%d tests run, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
 }

@@ -4,11 +4,11 @@ Thanks for your interest in contributing to the CAT surface tools. This document
 
 ## Build process
 
-The repository uses the GNU autotools build system. In order to compile the project you will need the FFTW library and the usual build tools. A typical build looks as follows:
+The repository uses the GNU autotools build system. In order to compile the project you will need the usual build tools (a C compiler, autoconf, automake and libtool); the libraries, FFTW among them, are bundled in `3rdparty/`. A typical build looks as follows:
 
 ```bash
 ./autogen.sh
-./configure    # requires FFTW to be available
+./configure
 make
 make install   # optional
 ```

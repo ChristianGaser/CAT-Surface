@@ -953,7 +953,7 @@ static double get_corrcoef_double(const double *x, const double *y, int n, int e
 {
     double sum_x = 0, sum_y = 0, sum_xy = 0;
     double sum_x2 = 0, sum_y2 = 0;
-    int i;
+    int i, n_used = 0;
 
     for (i = 0; i < n; ++i)
     {
@@ -964,10 +964,11 @@ static double get_corrcoef_double(const double *x, const double *y, int n, int e
         sum_xy += x[i] * y[i];
         sum_x2 += x[i] * x[i];
         sum_y2 += y[i] * y[i];
+        n_used++;
     }
 
-    double numerator = n * sum_xy - sum_x * sum_y;
-    double denominator = sqrt((n * sum_x2 - sum_x * sum_x) * (n * sum_y2 - sum_y * sum_y));
+    double numerator = n_used * sum_xy - sum_x * sum_y;
+    double denominator = sqrt((n_used * sum_x2 - sum_x * sum_x) * (n_used * sum_y2 - sum_y * sum_y));
 
     // Avoid division by zero; correlation is undefined
     if (denominator == 0)

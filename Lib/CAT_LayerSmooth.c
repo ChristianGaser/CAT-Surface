@@ -73,9 +73,10 @@ static double fwhm_to_sigma(double fwhm)
  * \param dims       (in)  volume dimensions [nx, ny, nz]
  * \param voxelsize  (in)  voxel size in mm [dx, dy, dz]
  * \param extend     (in)  extension outside GM band in mm
+ * \return 0 on success, -1 if seg has no WM or no CSF voxel
  */
-void compute_cortical_depth(float *seg, float *depth, float *dist_WM_out, float *dist_CSF_out,
-                            int dims[3], double voxelsize[3], double extend)
+int compute_cortical_depth(float *seg, float *depth, float *dist_WM_out, float *dist_CSF_out,
+                           int dims[3], double voxelsize[3], double extend)
 {
     int i, j, nvox;
     float *input, *dist_WM, *dist_CSF, *GMT;
@@ -93,7 +94,7 @@ void compute_cortical_depth(float *seg, float *depth, float *dist_WM_out, float 
     GMT = (float *)malloc(sizeof(float) * nvox);
     mask = (unsigned char *)malloc(sizeof(unsigned char) * nvox);
 
-    if (!input || !dist_WM || !dist_CSF || !mask)
+    if (!input || !dist_WM || !dist_CSF || !GMT || !mask)
     {
         fprintf(stderr, "Memory allocation error in compute_cortical_depth\n");
         exit(EXIT_FAILURE);
@@ -149,7 +150,15 @@ void compute_cortical_depth(float *seg, float *depth, float *dist_WM_out, float 
     for (i = 0; i < nvox; i++)
         input[i] = roundf(seg[i]);
 
-    projection_based_thickness(input, dist_WM, dist_CSF, GMT, dims, voxelsize);
+    if (projection_based_thickness(input, dist_WM, dist_CSF, GMT, dims, voxelsize) != 0)
+    {
+        free(input);
+        free(dist_WM);
+        free(dist_CSF);
+        free(GMT);
+        free(mask);
+        return -1;
+    }
 
     /* Use minimum/maximum to reduce issues with meninges */
     for (i = 0; i < nvox; i++)
@@ -197,6 +206,7 @@ void compute_cortical_depth(float *seg, float *depth, float *dist_WM_out, float 
     free(dist_CSF);
     free(GMT);
     free(mask);
+    return 0;
 }
 
 /**
@@ -212,9 +222,10 @@ void compute_cortical_depth(float *seg, float *depth, float *dist_WM_out, float 
  * \param voxelsize (in)  voxel size in mm [dx, dy, dz]
  * \param fwhm      (in)  spatial FWHM in mm
  * \param extend    (in)  extension outside GM band in mm
+ * \return 0 on success, -1 if seg has no WM or no CSF voxel (data is unchanged)
  */
-void smooth_within_cortex_float(float *data, float *seg, int dims[3], double voxelsize[3],
-                                double fwhm, double extend)
+int smooth_within_cortex_float(float *data, float *seg, int dims[3], double voxelsize[3],
+                               double fwhm, double extend)
 {
     int x, y, z, i, ix, iy, iz, ni;
     int nx, ny, nz, nvox, nxy;
@@ -263,7 +274,13 @@ void smooth_within_cortex_float(float *data, float *seg, int dims[3], double vox
     memcpy(buffer, data, sizeof(float) * nvox);
 
     /* Compute cortical depth field */
-    compute_cortical_depth(seg, depth, NULL, NULL, dims, voxelsize, extend);
+    if (compute_cortical_depth(seg, depth, NULL, NULL, dims, voxelsize, extend) != 0)
+    {
+        free(depth);
+        free(output);
+        free(buffer);
+        return -1;
+    }
 
     /* Allocate normals */
     float *normals = (float *)calloc(3 * nvox, sizeof(float));
@@ -401,6 +418,7 @@ void smooth_within_cortex_float(float *data, float *seg, int dims[3], double vox
     free(depth);
     free(output);
     free(buffer);
+    return 0;
 }
 
 /**
@@ -416,11 +434,12 @@ void smooth_within_cortex_float(float *data, float *seg, int dims[3], double vox
  * \param fwhm      (in)  spatial FWHM in mm
  * \param extend    (in)  extension outside GM band in mm
  * \param datatype  (in)  NIfTI datatype of input
+ * \return 0 on success, -1 if seg has no WM or no CSF voxel
  */
-void smooth_within_cortex(void *data, float *seg, int dims[3], double voxelsize[3],
-                          double fwhm, double extend, int datatype)
+int smooth_within_cortex(void *data, float *seg, int dims[3], double voxelsize[3],
+                         double fwhm, double extend, int datatype)
 {
-    int nvox;
+    int nvox, rc;
     float *buffer;
 
     nvox = dims[0] * dims[1] * dims[2];
@@ -436,10 +455,11 @@ void smooth_within_cortex(void *data, float *seg, int dims[3], double voxelsize[
     convert_input_type_float(data, buffer, nvox, datatype);
 
     /* Perform smoothing */
-    smooth_within_cortex_float(buffer, seg, dims, voxelsize, fwhm, extend);
+    rc = smooth_within_cortex_float(buffer, seg, dims, voxelsize, fwhm, extend);
 
     /* Convert back to original datatype */
     convert_output_type_float(data, buffer, nvox, datatype);
 
     free(buffer);
+    return rc;
 }

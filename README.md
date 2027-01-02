@@ -92,13 +92,13 @@ Below is a summary of the available command-line programs in CAT-Surface, each d
 | **CAT_VolSheetness**            | Multi-scale Hessian sheetness (plate) filter: detects thin sheet-like structures — sulcal CSF, gyral white-matter blades — and ignores blobs (see below). |
 | **CAT_VolSmooth**               | Smooths a volume with an isotropic Gaussian kernel. |
 | **CAT_VolThicknessPbt**         | Estimates cortical thickness from volumetric tissue maps using a projection-based thickness method. Its internal median filters are sheetness-oriented, so they cannot close a thin structure (see below). |
-| **CAT_SurfSmooth**              | Performs heat kernel smoothing on surface meshes or vertex-wise data, using an exact spectral method. |
+| **CAT_SurfSmooth**              | Performs heat kernel smoothing on surface meshes or vertex-wise data: repeated averages over the neighbours of a vertex with Gaussian weights. |
 | **CAT_SurfDeform**              | Deforms a surface mesh towards an isovalue of a volume, e.g. the central surface onto the 0.5 level of the PPM (used by T1Prep to refine the marching-cubes surface). |
 | **CAT_SurfCurvature**           | Extracts folding-related surface parameters (e.g., mean curvature, Gaussian curvature, sulcal depth) and optionally smooths results using the diffusion heat kernel. |
 | **CAT_SurfCorrectThicknessFolding** | Corrects cortical thickness values for folding-related variation (optionally using linear thickness-dependent weighting via `-slope`). |
 | **CAT_SurfArea**                | Calculates total and/or local surface area metrics from cortical meshes. |
 | **CAT_SurfAverage**             | Computes an average surface from multiple aligned input meshes. |
-| **CAT_SurfConvert**             | Converts between surface mesh file formats: BIC (obj), Freesurfer, and OOGL. |
+| **CAT_SurfConvert**             | Converts between surface mesh file formats: GIFTI (gii), BIC (obj), OOGL (off) and Freesurfer. |
 | **CAT_SurfDistance**            | Computes pointwise and/or aggregate geometric distances between surface meshes. |
 | **CAT_SurfInfo**                | Prints a summary of a surface: vertices, faces and edges, surface area, enclosed volume, bounding box, Euler number, genus, connected components and self-intersections. For a GIFTI file it also lists the DataArrays embedded next to the mesh (thickness, curvature, labels) with their value range and NaN count. `-tab` gives the same numbers as key/value pairs. |
 | **CAT_SurfMeasure2Txt**         | Converts Freesurfer curvature (`.curv`) files to plain text format. |
@@ -149,6 +149,9 @@ Below is a summary of the available command-line programs in CAT-Surface, each d
 | **CAT_VolAverage**              | Averages volumes (`-mean`; each volume of a 4D file is one sample), optionally writing the standard deviation and z-scores. `-select labels.txt=2` uses only the volumes whose label in a text file (one per volume) has one of the given values, e.g. the controls of a 4D file of z-maps. |
 | **CAT_VolLayerSmooth**          | Smooths within cortical layers, along iso-depth contours, without crossing the GM/WM or GM/CSF boundary. |
 | **CAT_VolOrnlm**                | Optimized blockwise non-local means (ORNLM) denoising with Rician correction; the strength follows the noise estimated from the image. |
+| **CAT_VolRealign**              | Head-motion correction of a 4D series with the command line, matrices, motion parameters and RMS files of FSL's `mcflirt`. |
+| **CAT_VolShoot**                | Geodesic shooting of grey and white matter maps onto a series of five shooting templates, as CAT12/CAT26 runs it; writes the deformation, its inverse and the Jacobian. |
+| **CAT_VolUnifiedSeg**           | SPM's unified segmentation with geodesic shooting of the six-class templates: label map, tissue maps, bias-corrected image and deformations. |
 | **CAT_VolLas**                  | Local adaptive segmentation (LAS): maps a bias-corrected T1 image onto the label scale through tissue levels that vary over the image, from the corrected image and label map of `CAT_VolUnifiedSeg`. `-simple` is CAT12's simple LAS. |
 | **CAT_VolPartition**            | Splits a label map into the two hemisphere maps the surface tools start from: the other hemisphere, cerebellum and brainstem become CSF, deep nuclei and lateral ventricles white matter. Atlases come through the `-iy` of `CAT_VolUnifiedSeg`; `-vox 0.5` writes the maps on 0.5 mm voxels for `CAT_VolThicknessPbt`. |
 | **CAT_VolSegment**              | Tissue segmentation of a T1 image in one call: the unified segmentation of `CAT_VolUnifiedSeg` as T1Prep `--unified-seg` runs it (affine registration, SANLM filter, segmentation on a 0.5 mm grid in template space; `-grid 0` stays on the grid of the image), with `-amap` local adaptive segmentation (`CAT_VolLas`) and AMAP on the normalised image, and with `-atlas`, the two hemisphere maps of `CAT_VolPartition` on 0.5 mm voxels (`-lh`, `-rh`) for `CAT_SurfEstimate`, or `CAT_VolThicknessPbt` and `CAT_VolMarchingCubes`. With `-atlas` it also removes strips of dura and veins at the skull that were labelled white matter (`-no-dura` keeps them), and with `-lesions` it finds white matter hyperintensities (`-wmh`), which AMAP then does not call grey matter. This is the segmentation T1Prep runs. Few options; every stage has a tool of its own with all of them. |
@@ -405,7 +408,8 @@ still compile and link.
 
 CAT-Surface is dual-licensed:
 
-1. **GNU General Public License v3** (or later) — for open-source use
+1. **GNU General Public License v2** (or later), for open-source use; together with the
+   bundled GPL-3 components under version 3 or later
 2. **Commercial License** — for proprietary applications
 
 See the [LICENSE](LICENSE) file for full details. For commercial licensing

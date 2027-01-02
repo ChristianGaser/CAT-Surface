@@ -157,7 +157,8 @@ int main(int argc, char *argv[])
         
         /* Compute depth field and distances */
         if (verbose) fprintf(stderr, "Computing cortical depth field...\n");
-        compute_cortical_depth(seg, depth, dist_WM, dist_CSF, dims, voxelsize, extend);
+        if (compute_cortical_depth(seg, depth, dist_WM, dist_CSF, dims, voxelsize, extend) != 0)
+            exit(EXIT_FAILURE);
         
         /* Save debug outputs */
         char debug_filename[1024];
@@ -203,7 +204,8 @@ int main(int argc, char *argv[])
     
     /* Perform layer-guided smoothing */
     if (verbose) fprintf(stderr, "Performing layer-guided anisotropic smoothing...\n");
-    smooth_within_cortex_float(data, seg, dims, voxelsize, fwhm, extend);
+    if (smooth_within_cortex_float(data, seg, dims, voxelsize, fwhm, extend) != 0)
+        exit(EXIT_FAILURE);
     
     /* Write output */
     if (verbose) fprintf(stderr, "Writing output: %s\n", output_file);

@@ -213,7 +213,8 @@ char *CAT_SegmentIOSeriesName(const char *list, int k)
  *
  * \param first (in) name of template 0 of the six-class series
  * \return Template_0_GS of the same folder (free() it), or NULL if the file
- *         name holds no "_GS_6class" or the file cannot be opened
+ *         name holds no "_GS_6class" or no "_0_", without which it names no
+ *         series, or the file cannot be opened
  */
 char *CAT_SegmentIOGsBeside(const char *first)
 {
@@ -232,7 +233,7 @@ char *CAT_SegmentIOGsBeside(const char *first)
         return NULL;
     memcpy(name, first, (size_t)(p - first) + 3);
     strcpy(name + (p - first) + 3, p + strlen("_GS_6class"));
-    if (!io_file_exists(name))
+    if (!strstr(CAT_SegmentIOFilePart(name), "_0_") || !io_file_exists(name))
     {
         free(name);
         return NULL;

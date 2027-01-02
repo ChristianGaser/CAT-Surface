@@ -1,5 +1,5 @@
 {% set name = "cat-surf" %}
-{% set version = "1.2.3" %}
+{% set version = "1.2.12" %}
 
 package:
   name: {{ name|lower }}

@@ -24,6 +24,7 @@
 #include "CAT_NiftiLib.h"
 #include "CAT_ArgvCheck.h"
 #include "CAT_GeodesicShoot.h"
+#include "CAT_SegmentIO.h"
 
 static CAT_VolShootOpts opts; /* defaults set in main() before parsing */
 
@@ -148,72 +149,6 @@ read_map(const char *file, int dims[3], int *nvol, nifti_image **hdr)
     return data;
 }
 
-/* Write a deformation in SPM's 5-D layout (x, y, z, 1, 3) on the grid of
- * grid: the field holds voxel coordinates (0-based) of the other grid, which
- * vmat turns into mm. */
-static int
-write_deformation(const char *file, const float *vox, const int dims[3],
-                  const double vmat[16], const nifti_image *grid)
-{
-    nifti_image *nim = nifti_copy_nim_info(grid);
-    size_t n = (size_t)dims[0] * dims[1] * dims[2], i;
-    float *mm;
-    int j;
-
-    if (!nim) return 1;
-    mm = (float *)malloc(sizeof(float) * 3 * n);
-    if (!mm)
-    {
-        nifti_image_free(nim);
-        return 1;
-    }
-    for (i = 0; i < n; i++)
-    {
-        double a = vox[i], b = vox[n + i], c = vox[2 * n + i];
-        for (j = 0; j < 3; j++)
-            mm[j * n + i] = (float)(vmat[4 * j] * a + vmat[4 * j + 1] * b +
-                                    vmat[4 * j + 2] * c + vmat[4 * j + 3]);
-    }
-    nim->ndim = nim->dim[0] = 5;
-    nim->nx = nim->dim[1] = dims[0];
-    nim->ny = nim->dim[2] = dims[1];
-    nim->nz = nim->dim[3] = dims[2];
-    nim->nt = nim->dim[4] = 1;
-    nim->nu = nim->dim[5] = 3;
-    nim->nv = nim->dim[6] = 1;
-    nim->nw = nim->dim[7] = 1;
-    nim->nvox = 3 * n;
-    nim->datatype = DT_FLOAT32;
-    nim->nbyper = 4;
-    nim->scl_slope = 1.0f;
-    nim->scl_inter = 0.0f;
-    nim->intent_code = NIFTI_INTENT_VECTOR;
-    if (nifti_set_filenames(nim, file, 0, 1))
-    {
-        free(mm);
-        nifti_image_free(nim);
-        return 1;
-    }
-    nim->data = mm;
-    nifti_image_write(nim);
-    nifti_image_free(nim); /* frees mm as nim->data */
-    return 0;
-}
-
-/* Template_0 -> Template_k by replacing the last "_0_" */
-static char *
-template_name(const char *first, int k)
-{
-    const char *p = NULL, *q = first;
-    char *name;
-    while ((q = strstr(q, "_0_")) != NULL) p = q++;
-    if (!p) return NULL;
-    name = (char *)malloc(strlen(first) + 1);
-    strcpy(name, first);
-    name[p - first + 1] = (char)('0' + k);
-    return name;
-}
-
 static int
 file_exists(const char *file)
 {
@@ -237,10 +172,8 @@ read_series(const char *name, int nvol_min, int first, const float *tpl[],
     for (k = first; k < CAT_SHOOT_NTEMPLATES; k++)
     {
         nifti_image *h;
-        char *tn = NULL;
-        if (strstr(name, "_0_"))
-            tn = template_name(name, k);
-        else if (k == CAT_SHOOT_NTEMPLATES - 1)
+        char *tn = CAT_SegmentIOTemplateName(name, k);
+        if (!tn && k == CAT_SHOOT_NTEMPLATES - 1)
         {
             tn = (char *)malloc(strlen(name) + 1);
             strcpy(tn, name);
@@ -284,12 +217,25 @@ read_series(const char *name, int nvol_min, int first, const float *tpl[],
     }
 }
 
+/* Stop unless a map of the subject lies on the grid of the first one. */
+static void
+require_grid(const nifti_image *hdr, nifti_image *other, const char *name, const char *file)
+{
+    const int differ = CAT_SegmentIOSameGrid(hdr, other);
+
+    nifti_image_free(other);
+    if (!differ) return;
+    fprintf(stderr, "Error: %s is not on the grid of %s%s.\n", file, name,
+            (differ == 2) ? ": the dimensions agree, orientation or position do not" : "");
+    exit(EXIT_FAILURE);
+}
+
 int
 main(int argc, char *argv[])
 {
-    const float *cls[2], *tpl[CAT_SHOOT_NTEMPLATES];
+    const float *cls[2] = {NULL, NULL}, *tpl[CAT_SHOOT_NTEMPLATES];
     float *lesion = NULL, *y, *iy = NULL, *jac = NULL;
-    nifti_image *hdr_in = NULL, *hdr_tpl = NULL;
+    nifti_image *hdr_in = NULL, *hdr_tpl = NULL, *hdr;
     double mat[16], tmat[16], Aff[16];
     int dims[3], d2[3], tdims[3], k, n_maps;
     CAT_VolShootInfo info;
@@ -313,6 +259,15 @@ main(int argc, char *argv[])
     opts.hydro = !no_hydro;
     opts.hotspot = !no_hotspot;
 
+    /* every output, before the work and not after it */
+    {
+        const char *const volumes[] = {y_file, iy_file, jac_file};
+
+        for (k = 0; k < (int)(sizeof(volumes) / sizeof(volumes[0])); k++)
+            if (volumes[k] && CAT_SegmentIOCheckOutput(volumes[k], 1))
+                exit(EXIT_FAILURE);
+    }
+
     /* the subject */
     memset(&ich, 0, sizeof(ich));
     if (label_file)
@@ -320,12 +275,8 @@ main(int argc, char *argv[])
     else
     {
         cls[0] = read_map(argv[1], dims, NULL, &hdr_in);
-        cls[1] = read_map(argv[2], d2, NULL, NULL);
-        if (d2[0] != dims[0] || d2[1] != dims[1] || d2[2] != dims[2])
-        {
-            fprintf(stderr, "Error: the tissue maps differ in size.\n");
-            exit(EXIT_FAILURE);
-        }
+        cls[1] = read_map(argv[2], d2, NULL, &hdr);
+        require_grid(hdr_in, hdr, argv[1], argv[2]);
     }
     header_matrix(hdr_in, mat);
 
@@ -389,13 +340,11 @@ main(int argc, char *argv[])
     }
     if (lesion_file)
     {
-        lesion = read_map(lesion_file, d2, NULL, NULL);
-        if (d2[0] != dims[0] || d2[1] != dims[1] || d2[2] != dims[2])
-        {
-            fprintf(stderr, "Error: %s is not on the input grid.\n", lesion_file);
-            exit(EXIT_FAILURE);
-        }
+        lesion = read_map(lesion_file, d2, NULL, &hdr);
+        require_grid(hdr_in, hdr, label_file ? label_file : argv[1], lesion_file);
     }
+    CAT_SegmentIODerivedHeader(hdr_in); /* the headers of the outputs from here on */
+    CAT_SegmentIODerivedHeader(hdr_tpl);
 
     y = (float *)malloc(sizeof(float) * 3 * nt);
     if (iy_file) iy = (float *)malloc(sizeof(float) * 3 * (size_t)dims[0] * dims[1] * dims[2]);
@@ -422,9 +371,9 @@ main(int argc, char *argv[])
         printf("%d iterations, Jacobian determinants %.3f .. %.3f\n", info.iterations,
                info.det_min, info.det_max);
 
-    if (y_file && write_deformation(y_file, y, tdims, mat, hdr_tpl))
+    if (y_file && CAT_SegmentIOWriteDeformation(y_file, y, tdims, mat, hdr_tpl))
         exit(EXIT_FAILURE);
-    if (iy_file && write_deformation(iy_file, iy, dims, tmat, hdr_in))
+    if (iy_file && CAT_SegmentIOWriteDeformation(iy_file, iy, dims, tmat, hdr_in))
         exit(EXIT_FAILURE);
     if (jac_file)
     {
@@ -435,5 +384,20 @@ main(int argc, char *argv[])
         if (!write_nifti_float(jac_file, jac, DT_FLOAT32, 0.0, tdims, vox, hdr_tpl))
             exit(EXIT_FAILURE);
     }
+
+    for (k = 0; k < CAT_SHOOT_NTEMPLATES; k++)
+    {
+        free((void *)tpl[k]);
+        free((void *)ich.tpl[k]);
+    }
+    free((void *)cls[0]);
+    free((void *)cls[1]);
+    free((void *)ich.img);
+    free(lesion);
+    free(y);
+    free(iy);
+    free(jac);
+    nifti_image_free(hdr_in);
+    nifti_image_free(hdr_tpl);
     return EXIT_SUCCESS;
 }

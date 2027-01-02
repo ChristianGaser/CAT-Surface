@@ -600,6 +600,14 @@ cdef extern from "CAT_SegmentIO.h":
     int CAT_SegmentIOVoxelSize(const nifti_image *hdr, double vox[3])
     void CAT_SegmentIODerivedHeader(nifti_image *hdr)
     int CAT_SegmentIOCheckOutput(const char *file, int nifti)
+    char *CAT_SegmentIOTemplateName(const char *first, int k)
+    char *CAT_SegmentIOGsBeside(const char *first)
+    int CAT_SegmentIOWriteBytes(const char *file, unsigned char *data,
+                                const int dims[3], int nvol,
+                                const nifti_image *hdr)
+    int CAT_SegmentIOWriteDeformation(const char *file, const float *vox,
+                                      const int dims[3], const double vmat[16],
+                                      const nifti_image *grid)
     int CAT_SegmentIOWriteLattice(const char *file, float *map,
                                   const int odims[3], const double start[3],
                                   const double step[3], const double vox[3],

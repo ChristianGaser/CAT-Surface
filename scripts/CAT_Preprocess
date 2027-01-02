@@ -65,6 +65,7 @@ atlas_surf="aparc_DK40.freesurfer,aparc_a2009s.freesurfer"
 debug=0                 # keep the PBT volumes
 
 inputs=()
+seg_options=()          # options given that only the segmentation has a use for
 
 # ----------------------------------------------------------------------
 # Folders of this script, also when it is called through a symbolic link
@@ -234,7 +235,8 @@ Options:
                         an earlier run with --hemi. Whether AMAP refined them,
                         which sets the thickness correction, is read from
                         report/CATseg_<name>.json; without that file they
-                        count as refined unless --no-amap is given.
+                        count as refined unless --no-amap is given. --atlas,
+                        --lesions, --rp and --threads have no effect then.
   --no-surf             No surfaces.
   --no-sphere-reg       No sphere, spherical registration or surface atlases.
   --no-pial-white       No pial and white surfaces.
@@ -349,14 +351,15 @@ parse_args()
                     usage_error "--multi needs -1, 0 or a positive number, not '${val}'"
                 multi=$val ;;
             --min-memory|--min-mem)
-                is_number "$val" && [ "${val%%.*}${val#*.}" != "0" ] ||
+                is_number "$val" && [ -n "${val//[0.]/}" ] ||
                     usage_error "--min-memory needs a positive number of GB, not '${val}'"
                 min_memory=$val ;;
             --threads)
                 is_int "$val" && [ "$val" -ge 0 ] ||
                     usage_error "--threads needs 0 or a positive number, not '${val}'"
-                threads=$val ;;
-            --atlas) atlas_vol=$val ;;
+                threads=$val
+                seg_options+=("$opt") ;;
+            --atlas) atlas_vol=$val; seg_options+=("$opt") ;;
             --no-atlas) atlas_vol="" ;;
             --atlas-surf) atlas_surf=$val ;;
             --no-atlas-surf) atlas_surf="" ;;
@@ -378,8 +381,8 @@ parse_args()
             --no-sphere-reg|--no-sphere) estimate_spherereg=0 ;;
             --no-pial-white|--no-pial) save_pial_white=0 ;;
             --no-mwp|--no-warped-seg) save_mwp=0 ;;
-            --rp|--affine-seg) save_rp=1 ;;
-            --lesions|--wmh) save_lesions=1 ;;
+            --rp|--affine-seg) save_rp=1; seg_options+=("$opt") ;;
+            --lesions|--wmh) save_lesions=1; seg_options+=("$opt") ;;
             --hemi|--hemisphere|--hemispheres) save_hemi=1 ;;
             --no-correct-folding) correct_folding=0 ;;
             --no-vessel|--no-vessels) vessel=0 ;;
@@ -1314,6 +1317,11 @@ main()
     [ ${#inputs[@]} -gt 0 ] || usage_error "no image given"
     [ $networks -eq 0 ] || [ $estimate_seg -eq 1 ] ||
         usage_error "--networks is for the segmentation, which --no-seg leaves out"
+    if [ $estimate_seg -eq 0 ] && [ ${#seg_options[@]} -gt 0 ]; then
+        echo "${prog}: without effect, since --no-seg leaves the segmentation out:" \
+             "${seg_options[*]}" >&2
+        save_lesions=0 # nor is their atlas downloaded
+    fi
     [ -n "$use_amap" ] || use_amap=$((1 - networks))
 
     find_binaries

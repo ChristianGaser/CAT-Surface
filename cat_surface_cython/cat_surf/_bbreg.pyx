@@ -69,6 +69,19 @@ cdef void _smooth_inplace(float *buf, int dims[3],
     C.smooth3(<void *>buf, dims, vs, fv, 0, DT_FLOAT32)
 
 
+def _per_vertex(values, int n_points, str name):
+    """Return *values* as a flat float32 array with one value per vertex.
+
+    The C code reads n_points values whatever the length of the array, so
+    another length is a ValueError.
+    """
+    out = np.ascontiguousarray(values, dtype=np.float32).ravel()
+    if out.shape[0] != n_points:
+        raise ValueError(
+            f"{name} has {out.shape[0]} values, the surface {n_points} vertices")
+    return out
+
+
 def _bbreg_defaults():
     """Return the defaults of ``CAT_BBRegOptionsInit()`` as a dict.
 
@@ -279,14 +292,16 @@ def bbreg(str volume_file,
             surfs[n_surfs].surface = lh_mesh.ptr()
             surfs[n_surfs].gm_proj_frac = gm_proj_frac
             if lh_mask is not None:
-                lh_mask_np = np.ascontiguousarray(lh_mask, dtype=np.float32)
+                lh_mask_np = _per_vertex(lh_mask, lh_mesh.ptr().n_points,
+                                         "lh_mask")
                 surfs[n_surfs].cortex_mask = \
                     <float *>cnp.PyArray_DATA(lh_mask_np)
             else:
                 surfs[n_surfs].cortex_mask = NULL
             if lh_thickness is not None:
-                lh_thick_np = np.ascontiguousarray(
-                    lh_thickness, dtype=np.float32)
+                lh_thick_np = _per_vertex(lh_thickness,
+                                          lh_mesh.ptr().n_points,
+                                          "lh_thickness")
                 surfs[n_surfs].thickness = \
                     <float *>cnp.PyArray_DATA(lh_thick_np)
             else:
@@ -299,14 +314,16 @@ def bbreg(str volume_file,
             surfs[n_surfs].surface = rh_mesh.ptr()
             surfs[n_surfs].gm_proj_frac = gm_proj_frac
             if rh_mask is not None:
-                rh_mask_np = np.ascontiguousarray(rh_mask, dtype=np.float32)
+                rh_mask_np = _per_vertex(rh_mask, rh_mesh.ptr().n_points,
+                                         "rh_mask")
                 surfs[n_surfs].cortex_mask = \
                     <float *>cnp.PyArray_DATA(rh_mask_np)
             else:
                 surfs[n_surfs].cortex_mask = NULL
             if rh_thickness is not None:
-                rh_thick_np = np.ascontiguousarray(
-                    rh_thickness, dtype=np.float32)
+                rh_thick_np = _per_vertex(rh_thickness,
+                                          rh_mesh.ptr().n_points,
+                                          "rh_thickness")
                 surfs[n_surfs].thickness = \
                     <float *>cnp.PyArray_DATA(rh_thick_np)
             else:
@@ -506,7 +523,8 @@ def bbreg_detect_contrast(str volume_file,
             surfs[n_surfs].surface     = lh_mesh.ptr()
             surfs[n_surfs].gm_proj_frac = 0.0
             if lh_mask is not None:
-                lh_mask_np = np.ascontiguousarray(lh_mask, dtype=np.float32)
+                lh_mask_np = _per_vertex(lh_mask, lh_mesh.ptr().n_points,
+                                         "lh_mask")
                 surfs[n_surfs].cortex_mask = \
                     <float *>cnp.PyArray_DATA(lh_mask_np)
             else:
@@ -520,7 +538,8 @@ def bbreg_detect_contrast(str volume_file,
             surfs[n_surfs].surface      = rh_mesh.ptr()
             surfs[n_surfs].gm_proj_frac = 0.0
             if rh_mask is not None:
-                rh_mask_np = np.ascontiguousarray(rh_mask, dtype=np.float32)
+                rh_mask_np = _per_vertex(rh_mask, rh_mesh.ptr().n_points,
+                                         "rh_mask")
                 surfs[n_surfs].cortex_mask = \
                     <float *>cnp.PyArray_DATA(rh_mask_np)
             else:

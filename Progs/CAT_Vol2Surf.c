@@ -478,12 +478,14 @@ int main(int argc, char *argv[])
                         /* check that inner and outer surface area are not equal */
                         if ((area_outer[i] - area_inner[i]) != 0)
                         {
-                            /* get relative position inside cortical band */
+                            /* get relative position inside cortical band,
+                               0 at the pial and 1 at the white surface */
                             pos = length_array[j] + 0.5;
 
-                            /* eq. 10 from Waehnert et al. 2014 */
-                            pos = (1.0 / (area_outer[i] - area_inner[i])) *
-                                (sqrt((pos * area_outer[i] * area_outer[i]) + ((1.0 - pos) * area_inner[i] * area_inner[i])) - area_inner[i]);
+                            /* eq. 10 from Waehnert et al. 2014, which counts
+                               from the other side: inner and outer are swapped */
+                            pos = (1.0 / (area_inner[i] - area_outer[i])) *
+                                (sqrt((pos * area_inner[i] * area_inner[i]) + ((1.0 - pos) * area_outer[i] * area_outer[i])) - area_outer[i]);
 
                             /* subtract offset of 0.5 that was added to pos */
                             pos = (pos - 0.5) * thickness[i];
@@ -502,7 +504,7 @@ int main(int argc, char *argv[])
                     value = 0.0;
                 if (map_func == F_MULTI) {
                     values2d[i][j] = (value < frange[0]) ? frange[0] : value;
-                    values2d[i][j] = (value > frange[1]) ? frange[1] : value;
+                    values2d[i][j] = (value > frange[1]) ? frange[1] : values2d[i][j];
                 }
 
                 val_array[j] = value;
@@ -555,15 +557,6 @@ int main(int argc, char *argv[])
             for (j = 0; j < n_labels; j++)
                 fprintf(fp, ",%g", roi_values[j]);
             fprintf(fp, "\n");
-        }
-
-        /* read source and target sphere and annotation file if defined */
-        if (sphere_src_file && sphere_trg_file && annot_file)
-        {
-
-            if (output_values_any_format(output_values_file, n_labels,
-                             roi_values, TYPE_DOUBLE) != OK)
-                exit(EXIT_FAILURE);
         }
         else if (map_func == F_MULTI)
         {
@@ -645,7 +638,12 @@ int main(int argc, char *argv[])
         if (atable)
             free(atable);
         free(roi_values);
-        fclose(fp);
+        i = ferror(fp);
+        if (fclose(fp) != 0 || i)
+        {
+            fprintf(stderr, "Cannot write %s.\n", output_values_file);
+            exit(EXIT_FAILURE);
+        }
     }
 
     free(values);

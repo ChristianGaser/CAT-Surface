@@ -313,8 +313,8 @@ extern "C"
         double net_scale;          /**< factor along every axis that brought
                                         the brain to the size the networks
                                         know (CAT_BrainNetFitSize()) */
-        CAT_DuraRimResult rim;     /**< rim of dura removed from the brain of
-                                        the networks */
+        CAT_DuraRimResult rim;     /**< rim of dura removed from the edge of the
+                                        brain */
         double noncortical_gm_ml;  /**< volume of the voxels whose grey matter
                                         went to white matter and CSF */
         int dura_done;             /**< the strips of dura were looked for */

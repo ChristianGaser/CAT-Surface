@@ -2109,7 +2109,7 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
                     n_threads=None, int verbose=0, bint prob=True,
                     bint label=True, bint fractions=False, bint corrected=True,
                     bint bias=False, bint deformation=False,
-                    bint inverse=False, bint affine_only=False):
+                    bint inverse=False, bint affine_only=False, _report=None):
     """
     Unified segmentation of one image with geodesic shooting.
 
@@ -2328,6 +2328,8 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
 
     Keywords left at None keep the library default of
     ``CAT_UnifiedSegOptionsInit()`` (see :func:`vol_unified_seg_defaults`).
+    ``_report`` is for :func:`cat_surf.cli.vol_unified_seg`: the file that
+    ``-params`` writes, and the names of the image and the template in it.
 
     Returns
     -------
@@ -2635,7 +2637,13 @@ def vol_unified_seg(src, templates, mat, template_mat, mask=None, affine=None,
                    "estimation": res.time_fit, "segmentation": res.time_write,
                    "deformation": res.time_deform, "total": res.time_total},
     }
+    ret = 0
+    if _report is not None:
+        file_name, image_name, template_name = [os.fsencode(n) for n in _report]
+        ret = C.CAT_UnifiedSegWriteJson(file_name, &res, &opts, image_name, template_name)
     C.CAT_UnifiedSegResultFree(&res)
+    if ret:
+        raise OSError(f"cannot write {os.fsdecode(file_name)}")
     return out
 
 
@@ -3778,14 +3786,15 @@ def vol_partition_resample(hemisphere, voxelsize, vox, border=None):
 # ===================================================================
 # NIfTI files as the binaries read and write them
 #
-# The mirrors of CAT_VolLas and CAT_VolPartition in cat_surf.cli read and
-# write through libCAT's own reader and writer, so that an output has the
-# voxels and the header the binary writes: the reader's scaling in single
-# precision and its zeros for non-finite values, the writer's header, and
-# for -vox the lattice header of CAT_SegmentIOWriteLattice().  Checks the
-# binaries share (grid, voxel size, output names, derived header) are the
-# functions of CAT_SegmentIO.h themselves.  Private; the array API above
-# does not use it.
+# The mirrors of CAT_VolLas, CAT_VolPartition, CAT_VolUnifiedSeg and
+# CAT_VolShoot in cat_surf.cli read and write through libCAT's own reader and
+# writer, so that an output has the voxels and the header the binary writes:
+# the reader's scaling in single precision and its zeros for non-finite
+# values, the writer's header, and for -vox the lattice header of
+# CAT_SegmentIOWriteLattice().  Checks the binaries share (grid, voxel size,
+# output names, derived header) and the names of a template series are the
+# functions of CAT_SegmentIO.h themselves.  Private; the array API above does
+# not use it.
 # ===================================================================
 def _nifti_check_output(path):
     """
@@ -3803,6 +3812,31 @@ def _nifti_check_output(path):
         raise OSError(f"cannot write {spath} (libCAT writes .nii, .nii.gz "
                       "and .hdr/.img)")
     return spath
+
+
+cdef _take_name(char *name):
+    """A file name that libCAT allocated, or None for NULL."""
+    if name == NULL:
+        return None
+    try:
+        return os.fsdecode(<bytes>name)
+    finally:
+        free(name)
+
+
+def _nifti_series_names(first):
+    """The five templates that the name of Template_0 stands for
+    (``CAT_SegmentIOTemplateName()``); None if its file name holds no _0_."""
+    bpath = os.fsencode(first)
+    names = [_take_name(C.CAT_SegmentIOTemplateName(bpath, k)) for k in range(5)]
+    return None if None in names else names
+
+
+def _nifti_gs_beside(first):
+    """Template_0 of CAT's series beside a six-class one, or None
+    (``CAT_SegmentIOGsBeside()``)."""
+    bpath = os.fsencode(first)
+    return _take_name(C.CAT_SegmentIOGsBeside(bpath))
 
 
 cdef class _NiftiHeader:
@@ -3933,6 +3967,48 @@ cdef class _NiftiHeader:
         vox[2] = fabs(<double>self.nii.dz)
         self._write(path, data, DT_FLOAT32 if datatype == "float32" else DT_UINT8,
                     self.nii, vox)
+
+    def write_bytes(self, path, data):
+        """
+        Write class maps, (X, Y, Z, n) uint8, with a scaling of 1/255, as the
+        binaries do (``CAT_SegmentIOWriteBytes()``).
+        """
+        cdef cnp.ndarray arr = np.asfortranarray(data, dtype=np.uint8)
+        cdef int dims[3]
+        cdef int k
+        self._check()
+        if arr.ndim != 4 or tuple(np.shape(data)[:3]) != self.shape:
+            raise ValueError("the class maps are not on the grid of the header")
+        for k in range(3):
+            dims[k] = arr.shape[k]
+        bpath = os.fsencode(path)
+        if C.CAT_SegmentIOWriteBytes(bpath, <unsigned char *>cnp.PyArray_DATA(arr),
+                                     dims, arr.shape[3], self.nii):
+            raise OSError(f"cannot write {path}")
+
+    def write_deformation(self, path, data, vox2world):
+        """
+        Write a deformation in SPM's y_ layout on the grid of this header, as
+        the binaries do (``CAT_SegmentIOWriteDeformation()``): (X, Y, Z, 3)
+        voxels, counted from 0, of another grid, which ``vox2world`` turns
+        into mm.
+        """
+        cdef cnp.ndarray arr = _positions(data, "data")
+        cdef int dims[3]
+        cdef double m[16]
+        cdef int k
+        self._check()
+        if tuple(np.shape(arr)[:3]) != self.shape:
+            raise ValueError("the deformation is not on the grid of the header")
+        world = _matrix44(vox2world, "vox2world")
+        for k in range(3):
+            dims[k] = arr.shape[k]
+        for k in range(16):
+            m[k] = world[k]
+        bpath = os.fsencode(path)
+        if C.CAT_SegmentIOWriteDeformation(bpath, <const float *>cnp.PyArray_DATA(arr),
+                                           dims, m, self.nii):
+            raise OSError(f"cannot write {path}")
 
     def write_lattice(self, path, data, lattice, double vox):
         """

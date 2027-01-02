@@ -389,7 +389,7 @@ int CAT_VolComputePbt(
     double voxelsize[3],
     const CAT_PbtOptions *opts)
 {
-    int i;
+    int i, rc = 0;
     int nvox;
     int n_avgs, n_median_filter, subsample;
     double fill_thresh, correct_thickness;
@@ -425,8 +425,8 @@ int CAT_VolComputePbt(
         return -1;
 
     /* The thickness is measured between the two boundaries, so a label map
-       without WM or without CSF has none; projection_based_thickness() used
-       to end the process there (it still does for its other caller). */
+       without WM or without CSF has none.  projection_based_thickness() checks
+       again, because the median filter can remove the last voxels of a class. */
     {
         int n_wm = 0, n_csf = 0;
 
@@ -681,6 +681,7 @@ int CAT_VolComputePbt(
             {
                 free(medial);
                 free(dmed);
+                free(gate_local);
                 medial = NULL;
                 if (verbose)
                     fprintf(stderr, "Sulcal barrier: no collisions found.\n");
@@ -808,12 +809,20 @@ int CAT_VolComputePbt(
                 input[i] = (float)CSF;
     }
 
-    projection_based_thickness(input, dist_WM, dist_CSF, GMT1, dims, voxelsize);
+    if (projection_based_thickness(input, dist_WM, dist_CSF, GMT1, dims, voxelsize) != 0)
+    {
+        rc = -1;
+        goto cleanup;
+    }
 
     /* Gyri reconstruction (inverse of src) */
     for (i = 0; i < nvox; i++)
         input[i] = roundf(4.0f - src_copy[i]);
-    projection_based_thickness(input, dist_CSF, dist_WM, GMT2, dims, voxelsize);
+    if (projection_based_thickness(input, dist_CSF, dist_WM, GMT2, dims, voxelsize) != 0)
+    {
+        rc = -1;
+        goto cleanup;
+    }
 
     /* Combine sulci/gyri estimates */
     for (i = 0; i < nvox; i++)
@@ -977,7 +986,7 @@ int CAT_VolComputePbt(
             dist_WM_out[i] = dist_WM[i];
     }
 
-    /* Cleanup */
+cleanup:
     free(mask);
     free(input);
     free(dist_CSF);
@@ -994,7 +1003,7 @@ int CAT_VolComputePbt(
     if (medial)
         free(medial);
 
-    return 0;
+    return rc;
 }
 
 /**
@@ -1250,12 +1259,12 @@ pmax(const float *GMT, const float *PPM, const float *SEG, const float *ND, cons
  * \param SEG       (in)     label image, CSF 1, GM 2, WM 3; not changed
  * \param WMD       (in)     white-matter distance map
  * \param CSFD      (in)     CSF distance map
- * \param GMT       (out)    thickness image (allocated here if NULL, but then
- *                           not returned)
+ * \param GMT       (out)    thickness image
  * \param dims      (in)     volume dimensions {nx, ny, nz}
  * \param voxelsize (in)     voxel size in mm {dx, dy, dz}
+ * \return 0 on success, -1 if GMT is NULL or SEG has no WM or no CSF voxel
  */
-void projection_based_thickness(float *SEG, float *WMD, float *CSFD, float *GMT, int dims[3], double *voxelsize)
+int projection_based_thickness(float *SEG, float *WMD, float *CSFD, float *GMT, int dims[3], double *voxelsize)
 {
     // Initialization and pre-processing
     const int nvox = dims[0] * dims[1] * dims[2];
@@ -1274,16 +1283,8 @@ void projection_based_thickness(float *SEG, float *WMD, float *CSFD, float *GMT,
     float GMTi, CSFDi;
     int i, n, ni, u, v, w, nu, nv, nw, count_WM = 0, count_CSF = 0;
 
-    /* GMT should be allocated */
     if (!GMT)
-    {
-        GMT = (float *)malloc(sizeof(float) * nvox);
-        if (!GMT)
-        {
-            fprintf(stderr, "Memory allocation error\n");
-            exit(EXIT_FAILURE);
-        }
-    }
+        return -1;
 
     // Initial distance checks and assignment
     for (i = 0; i < nvox; i++)
@@ -1302,12 +1303,12 @@ void projection_based_thickness(float *SEG, float *WMD, float *CSFD, float *GMT,
     if (count_WM == 0)
     {
         fprintf(stderr, "ERROR: no WM voxels\n");
-        exit(EXIT_FAILURE);
+        return -1;
     }
     if (count_CSF == 0)
     {
         fprintf(stderr, "ERROR: no CSF voxels\n");
-        exit(EXIT_FAILURE);
+        return -1;
     }
 
     // Forward thickness calculation
@@ -1374,6 +1375,7 @@ void projection_based_thickness(float *SEG, float *WMD, float *CSFD, float *GMT,
         if (SEG[i] < CGM || SEG[i] > GWM)
             GMT[i] = 0.0;
     }
+    return 0;
 }
 
 /**
@@ -1530,8 +1532,7 @@ void smooth_gyri_mask(const float *src, float *mask,
  * A safe WM seed region is estimated by thresholding and distance-based opening,
  * then expanded with downcut region growing constrained by transformed intensities.
  * Identified vessel-like WM outliers are inpainted from surrounding non-vessel
- * tissue and finally clamped to class-aware limits estimated from a one-voxel
- * ring around the vessel mask.
+ * tissue.
  *
  * This implementation uses CAT-Surface library tools only:
  * - `downcut_float()` for constrained region growing
@@ -1672,11 +1673,10 @@ void blood_vessel_correction_pve_float(float *Yp0, int dims[3],
     dist_dilate_float(Ywm, dims, vx_local, 1.0, 0.5, brainMsk);
 
     /*
-     * Ring-constrained inpainting.
+     * Inpainting.
      * 1) set vessel mask to NaN
      * 2) iteratively inpaint inward with masked median from touching neighbours
      * 3) fallback nearest-value propagation for remaining NaNs
-     * 4) class-aware clamp inside vessel mask using 75th percentile of ring values
      */
     for (i = 0; i < nvox; ++i)
     {

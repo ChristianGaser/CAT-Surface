@@ -285,14 +285,17 @@ def vol2surf(volume,
                     pos = length_arr[j]
             else:
                 if equivolume:
-                    diff_area = area_outer[i] - area_inner[i]
+                    diff_area = area_inner[i] - area_outer[i]
                     if diff_area != 0.0:
+                        # 0 at the pial and 1 at the white surface; eq. 10 of
+                        # Waehnert et al. counts from the other side, so
+                        # inner and outer are swapped
                         pos_rel = length_arr[j] + 0.5
                         pos_rel = (1.0 / diff_area) * (
-                            c_sqrt(pos_rel * area_outer[i] * area_outer[i]
-                                   + (1.0 - pos_rel) * area_inner[i]
-                                   * area_inner[i])
-                            - area_inner[i])
+                            c_sqrt(pos_rel * area_inner[i] * area_inner[i]
+                                   + (1.0 - pos_rel) * area_outer[i]
+                                   * area_outer[i])
+                            - area_outer[i])
                         pos = (pos_rel - 0.5) * thick_arr[i]
                     else:
                         pos = length_arr[j] * thick_arr[i]
